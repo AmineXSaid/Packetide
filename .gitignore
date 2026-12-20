@@ -1,0 +1,27 @@
+# Cargo build artifacts
+/target/
+**/target/
+
+# Wireshark source & CMake build directories inside spikes
+spikes/**/_ws_src/
+spikes/**/_ws_build/
+
+# Packetide sidecar indexes, caches, and generated capture artifacts
+*.idx
+*.lz4
+*.roarchunk
+*.roaridx
+*.pcap
+*.pcapng
+!tests/fixtures/*.pcap
+!tests/fixtures/*.pcapng
+
+# OS / editor / scratch
+.DS_Store
+Thumbs.db
+*.pdb
+*.tmp
+
+# Python bytecode
+__pycache__/
+*.pyc

@@ -33,11 +33,14 @@
 8. **License (`GPL-2.0-or-later` Compatible):**
    Full GPLv2+ compatibility is accepted, enabling clean CMake source builds and deep integration with `libwireshark` / `libwiretap` / `libwsutil`.
 
+9. **Wireshark Feature & Layout Parity + Better UI/UX:**
+   Keep every Wireshark feature in the **exact same places** analysts know by muscle memory — top menu structure (`File / Edit / View / Go / Capture / Analyze / Statistics / Telephony / Wireless / Tools / Help`), capture & navigation toolbar, display filter bar, stacked 3-pane layout (Packet List → Packet Details → Packet Bytes), standard right-click context menus (`Apply as Filter`, `Prepare as Filter`, `Follow`, `Decode As`, `Copy`), bottom status bar (selected field info, total/displayed packet counts, bottom-right Profile switcher), and classic Wireshark keyboard shortcuts — while delivering cleaner visual design, crisp typography, responsive theming, instant non-blocking feedback, and frictionless ergonomics.
+
 ---
 
 ## Pre- / Post-Change Verification Checklist
 
-Before finalizing any change, confirm all six checks pass:
+Before finalizing any change, confirm all seven checks pass:
 
 - [ ] **UI Responsiveness:** Does this keep GPUI strictly non-blocking (`<8.33 ms`/frame) without synchronous disk I/O, IPC stalls, or full `DirectWrite` / Taffy rebuilds on scroll?
 - [ ] **Zero False Negatives:** Does every filter optimization, bitmap index, or pre-filter preserve `TSharkMatches(F) ⊆ Upper(F)` across cross-protocol fields, `same_name_next` aliases, `!=`/`!==`/`!`, `${ref}`, functions, and `tree == NULL` paths?
@@ -45,3 +48,4 @@ Before finalizing any change, confirm all six checks pass:
 - [ ] **Windows & Concurrency Safety:** Are file handles free of `CreateFileMapping` live-tail traps (`OVERLAPPED` `ReadFile` instead), protected by Win32 Job Objects + scoped `HANDLE` inheritance, and free of cross-process read/write races?
 - [ ] **Bounded Memory & Crash Resilience:** Is per-packet memory flat or explicitly accounted for (`cols.lz4`, chunked `protos.roarchunk`, `wmem` monitoring), and can worker crashes recover without corrupting sidecars?
 - [ ] **Trust Transparency:** If any shortcut, provisional dissection, or RAM-saving trade-off is active, is it visibly badged in the UI and verified against `tshark`?
+- [ ] **Wireshark Muscle-Memory & UX Upgrade:** Is the feature placed in the same menu, toolbar, pane, context menu, status bar slot, and keyboard shortcut where Wireshark users expect it — with cleaner layout, modern GPUI polish, and zero legacy clutter?

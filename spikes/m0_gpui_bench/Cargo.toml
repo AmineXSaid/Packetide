@@ -1,0 +1,18 @@
+[package]
+name = "m0_gpui_bench"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = "=0.3.0"
+lz4_flex = "0.11"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui_platform = "=0.3.0"
+
+[patch.crates-io]
+calloop = { git = "https://github.com/zed-industries/calloop", rev = "3759371fee14c40066d64777e2a36b6ffcc22590" }
+khronos-egl = { git = "https://github.com/zed-industries/khronos-egl", rev = "42214b36347b108fd9630ca6254b96dde59e04fe" }
