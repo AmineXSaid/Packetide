@@ -1,0 +1,19 @@
+[package]
+name = "packetide-capture"
+description = "dumpcap controller (Job Object, -Z sync pipe, --signal-pipe) and live tailing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+packetide-core.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[[bin]]
+name = "mock_dumpcap"
+path = "src/bin/mock_dumpcap.rs"

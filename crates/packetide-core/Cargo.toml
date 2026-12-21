@@ -1,0 +1,15 @@
+[package]
+name = "packetide-core"
+description = "Pass 0 scanner, sections.idx/frames.idx indexes and positional capture I/O"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+blake3.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

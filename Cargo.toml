@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = ["crates/packetide-core", "crates/packetide-capture"]
+exclude = ["spikes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+
+[workspace.dependencies]
+packetide-core = { path = "crates/packetide-core" }
+libc = "0.2"
+blake3 = { version = "1", features = ["pure"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+debug = 1
