@@ -75,15 +75,10 @@ fn spawn_stdin_quit_watcher() {
     std::thread::spawn(|| {
         let mut stdin = io::stdin();
         let mut buf = [0u8; 4];
-        loop {
-            match stdin.read_exact(&mut buf) {
-                Ok(()) => {
-                    if &buf == SP_QUIT || buf[0] == b'Q' {
-                        STOP_REQUESTED.store(true, Ordering::SeqCst);
-                        break;
-                    }
-                }
-                Err(_) => break,
+        while stdin.read_exact(&mut buf).is_ok() {
+            if &buf == SP_QUIT || buf[0] == b'Q' {
+                STOP_REQUESTED.store(true, Ordering::SeqCst);
+                break;
             }
         }
     });
