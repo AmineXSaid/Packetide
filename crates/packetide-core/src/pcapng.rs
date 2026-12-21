@@ -647,6 +647,7 @@ pub struct CaptureTailer {
     sections_writer: BufWriter<File>,
     frames_writer: BufWriter<File>,
     committed_frames: Arc<AtomicU64>,
+    committed_cursor: Arc<AtomicU64>,
     pending_frames: Vec<u8>,
     format: CaptureFormat,
     cursor: u64,
@@ -715,6 +716,7 @@ impl CaptureTailer {
             sections_writer,
             frames_writer,
             committed_frames: Arc::new(AtomicU64::new(0)),
+            committed_cursor: Arc::new(AtomicU64::new(0)),
             pending_frames: Vec::with_capacity(FLUSH_BATCH_FRAMES * FrameIndexEntry::RECORD_SIZE),
             format: CaptureFormat::Unknown,
             cursor: 0,
@@ -736,6 +738,15 @@ impl CaptureTailer {
 
     pub fn committed_frames(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.committed_frames)
+    }
+
+    /// Shares externally owned counters (e.g. a UI progress model) as this tailer's
+    /// `committed_frames` watermark and committed byte cursor. Call before the first poll.
+    pub fn set_progress_counters(&mut self, frames: Arc<AtomicU64>, cursor: Arc<AtomicU64>) {
+        frames.store(self.committed_frames.load(Ordering::Acquire), Ordering::Release);
+        cursor.store(self.committed_cursor.load(Ordering::Acquire), Ordering::Release);
+        self.committed_frames = frames;
+        self.committed_cursor = cursor;
     }
 
     pub fn committed_count(&self) -> u64 {
@@ -799,6 +810,7 @@ impl CaptureTailer {
         self.pending_frames.clear();
         // Release ordering guarantees frames.idx bytes are flushed before readers observe count.
         self.committed_frames.fetch_add(batch_count, Ordering::Release);
+        self.committed_cursor.store(self.cursor, Ordering::Release);
         Ok(())
     }
 

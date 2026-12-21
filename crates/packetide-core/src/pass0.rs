@@ -4,16 +4,20 @@
 use crate::pcapng::{CaptureFormat, CaptureTailer, SectionsIndexSnapshot};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Live counters a UI can read at any time without blocking the scan.
+///
+/// `frames` is the committed `frames.idx` watermark: rows below it can be read while the
+/// scan is still running.
 #[derive(Debug, Default)]
 pub struct Pass0Progress {
     pub total_bytes: AtomicU64,
-    pub indexed_bytes: AtomicU64,
+    pub indexed_bytes: Arc<AtomicU64>,
     pub hashed_bytes: AtomicU64,
-    pub frames: AtomicU64,
+    pub frames: Arc<AtomicU64>,
     pub cancel: AtomicBool,
 }
 
@@ -95,21 +99,23 @@ pub fn run(capture: &Path, index_dir: &Path, progress: &Pass0Progress) -> io::Re
         let index = (|| -> io::Result<(CaptureTailer, u64)> {
             let mut tailer = CaptureTailer::open(capture, &sections_idx_path, &frames_idx_path)?;
             let _ = tailer.slab_reader().set_io_priority_low();
-            let frames = tailer.committed_frames();
+            progress.frames.store(0, Ordering::Release);
+            tailer.set_progress_counters(
+                Arc::clone(&progress.frames),
+                Arc::clone(&progress.indexed_bytes),
+            );
             loop {
                 if progress.cancel.load(Ordering::Relaxed) {
                     return Err(cancelled());
                 }
                 let stats = tailer.poll()?;
                 progress.indexed_bytes.store(stats.cursor, Ordering::Relaxed);
-                progress.frames.store(frames.load(Ordering::Acquire), Ordering::Relaxed);
                 if stats.need_more_data || stats.cursor >= file_len {
                     break;
                 }
             }
             tailer.poll_final()?;
             let n = tailer.committed_count();
-            progress.frames.store(n, Ordering::Relaxed);
             progress.indexed_bytes.store(tailer.cursor(), Ordering::Relaxed);
             Ok((tailer, n))
         })();
