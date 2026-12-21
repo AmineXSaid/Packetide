@@ -38,6 +38,7 @@
 #include <ws_exit_codes.h>
 #include <app/application_flavor.h>
 
+#include <epan/addr_resolv.h>
 #include <epan/cfile.h>
 #include <epan/color_filters.h>
 #include <epan/column-info.h>
@@ -52,6 +53,7 @@
 #include <epan/prefs.h>
 #include <epan/proto.h>
 #include <epan/register.h>
+#include <epan/secrets.h>
 #include <epan/timestamp.h>
 
 #include <wiretap/wtap.h>
@@ -270,6 +272,7 @@ static GHashTable *g_skip; /* quarantined frames (GUINT_TO_POINTER) */
 /* --peek: no Pass 1; frames are dissected on their own from the offset the app sends.
  * Results lack cross-frame state and the app badges them Provisional. */
 static bool g_peek;
+static bool g_prune; /* --prune: skip frames Upper(F) rules out (see serve_apply) */
 static frame_data g_peek_fd;
 static uint32_t g_emit_from = 1;
 
@@ -759,7 +762,14 @@ static void serve_apply(const request_t *r)
 	size_t words = total ? (total + 63) / 64 : 1;
 	uint64_t *upper = g_new0(uint64_t, words);
 	const packetide_upper_spec_t *spec = dfilter_get_upper_spec(df);
-	if (total) packetide_upper_eval_bitmaps(spec, g_proto_bm, total, upper);
+	/* Upper(F) comes from Pass 1 protocol bitmaps, but this run dissects frames as
+	 * `tshark -2` does, where a protocol can appear only after the whole file is known
+	 * (reassembly errors, out-of-order segments). Pruning is therefore opt-in (--prune)
+	 * until M3 makes it sound against visited dissection. */
+	if (total && g_prune)
+		packetide_upper_eval_bitmaps(spec, g_proto_bm, total, upper);
+	else
+		memset(upper, 0xff, words * sizeof(uint64_t));
 
 	bool need_cols = dfilter_requires_columns(df);
 	wtap_rec rec;
@@ -800,6 +810,10 @@ static void serve_apply(const request_t *r)
 		breadcrumb(3, fn);
 		cf.provider.prev_cap = fn > 1 ? frame_data_sequence_find(cf.provider.frames, fn - 1) : NULL;
 		epan_dissect_prime_with_dfilter(edt, df);
+		/* This run sees only the frames it displays, as `tshark -2 -Y` does; the frame
+		 * list keeps the unfiltered view the packet list and trees show. */
+		const uint32_t keep_prev_dis = fd->prev_dis_num, keep_ref = fd->frame_ref_num;
+		const uint32_t keep_cum = fd->cum_bytes;
 		frame_data_set_before_dissect(fd, &elapsed, &ref, prev_dis);
 		if (ref == fd) { ref_frame = *fd; ref = &ref_frame; }
 		epan_dissect_run(edt, cf.cd_t, &rec, fd, need_cols ? &cf.cinfo : NULL);
@@ -811,6 +825,9 @@ static void serve_apply(const request_t *r)
 			if (matches->len >= FILTER_FLUSH_FRAMES) filter_flush(r->req, matches);
 		}
 		epan_dissect_reset(edt);
+		fd->prev_dis_num = keep_prev_dis;
+		fd->frame_ref_num = keep_ref;
+		fd->cum_bytes = keep_cum;
 	}
 	breadcrumb(0, 0);
 	filter_flush(r->req, matches);
@@ -916,6 +933,8 @@ packetide_serve_main(int argc, char *argv[])
 			if (ws_strtou32(argv[++i], NULL, &f)) g_hash_table_add(g_skip, GUINT_TO_POINTER(f));
 		} else if (strcmp(argv[i], "--peek") == 0) {
 			g_peek = true;
+		} else if (strcmp(argv[i], "--prune") == 0) {
+			g_prune = true;
 		} else if (strcmp(argv[i], "--emit-from") == 0 && i + 1 < argc) {
 			if (!ws_strtou32(argv[++i], NULL, &g_emit_from) || g_emit_from == 0) g_emit_from = 1;
 		} else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
@@ -1042,6 +1061,12 @@ packetide_serve_main(int argc, char *argv[])
 	nstime_set_zero(&cf.elapsed_time);
 	cf.provider.frames = new_frame_data_sequence();
 	cf.epan = session_epan_new();
+	/* As tshark/Wireshark do: name records and decryption secrets embedded in the file
+	 * (pcapng NRB/DSB) reach the dissectors as they are read. Set after
+	 * the epan session exists: setting them replays what the open already read. */
+	wtap_set_cb_new_ipv4(wth, add_ipv4_name);
+	wtap_set_cb_new_ipv6(wth, (wtap_new_ipv6_callback_t)add_ipv6_name);
+	wtap_set_cb_new_secrets(wth, secrets_wtap_callback);
 
 	wtap_rec_init(&g_p1_rec, DEFAULT_INIT_BUFFER_SIZE_2048);
 	wtap_rec_init(&sel.rec, DEFAULT_INIT_BUFFER_SIZE_2048);
