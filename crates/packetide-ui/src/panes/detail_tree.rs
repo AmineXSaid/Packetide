@@ -32,7 +32,11 @@ struct Node {
 }
 
 fn leaf(text: String) -> Node {
-    Node { id: "", text, children: vec![] }
+    Node {
+        id: "",
+        text,
+        children: vec![],
+    }
 }
 
 fn build(sel: &Selected) -> Vec<Node> {
@@ -53,7 +57,10 @@ fn build(sel: &Selected) -> Vec<Node> {
             text: format!(
                 "Interface id: {}{}",
                 e.global_iface_id(),
-                iface_name.as_deref().map(|n| format!(" ({n})")).unwrap_or_default()
+                iface_name
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default()
             ),
             children: iface_children,
         },
@@ -63,18 +70,37 @@ fn build(sel: &Selected) -> Vec<Node> {
         }),
     ];
     if e.has_ts() {
-        kids.push(leaf(format!("Arrival Time: {} UTC", format_utc(e.ts_secs, e.nsecs()))));
-        kids.push(leaf(format!("Epoch Arrival Time: {}.{:09}", e.ts_secs, e.nsecs())));
+        kids.push(leaf(format!(
+            "Arrival Time: {} UTC",
+            format_utc(e.ts_secs, e.nsecs())
+        )));
+        kids.push(leaf(format!(
+            "Epoch Arrival Time: {}.{:09}",
+            e.ts_secs,
+            e.nsecs()
+        )));
     } else {
-        kids.push(leaf("Arrival Time: not recorded (Simple Packet Block)".into()));
+        kids.push(leaf(
+            "Arrival Time: not recorded (Simple Packet Block)".into(),
+        ));
     }
     if let Some(t) = sel.rel_time {
-        kids.push(leaf(format!("Time since reference or first frame: {t:.9} seconds")));
+        kids.push(leaf(format!(
+            "Time since reference or first frame: {t:.9} seconds"
+        )));
     }
     kids.extend([
         leaf(format!("Frame Number: {no}")),
-        leaf(format!("Frame Length: {} bytes ({} bits)", e.orig_len, e.orig_len as u64 * 8)),
-        leaf(format!("Capture Length: {} bytes ({} bits)", e.cap_len, e.cap_len as u64 * 8)),
+        leaf(format!(
+            "Frame Length: {} bytes ({} bits)",
+            e.orig_len,
+            e.orig_len as u64 * 8
+        )),
+        leaf(format!(
+            "Capture Length: {} bytes ({} bits)",
+            e.cap_len,
+            e.cap_len as u64 * 8
+        )),
         leaf(format!("Block type: {}", block_kind_name(e.block_kind()))),
         leaf(format!("File offset: 0x{:x}", e.block_offset())),
     ]);
@@ -86,7 +112,9 @@ fn build(sel: &Selected) -> Vec<Node> {
             e.orig_len as u64 * 8,
             e.cap_len,
             e.cap_len as u64 * 8,
-            iface_name.map(|n| format!(" on interface {n}")).unwrap_or_default()
+            iface_name
+                .map(|n| format!(" on interface {n}"))
+                .unwrap_or_default()
         ),
         children: kids,
     }]
@@ -105,7 +133,12 @@ pub fn format_utc(secs: i64, nsecs: u32) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}.{nsecs:09}", sod / 3600, sod % 3600 / 60, sod % 60)
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}.{nsecs:09}",
+        sod / 3600,
+        sod % 3600 / 60,
+        sod % 60
+    )
 }
 
 pub struct DetailTree {
@@ -118,7 +151,12 @@ pub struct DetailTree {
 
 impl DetailTree {
     pub fn new() -> Self {
-        Self { selected: None, expanded: HashSet::from(["frame"]), toggled: None, gen_: 0 }
+        Self {
+            selected: None,
+            expanded: HashSet::from(["frame"]),
+            toggled: None,
+            gen_: 0,
+        }
     }
 
     pub fn set_selected(&mut self, s: Option<Selected>, cx: &mut Context<Self>) {
@@ -149,28 +187,46 @@ impl DetailTree {
         cx.notify();
     }
 
-    fn render_node(&self, n: &Node, depth: usize, out: &mut Vec<AnyElement>, cx: &mut Context<Self>) {
+    fn render_node(
+        &self,
+        n: &Node,
+        depth: usize,
+        out: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
         let p = PALETTE();
         let has_kids = !n.children.is_empty();
         let open = has_kids && self.expanded.contains(n.id);
         let id = n.id;
         let anim = self.toggled.filter(|(t, _, _)| *t == id);
         let chevron: AnyElement = if has_kids {
-            let icon = Icon::new(IconName::ChevronRight).size_3p5().text_color(p.muted);
+            let icon = Icon::new(IconName::ChevronRight)
+                .size_3p5()
+                .text_color(p.muted);
             match anim {
                 Some((_, opening, g)) => icon
-                    .with_animation(("chev", g), motion::animation(Motion::Swap, cx), move |i, t| {
-                        let t = if opening { t } else { 1.0 - t };
-                        i.rotate(radians(FRAC_PI_2 * t))
-                    })
+                    .with_animation(
+                        ("chev", g),
+                        motion::animation(Motion::Swap, cx),
+                        move |i, t| {
+                            let t = if opening { t } else { 1.0 - t };
+                            i.rotate(radians(FRAC_PI_2 * t))
+                        },
+                    )
                     .into_any_element(),
-                None => icon.rotate(radians(if open { FRAC_PI_2 } else { 0.0 })).into_any_element(),
+                None => icon
+                    .rotate(radians(if open { FRAC_PI_2 } else { 0.0 }))
+                    .into_any_element(),
             }
         } else {
             div().size_3p5().into_any_element()
         };
         let mut row = div()
-            .id(SharedString::from(format!("node-{}-{}", depth, n.text.len() ^ out.len())))
+            .id(SharedString::from(format!(
+                "node-{}-{}",
+                depth,
+                n.text.len() ^ out.len()
+            )))
             .h(px(ROW_H))
             .flex()
             .items_center()
@@ -184,7 +240,9 @@ impl DetailTree {
             .child(chevron)
             .child(n.text.clone());
         if has_kids {
-            row = row.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.toggle(id, cx)));
+            row = row
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.toggle(id, cx)));
         }
         out.push(row.into_any_element());
         if open {
@@ -198,9 +256,11 @@ impl DetailTree {
                 Some((_, true, g)) => {
                     let full = rows as f32 * ROW_H;
                     out.push(
-                        body.with_animation(("reveal", g), motion::animation(Motion::Enter, cx), move |b, t| {
-                            b.h(px(full * t)).opacity(t)
-                        })
+                        body.with_animation(
+                            ("reveal", g),
+                            motion::animation(Motion::Enter, cx),
+                            move |b, t| b.h(px(full * t)).opacity(t),
+                        )
                         .into_any_element(),
                     );
                 }
@@ -260,7 +320,13 @@ mod tests {
     #[test]
     fn utc_formatting() {
         assert_eq!(super::format_utc(0, 0), "1970-01-01 00:00:00.000000000");
-        assert_eq!(super::format_utc(1_700_000_000, 5), "2023-11-14 22:13:20.000000005");
-        assert_eq!(super::format_utc(951_782_400, 0), "2000-02-29 00:00:00.000000000");
+        assert_eq!(
+            super::format_utc(1_700_000_000, 5),
+            "2023-11-14 22:13:20.000000005"
+        );
+        assert_eq!(
+            super::format_utc(951_782_400, 0),
+            "2000-02-29 00:00:00.000000000"
+        );
     }
 }

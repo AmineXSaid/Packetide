@@ -1,20 +1,18 @@
-use packetide_capture::dumpcap::{
-    DumpcapController, DumpcapSpawnConfig, SyncPipeMessage,
-};
+use packetide_capture::dumpcap::{DumpcapController, DumpcapSpawnConfig, SyncPipeMessage};
 #[cfg(unix)]
 use packetide_capture::dumpcap::{run_dumpcap_list_interfaces, run_dumpcap_version};
 use packetide_core::pcapng::{
-    read_frame_entry_at, read_frames_idx, read_sections_idx, AuxBlockKind, CaptureFormat,
-    CaptureTailer, Endianness, FrameBlockKind, LiveRingTailer, BLOCK_TYPE_DARWIN_PIB,
-    BLOCK_TYPE_DSB, BLOCK_TYPE_EPB, BLOCK_TYPE_IDB, BLOCK_TYPE_NRB, BLOCK_TYPE_SHB,
-    BLOCK_TYPE_SPB, SHB_BYTE_ORDER_MAGIC,
+    AuxBlockKind, BLOCK_TYPE_DARWIN_PIB, BLOCK_TYPE_DSB, BLOCK_TYPE_EPB, BLOCK_TYPE_IDB,
+    BLOCK_TYPE_NRB, BLOCK_TYPE_SHB, BLOCK_TYPE_SPB, CaptureFormat, CaptureTailer, Endianness,
+    FrameBlockKind, LiveRingTailer, SHB_BYTE_ORDER_MAGIC, read_frame_entry_at, read_frames_idx,
+    read_sections_idx,
 };
-use packetide_core::positional_io::{SlabCacheReader, DEFAULT_MAX_CACHE_BYTES};
+use packetide_core::positional_io::{DEFAULT_MAX_CACHE_BYTES, SlabCacheReader};
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -504,7 +502,11 @@ fn gate3_mixed_endian_pcapng_and_classic_pcap() {
 
     // EOF DSB, NRB, and Darwin PIB blocks in Section 1
     let dsb_off = ng_bytes.len() as u64;
-    let dsb_block = build_generic_block(Endianness::Big, BLOCK_TYPE_DSB, &[0x54, 0x4C, 0x53, 0x4B, 1, 2, 3, 4]);
+    let dsb_block = build_generic_block(
+        Endianness::Big,
+        BLOCK_TYPE_DSB,
+        &[0x54, 0x4C, 0x53, 0x4B, 1, 2, 3, 4],
+    );
     let dsb_len = dsb_block.len() as u32;
     ng_bytes.extend_from_slice(&dsb_block);
 
@@ -514,7 +516,11 @@ fn gate3_mixed_endian_pcapng_and_classic_pcap() {
     ng_bytes.extend_from_slice(&nrb_block);
 
     let pib_off = ng_bytes.len() as u64;
-    let pib_block = build_generic_block(Endianness::Big, BLOCK_TYPE_DARWIN_PIB, &[1, 0, 0, 0, b'p', b'k', b't', 0]);
+    let pib_block = build_generic_block(
+        Endianness::Big,
+        BLOCK_TYPE_DARWIN_PIB,
+        &[1, 0, 0, 0, b'p', b'k', b't', 0],
+    );
     let pib_len = pib_block.len() as u32;
     ng_bytes.extend_from_slice(&pib_block);
 
@@ -600,11 +606,19 @@ fn gate3_mixed_endian_pcapng_and_classic_pcap() {
 
     // --- Part B: Classic .pcap (LE microseconds & BE nanoseconds) ---
     for (is_be, is_ns) in [(false, false), (true, true)] {
-        let tag = format!("classic_{}_{}", if is_be { "be" } else { "le" }, if is_ns { "ns" } else { "us" });
+        let tag = format!(
+            "classic_{}_{}",
+            if is_be { "be" } else { "le" },
+            if is_ns { "ns" } else { "us" }
+        );
         let pcap_path = dir.join(format!("{tag}.pcap"));
         let p_sec = dir.join(format!("{tag}_sec.idx"));
         let p_frm = dir.join(format!("{tag}_frm.idx"));
-        let endian = if is_be { Endianness::Big } else { Endianness::Little };
+        let endian = if is_be {
+            Endianness::Big
+        } else {
+            Endianness::Little
+        };
 
         let mut pcap = Vec::new();
         let magic: [u8; 4] = match (is_be, is_ns) {
@@ -973,7 +987,8 @@ fn gate6_short_lived_spawner_thread_keeps_dumpcap_alive() {
     {
         let rc = unsafe { libc::kill(child_pid as libc::pid_t, 0) };
         assert_eq!(
-            rc, 0,
+            rc,
+            0,
             "child {child_pid} died prematurely after spawner thread exited: {:?}",
             std::io::Error::last_os_error()
         );

@@ -14,7 +14,9 @@ pub struct FrameIndex {
 
 impl FrameIndex {
     pub fn open(frames_idx: impl AsRef<Path>) -> io::Result<Self> {
-        Ok(Self { reader: PositionalReader::open(frames_idx)? })
+        Ok(Self {
+            reader: PositionalReader::open(frames_idx)?,
+        })
     }
 
     /// Whole records currently on disk. For live captures prefer the tailer's
@@ -34,11 +36,20 @@ impl FrameIndex {
     }
 
     /// Reads up to `count` entries from `start` into `out` (cleared first); returns how many.
-    pub fn read_range(&self, start: u64, count: usize, out: &mut Vec<FrameIndexEntry>) -> io::Result<usize> {
+    pub fn read_range(
+        &self,
+        start: u64,
+        count: usize,
+        out: &mut Vec<FrameIndexEntry>,
+    ) -> io::Result<usize> {
         out.clear();
         let mut raw = vec![0u8; count * REC];
         let n = self.reader.read_at(start * REC as u64, &mut raw)? / REC;
-        out.extend(raw[..n * REC].chunks_exact(REC).map(|c| FrameIndexEntry::from_le_bytes(c.try_into().unwrap())));
+        out.extend(
+            raw[..n * REC]
+                .chunks_exact(REC)
+                .map(|c| FrameIndexEntry::from_le_bytes(c.try_into().unwrap())),
+        );
         Ok(n)
     }
 }

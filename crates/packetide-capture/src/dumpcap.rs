@@ -518,11 +518,8 @@ pub fn run_dumpcap_version(dumpcap_path: impl AsRef<Path>) -> io::Result<String>
 pub fn run_dumpcap_list_interfaces(
     dumpcap_path: impl AsRef<Path>,
 ) -> io::Result<Vec<DumpcapInterface>> {
-    let out = run_dumpcap_command_bounded(
-        dumpcap_path.as_ref(),
-        &["-D", "-M"],
-        Duration::from_secs(5),
-    )?;
+    let out =
+        run_dumpcap_command_bounded(dumpcap_path.as_ref(), &["-D", "-M"], Duration::from_secs(5))?;
     if !out.status.success() {
         return Err(io::Error::other(format!(
             "dumpcap -D -M exited with {}: {}",
@@ -577,9 +574,17 @@ fn normalize_win_path_str(s: &str) -> String {
         }
     } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         if bytes.len() >= 3 && bytes[2] == b'\\' {
-            (format!("{}:\\", stripped[..1].to_ascii_lowercase()), &stripped[3..], true)
+            (
+                format!("{}:\\", stripped[..1].to_ascii_lowercase()),
+                &stripped[3..],
+                true,
+            )
         } else {
-            (format!("{}:", stripped[..1].to_ascii_lowercase()), &stripped[2..], false)
+            (
+                format!("{}:", stripped[..1].to_ascii_lowercase()),
+                &stripped[2..],
+                false,
+            )
         }
     } else if let Some(abs_rest) = stripped.strip_prefix('\\') {
         ("\\".to_string(), abs_rest, true)
@@ -604,7 +609,7 @@ fn normalize_win_path_str(s: &str) -> String {
     }
 
     let joined_tail = parts.join("\\").to_ascii_lowercase();
-    
+
     if root.is_empty() {
         joined_tail
     } else if joined_tail.is_empty() {
@@ -687,9 +692,11 @@ fn win_upcase_u16(cu: u16) -> u16 {
     if let Some(ch) = char::from_u32(cu as u32) {
         let mut up = ch.to_uppercase();
         if let Some(first) = up.next()
-            && up.next().is_none() && (first as u32) <= 0xFFFF {
-                return first as u16;
-            }
+            && up.next().is_none()
+            && (first as u32) <= 0xFFFF
+        {
+            return first as u16;
+        }
     }
     cu
 }
@@ -737,7 +744,8 @@ where
         map.insert(upper, (k, v_clean));
     }
 
-    let sanitized_path = sanitize_windows_path(existing_path.as_deref(), working_dir, worker_dll_dir);
+    let sanitized_path =
+        sanitize_windows_path(existing_path.as_deref(), working_dir, worker_dll_dir);
     let path_val_u16: Vec<u16> = sanitized_path
         .encode_utf16()
         .filter(|&c| c != 0u16)
@@ -1101,39 +1109,38 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use super::*;
-    use std::ffi::{c_void, OsStr};
+    use std::ffi::{OsStr, c_void};
     use std::fs::File;
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, SetHandleInformation, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED,
-        GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+        CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
+        GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
         WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, WriteFile, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE,
-        FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-        PIPE_ACCESS_OUTBOUND,
+        CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_OUTBOUND, WriteFile,
     };
     use windows_sys::Win32::System::IO::{CancelIo, GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-        SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
     };
     use windows_sys::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
         PIPE_WAIT,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
-        InitializeProcThreadAttributeList, ResumeThread, TerminateProcess,
-        UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW,
-        CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-        STARTF_USESTDHANDLES, STARTUPINFOEXW,
+        CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateEventW,
+        CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        GetExitCodeProcess, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+        STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute, WaitForMultipleObjects,
+        WaitForSingleObject,
     };
 
     static SIGNAL_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1291,7 +1298,8 @@ mod platform {
             }
             let job_guard = HandleGuard(job);
 
-            let mut job_limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            let mut job_limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
+                unsafe { std::mem::zeroed() };
             job_limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
             let set_ok = unsafe {
                 SetInformationJobObject(
@@ -1479,9 +1487,8 @@ mod platform {
                         unsafe { WaitForMultipleObjects(2, wait_handles.as_ptr(), 0, 15000) };
                     if wait_res == WAIT_OBJECT_0 {
                         let mut dummy: u32 = 0;
-                        let _ = unsafe {
-                            GetOverlappedResult(signal_pipe, &connect_ov, &mut dummy, 0)
-                        };
+                        let _ =
+                            unsafe { GetOverlappedResult(signal_pipe, &connect_ov, &mut dummy, 0) };
                     } else if wait_res == WAIT_OBJECT_0 + 1 {
                         // Child exited early: cancel pending overlapped op and
                         // drain completion before stack `connect_ov` is dropped,
@@ -1514,17 +1521,19 @@ mod platform {
 
             let mut pipe_file = unsafe { File::from_raw_handle(sync_read_guard.into_raw() as _) };
             let (tx, rx) = mpsc::channel();
-            let reader_thread = std::thread::spawn(move || loop {
-                match read_sync_msg(&mut pipe_file) {
-                    Ok(Some(msg)) => {
-                        if tx.send(Ok(msg)).is_err() {
+            let reader_thread = std::thread::spawn(move || {
+                loop {
+                    match read_sync_msg(&mut pipe_file) {
+                        Ok(Some(msg)) => {
+                            if tx.send(Ok(msg)).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
                             break;
                         }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                        break;
                     }
                 }
             });
@@ -1541,11 +1550,7 @@ mod platform {
         }
 
         pub fn pid(&self) -> Option<u32> {
-            if self.stopped {
-                None
-            } else {
-                Some(self.pid)
-            }
+            if self.stopped { None } else { Some(self.pid) }
         }
 
         pub fn receiver(&self) -> &Receiver<io::Result<SyncPipeMessage>> {
@@ -1559,8 +1564,7 @@ mod platform {
             self.stopped = true;
 
             if !self.signal_pipe.is_null() && self.signal_pipe != INVALID_HANDLE_VALUE {
-                let write_event =
-                    unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+                let write_event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
                 if !write_event.is_null() {
                     let _ev_guard = HandleGuard(write_event);
                     let mut write_ov: OVERLAPPED = unsafe { std::mem::zeroed() };
@@ -1586,7 +1590,8 @@ mod platform {
                             unsafe {
                                 let _ = CancelIo(self.signal_pipe);
                                 let mut dummy: u32 = 0;
-                                let _ = GetOverlappedResult(self.signal_pipe, &write_ov, &mut dummy, 1);
+                                let _ =
+                                    GetOverlappedResult(self.signal_pipe, &write_ov, &mut dummy, 1);
                             }
                         }
                     }
@@ -1734,7 +1739,9 @@ mod tests {
         let wd = Path::new("/tmp/wireshark_dir");
         let worker_dir = Path::new("C:\\app\\worker");
         let sanitized = sanitize_windows_path(
-            Some("C:\\app\\worker;C:\\Windows\\System32;C:\\app\\Worker\\bin;C:\\Users\\worker\\AppData\\Local\\Npcap;/tmp/wireshark_dir;C:\\Npcap"),
+            Some(
+                "C:\\app\\worker;C:\\Windows\\System32;C:\\app\\Worker\\bin;C:\\Users\\worker\\AppData\\Local\\Npcap;/tmp/wireshark_dir;C:\\Npcap",
+            ),
             wd,
             Some(worker_dir),
         );
@@ -1751,7 +1758,8 @@ mod tests {
 
         // Guard ';' in working_dir when prepending to PATH
         let evil_wd = Path::new("C:\\dir;C:\\injected");
-        let guarded = sanitize_windows_path(Some("C:\\Windows\\System32"), evil_wd, Some(worker_dir));
+        let guarded =
+            sanitize_windows_path(Some("C:\\Windows\\System32"), evil_wd, Some(worker_dir));
         assert_eq!(guarded, "C:\\Windows\\System32");
 
         let block = build_unicode_env_block_from_pairs(
@@ -1772,12 +1780,16 @@ mod tests {
         assert!(block.ends_with(&[0, 0]));
         let decoded = String::from_utf16_lossy(&block[..block.len() - 1]);
         let entries: Vec<&str> = decoded.split('\0').filter(|s| !s.is_empty()).collect();
-        assert!(entries
-            .iter()
-            .any(|e| e.starts_with("Path=/tmp/wireshark_dir;C:\\Windows")));
-        assert!(!entries
-            .iter()
-            .any(|e| e.to_ascii_lowercase().contains("c:\\app\\worker")));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.starts_with("Path=/tmp/wireshark_dir;C:\\Windows"))
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|e| e.to_ascii_lowercase().contains("c:\\app\\worker"))
+        );
     }
 
     #[test]
@@ -1844,9 +1856,18 @@ mod tests {
             .split(|&c| c == 0)
             .filter(|s| !s.is_empty())
             .collect();
-        let p0 = entries2.iter().position(|e| e.starts_with(&[0xD800, b'=' as u16])).unwrap();
-        let p1 = entries2.iter().position(|e| e.starts_with(&[0xD801, b'=' as u16])).unwrap();
-        let p2 = entries2.iter().position(|e| e.starts_with(&[0xE000, b'=' as u16])).unwrap();
+        let p0 = entries2
+            .iter()
+            .position(|e| e.starts_with(&[0xD800, b'=' as u16]))
+            .unwrap();
+        let p1 = entries2
+            .iter()
+            .position(|e| e.starts_with(&[0xD801, b'=' as u16]))
+            .unwrap();
+        let p2 = entries2
+            .iter()
+            .position(|e| e.starts_with(&[0xE000, b'=' as u16]))
+            .unwrap();
         assert!(p0 < p1 && p1 < p2);
     }
 
@@ -2016,10 +2037,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "packetide_h3_pgid_{}_{nanos}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("packetide_h3_pgid_{}_{nanos}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let script = dir.join("leader_exits_with_grandchild.sh");
         let gc_pid_file = dir.join("grandchild.pid");
@@ -2068,7 +2087,10 @@ mod tests {
         let is_zombie = |pid: libc::pid_t| {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .ok()
-                .and_then(|s| s.rsplit_once(')').map(|(_, rest)| rest.trim_start().starts_with('Z')))
+                .and_then(|s| {
+                    s.rsplit_once(')')
+                        .map(|(_, rest)| rest.trim_start().starts_with('Z'))
+                })
                 .unwrap_or(false)
         };
         let mut group_gone = false;
@@ -2086,7 +2108,10 @@ mod tests {
         }
         assert!(group_gone, "process group {pgid} still has live members");
         let gc_rc = unsafe { libc::kill(gc_pid, 0) };
-        assert!(gc_rc != 0 || is_zombie(gc_pid), "grandchild {gc_pid} survived stop()");
+        assert!(
+            gc_rc != 0 || is_zombie(gc_pid),
+            "grandchild {gc_pid} survived stop()"
+        );
 
         // Verify source ordering: child_exited_unreaped (waitid WNOWAIT) -> killpg -> child.wait()
         let src = include_str!("dumpcap.rs");
@@ -2101,7 +2126,9 @@ mod tests {
         assert!(helper_body.contains("libc::WNOWAIT"));
         let stop_body = &src[fn_start..fn_end];
         let pos_probe = stop_body.find("Self::child_exited_unreaped(pid)").unwrap();
-        let pos_killpg = stop_body.find("libc::killpg(self.pgid, libc::SIGKILL)").unwrap();
+        let pos_killpg = stop_body
+            .find("libc::killpg(self.pgid, libc::SIGKILL)")
+            .unwrap();
         let pos_wait = stop_body.find("let wait_res = child.wait();").unwrap();
         assert!(pos_probe < pos_killpg && pos_killpg < pos_wait);
         assert!(
@@ -2147,7 +2174,9 @@ mod tests {
         let worker_dir = Path::new("/tmp/app/worker");
         let wd = Path::new("/tmp/wireshark");
         let sanitized = sanitize_unix_path_with_worker(
-            Some("/tmp/app/worker:/tmp/app/Worker:/tmp/app/foo/../worker/bin:/tmp/app/worker/:/tmp/app/worker_other:/usr/bin"),
+            Some(
+                "/tmp/app/worker:/tmp/app/Worker:/tmp/app/foo/../worker/bin:/tmp/app/worker/:/tmp/app/worker_other:/usr/bin",
+            ),
             wd,
             Some(worker_dir),
         );

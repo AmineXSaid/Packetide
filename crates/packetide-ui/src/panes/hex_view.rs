@@ -16,7 +16,11 @@ pub struct HexView {
 
 impl HexView {
     pub fn new() -> Self {
-        Self { bytes: None, loading: false, scroll: UniformListScrollHandle::new() }
+        Self {
+            bytes: None,
+            loading: false,
+            scroll: UniformListScrollHandle::new(),
+        }
     }
 
     pub fn set_loading(&mut self, cx: &mut Context<Self>) {
@@ -42,7 +46,16 @@ pub fn format_row(bytes: &[u8], row: usize) -> (String, String, String) {
         }
         hex.push_str(&format!("{b:02x} "));
     }
-    let ascii = chunk.iter().map(|&b| if (0x20..0x7f).contains(&b) { b as char } else { '.' }).collect();
+    let ascii = chunk
+        .iter()
+        .map(|&b| {
+            if (0x20..0x7f).contains(&b) {
+                b as char
+            } else {
+                '.'
+            }
+        })
+        .collect();
     (format!("{start:04x}"), hex, ascii)
 }
 
@@ -58,7 +71,11 @@ impl Render for HexView {
                 .justify_center()
                 .text_color(p.subtle)
                 .font_family(crate::theme::UI_FONT)
-                .child(if self.loading { "" } else { "Packet bytes appear here" })
+                .child(if self.loading {
+                    ""
+                } else {
+                    "Packet bytes appear here"
+                })
                 .into_any_element();
         };
         let rows = bytes.len().div_ceil(BYTES_PER_ROW);

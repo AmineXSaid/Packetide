@@ -391,9 +391,10 @@ impl AsciiMonoAtlas {
             underline: None,
             strikethrough: None,
         };
-        let shaped_zero = window
-            .text_system()
-            .shape_line(SharedString::from("0"), font_size, &[zero_run], None);
+        let shaped_zero =
+            window
+                .text_system()
+                .shape_line(SharedString::from("0"), font_size, &[zero_run], None);
         let measured_advance = shaped_zero.width;
         let measured_f32 = f32::from(measured_advance);
         let primary_font_id: Option<FontId> = if shaped_zero.runs.len() == 1 {

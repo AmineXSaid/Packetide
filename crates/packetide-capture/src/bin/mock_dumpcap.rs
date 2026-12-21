@@ -1,6 +1,6 @@
 use packetide_capture::dumpcap::{
-    write_nested_error_msg, write_sync_msg, SP_BAD_FILTER, SP_DROPS, SP_FILE, SP_PACKET_COUNT,
-    SP_QUIT,
+    SP_BAD_FILTER, SP_DROPS, SP_FILE, SP_PACKET_COUNT, SP_QUIT, write_nested_error_msg,
+    write_sync_msg,
 };
 use packetide_core::pcapng::{
     BLOCK_TYPE_EPB, BLOCK_TYPE_IDB, BLOCK_TYPE_ISB, BLOCK_TYPE_SHB, SHB_BYTE_ORDER_MAGIC,
@@ -9,8 +9,8 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -45,7 +45,10 @@ fn open_sync_pipe_writer(fd_str: &str) -> io::Result<File> {
         )
     })?;
     if fd < 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative -Z fd"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "negative -Z fd",
+        ));
     }
     Ok(unsafe { File::from_raw_fd(fd) })
 }
@@ -175,7 +178,8 @@ fn parse_args() -> Result<CliConfig, String> {
             }
             "--signal-pipe" => {
                 i += 1;
-                cfg.signal_pipe_id = Some(args.get(i).ok_or("--signal-pipe requires value")?.clone());
+                cfg.signal_pipe_id =
+                    Some(args.get(i).ok_or("--signal-pipe requires value")?.clone());
             }
             "--packets" => {
                 i += 1;
@@ -346,7 +350,7 @@ fn write_fragmented_epb(
     payload: &[u8],
 ) -> io::Result<usize> {
     let cap_len = payload.len() as u32;
-    let pad_len = (4 - (payload.len() & 3)) & 3 ;
+    let pad_len = (4 - (payload.len() & 3)) & 3;
     let total_len = 28 + payload.len() as u32 + pad_len as u32 + 4;
 
     let ts_high = (ts_us >> 32) as u32;
@@ -396,9 +400,10 @@ fn open_capture_file(
     };
 
     if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
 
     if let Some(max_files) = cfg.ring_files {
         while active_ring_paths.len() >= max_files {
@@ -513,37 +518,40 @@ fn main() {
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
         if let Some(max_p) = cfg.max_packets
-            && emitted_total >= max_p {
-                if cfg.wait_stop {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
-                }
-                break;
+            && emitted_total >= max_p
+        {
+            if cfg.wait_stop {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
             }
+            break;
+        }
 
         // Rotate if ring file size limit reached.
         if let Some(limit) = ring_limit_bytes
-            && cur_file_bytes >= limit && emitted_in_file > 0 {
-                let _ = send_sp_count(&mut sync_pipe, unnotified_packets);
-                unnotified_packets = 0;
+            && cur_file_bytes >= limit
+            && emitted_in_file > 0
+        {
+            let _ = send_sp_count(&mut sync_pipe, unnotified_packets);
+            unnotified_packets = 0;
 
-                let isb = build_isb(emitted_in_file, cfg.drops);
-                let _ = cur_file.write_all(&isb);
-                let _ = cur_file.flush();
-                let _ = cur_file.sync_all();
-                drop(cur_file);
+            let isb = build_isb(emitted_in_file, cfg.drops);
+            let _ = cur_file.write_all(&isb);
+            let _ = cur_file.flush();
+            let _ = cur_file.sync_all();
+            drop(cur_file);
 
-                ring_seq += 1;
-                let (next_path, next_file, hdr_bytes) =
-                    open_capture_file(&cfg, ring_seq, &mut active_ring_paths)
-                        .expect("failed to rotate ring capture file");
-                cur_path = next_path;
-                cur_file = next_file;
-                cur_file_bytes = hdr_bytes;
-                emitted_in_file = 0;
+            ring_seq += 1;
+            let (next_path, next_file, hdr_bytes) =
+                open_capture_file(&cfg, ring_seq, &mut active_ring_paths)
+                    .expect("failed to rotate ring capture file");
+            cur_path = next_path;
+            cur_file = next_file;
+            cur_file_bytes = hdr_bytes;
+            emitted_in_file = 0;
 
-                let _ = send_sp_file(&mut sync_pipe, &cur_path);
-            }
+            let _ = send_sp_file(&mut sync_pipe, &cur_path);
+        }
 
         let payload_len = cfg.payload_size.max(4);
         let mut payload = vec![0u8; payload_len];

@@ -30,4 +30,3 @@ pub enum SyncPipeMessage {
         payload: Vec<u8>,
     },
 }
-

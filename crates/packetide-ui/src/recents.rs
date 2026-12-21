@@ -20,7 +20,10 @@ fn store_path() -> PathBuf {
 }
 
 pub fn load() -> Vec<Recent> {
-    std::fs::read(store_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    std::fs::read(store_path())
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
 }
 
 pub fn save(list: &[Recent]) {
@@ -37,13 +40,24 @@ pub fn save(list: &[Recent]) {
 }
 
 pub fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 /// Moves `path` to the front (most recent first).
 pub fn touch(list: &mut Vec<Recent>, path: &Path, size: u64, frames: u64) {
     list.retain(|r| r.path != path);
-    list.insert(0, Recent { path: path.to_path_buf(), size, frames, opened_unix: now_unix() });
+    list.insert(
+        0,
+        Recent {
+            path: path.to_path_buf(),
+            size,
+            frames,
+            opened_unix: now_unix(),
+        },
+    );
     list.truncate(MAX);
 }
 
@@ -55,7 +69,11 @@ pub fn human_size(b: u64) -> String {
         v /= 1024.0;
         i += 1;
     }
-    if i == 0 { format!("{b} B") } else { format!("{v:.1} {}", U[i]) }
+    if i == 0 {
+        format!("{b} B")
+    } else {
+        format!("{v:.1} {}", U[i])
+    }
 }
 
 pub fn human_ago(then: u64, now: u64) -> String {

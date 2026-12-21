@@ -65,8 +65,14 @@ pub enum Check {
     Empty,
     Valid(Expr),
     /// Well-formed, but uses a field only the dissection engine knows.
-    NeedsDissector { field: String, span: Range<usize> },
-    Invalid { message: String, span: Range<usize> },
+    NeedsDissector {
+        field: String,
+        span: Range<usize>,
+    },
+    Invalid {
+        message: String,
+        span: Range<usize>,
+    },
 }
 
 impl Check {
@@ -84,13 +90,21 @@ pub fn check(src: &str) -> Check {
         Ok(t) => t,
         Err((message, span)) => return Check::Invalid { message, span },
     };
-    let mut p = Parser { toks: &toks, pos: 0, src_len: src.len(), deferred: None };
+    let mut p = Parser {
+        toks: &toks,
+        pos: 0,
+        src_len: src.len(),
+        deferred: None,
+    };
     let r = p.or();
     match r {
         Err((message, span)) => Check::Invalid { message, span },
         Ok(e) => {
             if let Some(t) = toks.get(p.pos) {
-                return Check::Invalid { message: format!("Unexpected \"{}\"", &src[t.span.clone()]), span: t.span.clone() };
+                return Check::Invalid {
+                    message: format!("Unexpected \"{}\"", &src[t.span.clone()]),
+                    span: t.span.clone(),
+                };
             }
             match p.deferred {
                 Some((field, span)) => Check::NeedsDissector { field, span },
@@ -184,11 +198,17 @@ fn lex(src: &str) -> Result<Vec<Token>, (String, Range<usize>)> {
                 b')' => (Tok::RParen, 1),
                 b'0'..=b'9' => {
                     let mut j = i;
-                    while j < b.len() && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'.' | b':' | b'/')) {
+                    while j < b.len()
+                        && (b[j].is_ascii_alphanumeric() || matches!(b[j], b'.' | b':' | b'/'))
+                    {
                         j += 1;
                     }
                     let s = &src[i..j];
-                    let v = if let Some(h) = s.strip_prefix("0x") { u64::from_str_radix(h, 16) } else { s.parse() };
+                    let v = if let Some(h) = s.strip_prefix("0x") {
+                        u64::from_str_radix(h, 16)
+                    } else {
+                        s.parse()
+                    };
                     match v {
                         Ok(v) => (Tok::Num(v), j - i),
                         Err(_) => (Tok::Lit(s.to_string()), j - i),
@@ -196,7 +216,12 @@ fn lex(src: &str) -> Result<Vec<Token>, (String, Range<usize>)> {
                 }
                 c if c.is_ascii_alphabetic() || c == b'_' => {
                     let mut j = i;
-                    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'.' || b[j] == b'_' || b[j] == b'-') {
+                    while j < b.len()
+                        && (b[j].is_ascii_alphanumeric()
+                            || b[j] == b'.'
+                            || b[j] == b'_'
+                            || b[j] == b'-')
+                    {
                         j += 1;
                     }
                     let w = &src[i..j];
@@ -216,12 +241,18 @@ fn lex(src: &str) -> Result<Vec<Token>, (String, Range<usize>)> {
                 }
                 _ => {
                     let ch = src[i..].chars().next().unwrap();
-                    return Err((format!("\"{ch}\" is not allowed here"), i..i + ch.len_utf8()));
+                    return Err((
+                        format!("\"{ch}\" is not allowed here"),
+                        i..i + ch.len_utf8(),
+                    ));
                 }
             },
         };
         i += len;
-        out.push(Token { tok, span: start..i });
+        out.push(Token {
+            tok,
+            span: start..i,
+        });
     }
     Ok(out)
 }
@@ -281,7 +312,11 @@ impl Parser<'_> {
             Tok::LParen => {
                 let e = self.or()?;
                 if self.peek() != Some(&Tok::RParen) {
-                    let span = self.toks.get(self.pos).map(|t| t.span.clone()).unwrap_or(self.end_span());
+                    let span = self
+                        .toks
+                        .get(self.pos)
+                        .map(|t| t.span.clone())
+                        .unwrap_or(self.end_span());
                     return Err(("Missing \")\"".into(), span));
                 }
                 self.pos += 1;
@@ -302,10 +337,19 @@ impl Parser<'_> {
                 if let Some(Tok::Op(op)) = self.peek().cloned() {
                     self.pos += 1;
                     let v = match self.toks.get(self.pos) {
-                        Some(Token { tok: Tok::Num(v), .. }) => *v,
+                        Some(Token {
+                            tok: Tok::Num(v), ..
+                        }) => *v,
                         // Addresses, names and floats only belong to M2 fields.
-                        Some(Token { tok: Tok::Ident(_) | Tok::Lit(_), .. }) if field.is_none() => 0,
-                        Some(t @ Token { tok: Tok::Lit(l), .. }) => {
+                        Some(Token {
+                            tok: Tok::Ident(_) | Tok::Lit(_),
+                            ..
+                        }) if field.is_none() => 0,
+                        Some(
+                            t @ Token {
+                                tok: Tok::Lit(l), ..
+                            },
+                        ) => {
                             return Err((format!("\"{l}\" is not a whole number"), t.span.clone()));
                         }
                         Some(t) => return Err(("Expected a number".into(), t.span.clone())),
@@ -326,7 +370,11 @@ mod tests {
     use super::*;
 
     fn entry(len: u32, cap: u32) -> FrameIndexEntry {
-        FrameIndexEntry { cap_len: cap, orig_len: len, ..Default::default() }
+        FrameIndexEntry {
+            cap_len: cap,
+            orig_len: len,
+            ..Default::default()
+        }
     }
 
     fn run(src: &str, no: u64, e: &FrameIndexEntry) -> bool {
@@ -372,7 +420,10 @@ mod tests {
             o => panic!("{o:?}"),
         }
         assert!(matches!(check("dns"), Check::NeedsDissector { .. }));
-        assert!(matches!(check("ip.src == 10.0.0.1"), Check::NeedsDissector { .. }));
+        assert!(matches!(
+            check("ip.src == 10.0.0.1"),
+            Check::NeedsDissector { .. }
+        ));
         assert!(!check("http").is_runnable());
     }
 

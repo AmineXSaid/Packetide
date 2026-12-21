@@ -6,7 +6,15 @@ fn main() {
     let mb = r.file_len as f64 / 1048576.0;
     println!(
         "{:?}: {} frames, {:.0} MB in {:.2?} ({:.0} MB/s), blake3={}",
-        r.format, r.frames, mb, r.elapsed, mb / r.elapsed.as_secs_f64(),
-        r.blake3.iter().take(8).map(|b| format!("{b:02x}")).collect::<String>()
+        r.format,
+        r.frames,
+        mb,
+        r.elapsed,
+        mb / r.elapsed.as_secs_f64(),
+        r.blake3
+            .iter()
+            .take(8)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
     );
 }

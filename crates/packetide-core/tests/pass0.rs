@@ -11,7 +11,10 @@ impl TempDir {
         let p = std::env::temp_dir().join(format!(
             "packetide_core_{tag}_{}_{}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         std::fs::create_dir_all(&p).unwrap();
         Self(p)
@@ -83,7 +86,10 @@ fn pcapng_pass0_indexes_every_frame_at_exact_offsets() {
     assert_eq!(r.frames, 10_000);
     assert_eq!(r.blake3, *blake3::hash(&bytes).as_bytes());
     assert_eq!(progress.frames.load(Ordering::Relaxed), 10_000);
-    assert_eq!(progress.indexed_bytes.load(Ordering::Relaxed), bytes.len() as u64);
+    assert_eq!(
+        progress.indexed_bytes.load(Ordering::Relaxed),
+        bytes.len() as u64
+    );
     assert_eq!(r.sections.sections.len(), 1);
     assert_eq!(r.sections.interfaces.len(), 1);
     assert_eq!(r.sections.interfaces[0].link_type, 1);
@@ -110,7 +116,13 @@ fn classic_pcap_big_endian_nanosecond() {
     let bytes = classic_pcap_ns_be(500);
     let cap = write(&t.0, "a.pcap", &bytes);
     let r = pass0::run(&cap, &t.0.join("idx"), &Pass0Progress::default()).unwrap();
-    assert_eq!(r.format, CaptureFormat::ClassicPcap { is_ns: true, endian: Endianness::Big });
+    assert_eq!(
+        r.format,
+        CaptureFormat::ClassicPcap {
+            is_ns: true,
+            endian: Endianness::Big
+        }
+    );
     assert_eq!(r.frames, 500);
     let idx = FrameIndex::open(&r.frames_idx_path).unwrap();
     let e = idx.get(499).unwrap();
@@ -153,7 +165,10 @@ fn cache_rejects_truncated_frames_idx_and_missing_meta() {
     open_or_scan(&cap, &root, &Pass0Progress::default()).unwrap();
     let dir = index_dir_for(&root, &cap).unwrap();
 
-    let f = std::fs::OpenOptions::new().write(true).open(dir.join("frames.idx")).unwrap();
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join("frames.idx"))
+        .unwrap();
     f.set_len(999 * 32).unwrap();
     drop(f);
     let r = open_or_scan(&cap, &root, &Pass0Progress::default()).unwrap();
@@ -161,7 +176,11 @@ fn cache_rejects_truncated_frames_idx_and_missing_meta() {
     assert_eq!(r.result.frames, 1_000);
 
     std::fs::remove_file(dir.join("pass0.meta")).unwrap();
-    assert!(!open_or_scan(&cap, &root, &Pass0Progress::default()).unwrap().reused);
+    assert!(
+        !open_or_scan(&cap, &root, &Pass0Progress::default())
+            .unwrap()
+            .reused
+    );
     assert!(file_stamp(&cap).unwrap().len == bytes.len() as u64);
 }
 
@@ -175,7 +194,12 @@ fn cancel_stops_scan_without_stamping_cache() {
     p.cancel.store(true, Ordering::Relaxed);
     let err = open_or_scan(&cap, &root, &p).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
-    assert!(!index_dir_for(&root, &cap).unwrap().join("pass0.meta").exists());
+    assert!(
+        !index_dir_for(&root, &cap)
+            .unwrap()
+            .join("pass0.meta")
+            .exists()
+    );
 }
 
 #[test]
@@ -198,24 +222,63 @@ fn tshark_parity_on_frame_index() {
     let (ng, _) = pcapng(3_000);
     for (name, bytes) in [("a.pcapng", ng), ("b.pcap", classic_pcap_ns_be(700))] {
         let cap = write(&t.0, name, &bytes);
-        let r = pass0::run(&cap, &t.0.join(format!("idx_{name}")), &Pass0Progress::default()).unwrap();
+        let r = pass0::run(
+            &cap,
+            &t.0.join(format!("idx_{name}")),
+            &Pass0Progress::default(),
+        )
+        .unwrap();
         let out = std::process::Command::new("tshark")
-            .args(["-r"]).arg(&cap)
-            .args(["-T", "fields", "-e", "frame.time_epoch", "-e", "frame.cap_len", "-e", "frame.len"])
+            .args(["-r"])
+            .arg(&cap)
+            .args([
+                "-T",
+                "fields",
+                "-e",
+                "frame.time_epoch",
+                "-e",
+                "frame.cap_len",
+                "-e",
+                "frame.len",
+            ])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-        let lines: Vec<String> = String::from_utf8(out.stdout).unwrap().lines().map(str::to_owned).collect();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let lines: Vec<String> = String::from_utf8(out.stdout)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
         assert_eq!(lines.len() as u64, r.frames, "{name}: frame count");
         let idx = FrameIndex::open(&r.frames_idx_path).unwrap();
         for (i, line) in lines.iter().enumerate() {
             let f: Vec<&str> = line.split('\t').collect();
             let e = idx.get(i as u64).unwrap();
             let (s, ns) = f[0].split_once('.').unwrap();
-            assert_eq!(s.parse::<i64>().unwrap(), e.ts_secs, "{name} frame {i} secs");
-            assert_eq!(format!("{ns:0<9}")[..9].parse::<u32>().unwrap(), e.nsecs(), "{name} frame {i} nsecs");
-            assert_eq!(f[1].parse::<u32>().unwrap(), e.cap_len, "{name} frame {i} cap_len");
-            assert_eq!(f[2].parse::<u32>().unwrap(), e.orig_len, "{name} frame {i} orig_len");
+            assert_eq!(
+                s.parse::<i64>().unwrap(),
+                e.ts_secs,
+                "{name} frame {i} secs"
+            );
+            assert_eq!(
+                format!("{ns:0<9}")[..9].parse::<u32>().unwrap(),
+                e.nsecs(),
+                "{name} frame {i} nsecs"
+            );
+            assert_eq!(
+                f[1].parse::<u32>().unwrap(),
+                e.cap_len,
+                "{name} frame {i} cap_len"
+            );
+            assert_eq!(
+                f[2].parse::<u32>().unwrap(),
+                e.orig_len,
+                "{name} frame {i} orig_len"
+            );
         }
     }
 }

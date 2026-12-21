@@ -1,4 +1,5 @@
 mod app;
+mod elevate;
 mod filter;
 mod model;
 mod motion;
@@ -11,7 +12,16 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 fn main() {
-    let open_arg = std::env::args_os().nth(1).map(std::path::PathBuf::from);
+    // `packetide <file>` opens a capture; `packetide --capture <iface>` starts capturing
+    // (used when restarting elevated for Npcap admin-only mode).
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let (open_arg, capture_arg) = match args.as_slice() {
+        [flag, iface, ..] if flag == "--capture" => {
+            (None, Some(iface.to_string_lossy().into_owned()))
+        }
+        [file, ..] => (Some(std::path::PathBuf::from(file)), None),
+        [] => (None, None),
+    };
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
@@ -19,9 +29,12 @@ fn main() {
             theme::install(cx);
             app::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
-            let open_arg = open_arg.clone();
+            let (open_arg, capture_arg) = (open_arg.clone(), capture_arg.clone());
             gpui_kit::open_window(
-                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..TitleBar::window_options() },
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..TitleBar::window_options()
+                },
                 cx,
                 move |window, cx| {
                     let shell = cx.new(|cx| app::Shell::new(window, cx));
@@ -29,6 +42,9 @@ fn main() {
                         window.focus(&s.focus_handle(), cx);
                         if let Some(p) = open_arg {
                             s.open_from_cli(p, window, cx);
+                        }
+                        if let Some(iface) = capture_arg {
+                            s.capture_from_cli(iface, cx);
                         }
                         if let Ok(script) = std::env::var("PACKETIDE_SCRIPT") {
                             s.run_script(script, window, cx);

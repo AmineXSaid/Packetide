@@ -59,12 +59,8 @@ mod platform {
             {
                 use std::os::unix::io::AsRawFd;
                 unsafe {
-                    let _ = libc::posix_fadvise(
-                        self.file.as_raw_fd(),
-                        0,
-                        0,
-                        libc::POSIX_FADV_RANDOM,
-                    );
+                    let _ =
+                        libc::posix_fadvise(self.file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM);
                 }
             }
             Ok(())
@@ -79,14 +75,13 @@ mod platform {
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_HANDLE_EOF, ERROR_IO_PENDING, GENERIC_READ, HANDLE,
+        CloseHandle, ERROR_HANDLE_EOF, ERROR_IO_PENDING, GENERIC_READ, GetLastError, HANDLE,
         INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FileIoPriorityHintInfo, GetFileSizeEx, IoPriorityHintLow, ReadFile,
-        SetFileInformationByHandle, FILE_FLAG_OVERLAPPED, FILE_FLAG_RANDOM_ACCESS,
-        FILE_IO_PRIORITY_HINT_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        OPEN_EXISTING,
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_FLAG_RANDOM_ACCESS, FILE_IO_PRIORITY_HINT_INFO,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileIoPriorityHintInfo,
+        GetFileSizeEx, IoPriorityHintLow, OPEN_EXISTING, ReadFile, SetFileInformationByHandle,
     };
     use windows_sys::Win32::System::IO::{GetOverlappedResult, OVERLAPPED};
     use windows_sys::Win32::System::Threading::CreateEventW;
@@ -289,10 +284,8 @@ fn normalize_windows_path_str(raw: &str, force_prefix: bool) -> String {
     }
 
     let bytes = replaced.as_bytes();
-    let is_drive_abs = bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && bytes[2] == b'\\';
+    let is_drive_abs =
+        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\';
 
     if is_drive_abs && (force_prefix || replaced.len() >= 248) {
         let drive = &replaced[..2];
@@ -304,6 +297,64 @@ fn normalize_windows_path_str(raw: &str, force_prefix: bool) -> String {
     }
 
     replaced
+}
+
+/// Opens `path` for one front-to-back pass with a sequential read-ahead hint and low I/O
+/// priority (Windows: `FILE_FLAG_SEQUENTIAL_SCAN` + `IoPriorityHintLow`; Linux:
+/// `POSIX_FADV_SEQUENTIAL` + idle I/O class for the calling thread). Hints are best-effort.
+pub fn open_sequential_low(path: &Path) -> io::Result<std::fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_SEQUENTIAL_SCAN, FILE_IO_PRIORITY_HINT_INFO, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, FileIoPriorityHintInfo, IoPriorityHintLow,
+            OPEN_EXISTING, SetFileInformationByHandle,
+        };
+        let normalized = normalize_windows_open_path(path);
+        let mut wide: Vec<u16> = normalized.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_SEQUENTIAL_SCAN,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let info = FILE_IO_PRIORITY_HINT_INFO {
+            PriorityHint: IoPriorityHintLow,
+        };
+        unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileIoPriorityHintInfo,
+                &info as *const FILE_IO_PRIORITY_HINT_INFO as *const std::ffi::c_void,
+                std::mem::size_of::<FILE_IO_PRIORITY_HINT_INFO>() as u32,
+            );
+            Ok(std::fs::File::from_raw_handle(handle as _))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let file = std::fs::File::open(path)?;
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::io::AsRawFd;
+            let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
+            // ioprio_set(IOPRIO_WHO_PROCESS, 0 = calling thread, IOPRIO_CLASS_IDLE << 13).
+            let _ = libc::syscall(libc::SYS_ioprio_set, 1, 0, 3 << 13);
+        }
+        Ok(file)
+    }
 }
 
 #[cfg(windows)]
@@ -447,9 +498,8 @@ impl SlabCacheInner {
         } else if self.nodes.len() < self.max_slabs {
             let mut data = vec![0u8; SLAB_SIZE].into_boxed_slice();
             data[..valid_len].copy_from_slice(&buf[..valid_len]);
-            let data: Box<[u8; SLAB_SIZE]> = data
-                .try_into()
-                .expect("slice length matches SLAB_SIZE");
+            let data: Box<[u8; SLAB_SIZE]> =
+                data.try_into().expect("slice length matches SLAB_SIZE");
             let idx = self.nodes.len();
             self.nodes.push(LruNode {
                 slab_idx,
@@ -516,6 +566,9 @@ impl SlabCacheInner {
 
 pub struct SlabCacheReader {
     reader: Arc<PositionalReader>,
+    /// When set, `file_len` reports at most this many bytes (Pass 0 lets the indexer see only
+    /// what the sequential reader has already pulled into the OS cache).
+    len_limit: Option<Arc<AtomicU64>>,
     cache: Mutex<SlabCacheInner>,
     scratch_pool: Mutex<Vec<Box<[u8; SLAB_SIZE]>>>,
     max_bytes: usize,
@@ -533,9 +586,10 @@ impl Drop for ScratchGuard<'_> {
     fn drop(&mut self) {
         if let Some(buf) = self.buf.take()
             && let Ok(mut pool) = self.pool.lock()
-                && pool.len() < 16 {
-                    pool.push(buf);
-                }
+            && pool.len() < 16
+        {
+            pool.push(buf);
+        }
     }
 }
 
@@ -553,6 +607,7 @@ impl SlabCacheReader {
         let max_slabs = (max_bytes / SLAB_SIZE).max(1);
         Self {
             reader,
+            len_limit: None,
             cache: Mutex::new(SlabCacheInner::new(max_slabs)),
             scratch_pool: Mutex::new(Vec::new()),
             max_bytes: max_slabs * SLAB_SIZE,
@@ -585,7 +640,17 @@ impl SlabCacheReader {
     }
 
     pub fn file_len(&self) -> io::Result<u64> {
-        self.reader.file_len()
+        let len = self.reader.file_len()?;
+        Ok(match &self.len_limit {
+            Some(l) => len.min(l.load(Ordering::Acquire)),
+            None => len,
+        })
+    }
+
+    /// Caps what [`Self::file_len`] reports to the value of `limit`.
+    pub fn with_len_limit(mut self, limit: Arc<AtomicU64>) -> Self {
+        self.len_limit = Some(limit);
+        self
     }
 
     pub fn set_io_priority_low(&self) -> io::Result<()> {
@@ -657,8 +722,9 @@ impl SlabCacheReader {
                         let avail = valid_len.saturating_sub(in_slab);
                         let copy = want.min(avail);
                         if copy > 0 {
-                            buf[total..total + copy]
-                                .copy_from_slice(&inner.nodes[node_idx].data[in_slab..in_slab + copy]);
+                            buf[total..total + copy].copy_from_slice(
+                                &inner.nodes[node_idx].data[in_slab..in_slab + copy],
+                            );
                             inner.touch(node_idx);
                             self.hits.fetch_add(1, Ordering::Relaxed);
                             total += copy;
@@ -740,7 +806,9 @@ mod tests {
         let path = temp_file("lru_boundary");
         // Create 5 slabs + 1234 bytes = 328,914 bytes
         let total_len = SLAB_SIZE * 5 + 1234;
-        let data: Vec<u8> = (0..total_len).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let data: Vec<u8> = (0..total_len)
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
         {
             let mut f = std::fs::File::create(&path).unwrap();
             f.write_all(&data).unwrap();
@@ -756,7 +824,10 @@ mod tests {
         let mut cross = vec![0u8; SLAB_SIZE + 500];
         let n = cache.read_at(SLAB_SIZE as u64 - 200, &mut cross).unwrap();
         assert_eq!(n, cross.len());
-        assert_eq!(&cross[..], &data[SLAB_SIZE - 200..SLAB_SIZE - 200 + cross.len()]);
+        assert_eq!(
+            &cross[..],
+            &data[SLAB_SIZE - 200..SLAB_SIZE - 200 + cross.len()]
+        );
 
         // Verify LRU bound is strictly respected (<= 2 slabs)
         let st = cache.stats();
@@ -791,7 +862,9 @@ mod tests {
     fn slab_cache_2000_poll_invalidation_and_live_slab_hit_regression() {
         let path = temp_file("invalidation_2000");
         let total_len = SLAB_SIZE * 3 + 512;
-        let data: Vec<u8> = (0..total_len).map(|i| ((i * 19 + 3) & 0xFF) as u8).collect();
+        let data: Vec<u8> = (0..total_len)
+            .map(|i| ((i * 19 + 3) & 0xFF) as u8)
+            .collect();
         {
             let mut f = std::fs::File::create(&path).unwrap();
             f.write_all(&data).unwrap();
@@ -803,7 +876,10 @@ mod tests {
 
         // Load slab 1 so it is live in the cache.
         let mut buf = [0u8; 64];
-        assert_eq!(reader.read_at(SLAB_SIZE as u64 + 100, &mut buf).unwrap(), 64);
+        assert_eq!(
+            reader.read_at(SLAB_SIZE as u64 + 100, &mut buf).unwrap(),
+            64
+        );
         assert_eq!(&buf[..], &data[SLAB_SIZE + 100..SLAB_SIZE + 164]);
 
         // Poll slab 2 and invalidate from slab 2 2,000 times.
@@ -821,9 +897,16 @@ mod tests {
         );
 
         let before = reader.stats();
-        assert_eq!(reader.read_at(SLAB_SIZE as u64 + 100, &mut buf).unwrap(), 64);
+        assert_eq!(
+            reader.read_at(SLAB_SIZE as u64 + 100, &mut buf).unwrap(),
+            64
+        );
         let after = reader.stats();
-        assert_eq!(after.hits - before.hits, 1, "live slab 1 must stay a cache HIT");
+        assert_eq!(
+            after.hits - before.hits,
+            1,
+            "live slab 1 must stay a cache HIT"
+        );
         assert_eq!(after.misses - before.misses, 0, "live slab 1 must not miss");
 
         let _ = std::fs::remove_file(&path);

@@ -40,17 +40,52 @@ fn cancelled() -> io::Error {
     io::Error::new(io::ErrorKind::Interrupted, "pass 0 cancelled")
 }
 
+/// How far the sequential reader may run ahead of the indexer. Bounded so the indexer's
+/// reads stay in the OS cache and the file is pulled from disk only once.
+pub const MAX_READ_LEAD: u64 = 64 * 1024 * 1024;
+
 /// Streams the whole file through BLAKE3 with an 8 MB double buffer (reader thread + hasher).
 pub fn hash_file(path: &Path, progress: &Pass0Progress) -> io::Result<[u8; 32]> {
+    hash_paced(path, progress, HASH_CHUNK, &Pacing::default())
+}
+
+/// Coordination between the sequential reader and the indexer.
+#[derive(Default)]
+struct Pacing {
+    /// Bytes the reader has pulled from the file (the indexer may look at this many).
+    read: Arc<AtomicU64>,
+    /// Set by the indexer when it is waiting for `read` to grow.
+    indexer_starved: AtomicBool,
+    /// Indexer position to pace against, or `None` to read freely.
+    indexed: Option<Arc<AtomicU64>>,
+    max_lead: u64,
+}
+
+fn hash_paced(
+    path: &Path,
+    progress: &Pass0Progress,
+    chunk: usize,
+    pacing: &Pacing,
+) -> io::Result<[u8; 32]> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
     let (tx_full, rx_full) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(1);
     let (tx_empty, rx_empty) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
-    tx_empty.send(vec![0u8; HASH_CHUNK]).unwrap();
-    tx_empty.send(vec![0u8; HASH_CHUNK]).unwrap();
+    tx_empty.send(vec![0u8; chunk]).unwrap();
+    tx_empty.send(vec![0u8; chunk]).unwrap();
     std::thread::scope(|s| {
         let reader = s.spawn(move || -> io::Result<()> {
+            // Opened on this thread so the Linux idle I/O class applies to it.
+            let mut file = crate::positional_io::open_sequential_low(path)?;
+            let mut total = 0u64;
             while let Ok(mut buf) = rx_empty.recv() {
+                if let Some(indexed) = &pacing.indexed {
+                    while total.saturating_sub(indexed.load(Ordering::Acquire)) > pacing.max_lead
+                        && !pacing.indexer_starved.load(Ordering::Acquire)
+                        && !progress.cancel.load(Ordering::Relaxed)
+                    {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                }
                 let mut n = 0;
                 while n < buf.len() {
                     match file.read(&mut buf[n..]) {
@@ -60,11 +95,15 @@ pub fn hash_file(path: &Path, progress: &Pass0Progress) -> io::Result<[u8; 32]> 
                         Err(e) => return Err(e),
                     }
                 }
+                total += n as u64;
+                pacing.read.store(total, Ordering::Release);
                 let eof = n < buf.len();
                 if tx_full.send((buf, n)).is_err() || eof {
                     break;
                 }
             }
+            // Let a waiting indexer see the true end of file.
+            pacing.read.store(u64::MAX, Ordering::Release);
             Ok(())
         });
         let mut hasher = blake3::Hasher::new();
@@ -77,7 +116,8 @@ pub fn hash_file(path: &Path, progress: &Pass0Progress) -> io::Result<[u8; 32]> 
             let _ = tx_empty.send(buf);
         }
         drop(tx_empty);
-        reader.join().expect("hash reader panicked")?;
+        drop(rx_full);
+        reader.join().expect("pass 0 reader panicked")?;
         if progress.cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
@@ -86,19 +126,43 @@ pub fn hash_file(path: &Path, progress: &Pass0Progress) -> io::Result<[u8; 32]> 
 }
 
 /// Runs Pass 0 over `capture`, writing `sections.idx` / `frames.idx` into `index_dir`.
+///
+/// The file is read from disk once: a sequential, low-priority reader feeds BLAKE3 in 8 MB
+/// buffers, and the indexer only parses bytes that reader has already pulled into the OS
+/// cache, never more than [`MAX_READ_LEAD`] behind it.
 pub fn run(capture: &Path, index_dir: &Path, progress: &Pass0Progress) -> io::Result<Pass0Result> {
+    run_with(capture, index_dir, progress, HASH_CHUNK, MAX_READ_LEAD)
+}
+
+pub(crate) fn run_with(
+    capture: &Path,
+    index_dir: &Path,
+    progress: &Pass0Progress,
+    chunk: usize,
+    max_lead: u64,
+) -> io::Result<Pass0Result> {
     let started = Instant::now();
     std::fs::create_dir_all(index_dir)?;
     let sections_idx_path = index_dir.join("sections.idx");
     let frames_idx_path = index_dir.join("frames.idx");
     let file_len = std::fs::metadata(capture)?.len();
     progress.total_bytes.store(file_len, Ordering::Relaxed);
+    let pacing = Pacing {
+        read: Arc::new(AtomicU64::new(0)),
+        indexer_starved: AtomicBool::new(false),
+        indexed: Some(Arc::clone(&progress.indexed_bytes)),
+        max_lead,
+    };
+    progress.indexed_bytes.store(0, Ordering::Release);
 
     let (index, hash) = std::thread::scope(|s| {
-        let hasher = s.spawn(|| hash_file(capture, progress));
+        let hasher = s.spawn(|| hash_paced(capture, progress, chunk, &pacing));
         let index = (|| -> io::Result<(CaptureTailer, u64)> {
-            let mut tailer = CaptureTailer::open(capture, &sections_idx_path, &frames_idx_path)?;
-            let _ = tailer.slab_reader().set_io_priority_low();
+            let reader = crate::positional_io::SlabCacheReader::open(capture)?
+                .with_len_limit(Arc::clone(&pacing.read));
+            let _ = reader.set_io_priority_low();
+            let mut tailer =
+                CaptureTailer::with_reader(Arc::new(reader), &sections_idx_path, &frames_idx_path)?;
             progress.frames.store(0, Ordering::Release);
             tailer.set_progress_counters(
                 Arc::clone(&progress.frames),
@@ -108,15 +172,31 @@ pub fn run(capture: &Path, index_dir: &Path, progress: &Pass0Progress) -> io::Re
                 if progress.cancel.load(Ordering::Relaxed) {
                     return Err(cancelled());
                 }
+                let seen = pacing.read.load(Ordering::Acquire);
                 let stats = tailer.poll()?;
-                progress.indexed_bytes.store(stats.cursor, Ordering::Relaxed);
-                if stats.need_more_data || stats.cursor >= file_len {
+                progress
+                    .indexed_bytes
+                    .store(stats.cursor, Ordering::Release);
+                if seen >= file_len {
+                    // This poll could see the whole file; poll_final settles any partial tail.
                     break;
+                }
+                if stats.need_more_data {
+                    // Starved: wait for the reader to pull more of the file in.
+                    pacing.indexer_starved.store(true, Ordering::Release);
+                    while pacing.read.load(Ordering::Acquire) == seen
+                        && !progress.cancel.load(Ordering::Relaxed)
+                    {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    pacing.indexer_starved.store(false, Ordering::Release);
                 }
             }
             tailer.poll_final()?;
             let n = tailer.committed_count();
-            progress.indexed_bytes.store(tailer.cursor(), Ordering::Relaxed);
+            progress
+                .indexed_bytes
+                .store(tailer.cursor(), Ordering::Relaxed);
             Ok((tailer, n))
         })();
         if index.is_err() {
@@ -137,4 +217,78 @@ pub fn run(capture: &Path, index_dir: &Path, progress: &Pass0Progress) -> io::Re
         blake3,
         elapsed: started.elapsed(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Little-endian pcapng: SHB, IDB, then EPBs of varying size (some larger than the lead).
+    fn capture(frames: usize) -> Vec<u8> {
+        let mut v = Vec::new();
+        let block = |v: &mut Vec<u8>, kind: u32, body: &[u8]| {
+            let len = 12 + body.len() as u32;
+            v.extend_from_slice(&kind.to_le_bytes());
+            v.extend_from_slice(&len.to_le_bytes());
+            v.extend_from_slice(body);
+            v.extend_from_slice(&len.to_le_bytes());
+        };
+        let mut shb = Vec::new();
+        shb.extend_from_slice(&0x1A2B3C4Du32.to_le_bytes());
+        shb.extend_from_slice(&1u16.to_le_bytes());
+        shb.extend_from_slice(&0u16.to_le_bytes());
+        shb.extend_from_slice(&(-1i64).to_le_bytes());
+        block(&mut v, 0x0A0D0D0A, &shb);
+        let mut idb = Vec::new();
+        idb.extend_from_slice(&1u16.to_le_bytes());
+        idb.extend_from_slice(&0u16.to_le_bytes());
+        idb.extend_from_slice(&0u32.to_le_bytes());
+        block(&mut v, 1, &idb);
+        for i in 0..frames {
+            let cap = if i % 97 == 0 { 20_000 } else { 60 + (i % 1400) };
+            let pad = cap.div_ceil(4) * 4;
+            let mut epb = Vec::new();
+            epb.extend_from_slice(&0u32.to_le_bytes());
+            epb.extend_from_slice(&0u32.to_le_bytes());
+            epb.extend_from_slice(&(i as u32).to_le_bytes());
+            epb.extend_from_slice(&(cap as u32).to_le_bytes());
+            epb.extend_from_slice(&(cap as u32).to_le_bytes());
+            epb.extend((0..pad).map(|b| (b ^ i) as u8));
+            block(&mut v, 6, &epb);
+        }
+        v
+    }
+
+    #[test]
+    fn paced_single_read_matches_reference_and_never_deadlocks() {
+        let dir = std::env::temp_dir().join(format!("pi-pass0-paced-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = capture(3_000);
+        let path = dir.join("c.pcapng");
+        std::fs::write(&path, &bytes).unwrap();
+        let reference = *blake3::hash(&bytes).as_bytes();
+
+        // Tiny buffers and a lead smaller than the 20 KB blocks exercise the starvation path.
+        for (chunk, lead) in [
+            (4096usize, 8192u64),
+            (65_536, 4096),
+            (HASH_CHUNK, MAX_READ_LEAD),
+        ] {
+            let p = Pass0Progress::default();
+            let r = run_with(
+                &path,
+                &dir.join(format!("idx-{chunk}-{lead}")),
+                &p,
+                chunk,
+                lead,
+            )
+            .unwrap();
+            assert_eq!(r.frames, 3_000, "chunk {chunk} lead {lead}");
+            assert_eq!(r.blake3, reference, "chunk {chunk} lead {lead}");
+            assert_eq!(p.hashed_bytes.load(Ordering::Relaxed), bytes.len() as u64);
+            assert_eq!(p.indexed_bytes.load(Ordering::Relaxed), bytes.len() as u64);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

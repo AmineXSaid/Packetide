@@ -52,7 +52,11 @@ fn main() -> std::io::Result<()> {
         seed ^= seed >> 7;
         seed ^= seed << 17;
         // Bimodal sizes like real traffic: ACK-sized or MTU-sized.
-        let len = if seed & 1 == 0 { 60 + (seed >> 8) % 40 } else { 1200 + (seed >> 8) % 314 } as u32;
+        let len = if seed & 1 == 0 {
+            60 + (seed >> 8) % 40
+        } else {
+            1200 + (seed >> 8) % 314
+        } as u32;
         ts_us += 1 + (seed >> 40) % 500;
         if classic {
             w.write_all(&((ts_us / 1_000_000) as u32).to_le_bytes())?;

@@ -83,7 +83,13 @@ pub fn curve(m: Motion, cx: &App) -> (Duration, std::rc::Rc<dyn Fn(f32) -> f32>)
 /// Colour crossfade in RGB space (no hue swing between unrelated colours).
 pub fn mix(a: gpui_kit::Hsla, b: gpui_kit::Hsla, t: f32) -> gpui_kit::Hsla {
     let (a, b) = (a.to_rgb(), b.to_rgb());
-    gpui_kit::Rgba { r: lerp(a.r, b.r, t), g: lerp(a.g, b.g, t), b: lerp(a.b, b.b, t), a: lerp(a.a, b.a, t) }.into()
+    gpui_kit::Rgba {
+        r: lerp(a.r, b.r, t),
+        g: lerp(a.g, b.g, t),
+        b: lerp(a.b, b.b, t),
+        a: lerp(a.a, b.a, t),
+    }
+    .into()
 }
 
 /// Linear interpolation helper for animators.
@@ -97,7 +103,14 @@ mod tests {
 
     #[test]
     fn reduced_motion_makes_everything_instant() {
-        for m in [Motion::Enter, Motion::Exit, Motion::Swap, Motion::Move, Motion::Emphasis, Motion::Popover] {
+        for m in [
+            Motion::Enter,
+            Motion::Exit,
+            Motion::Swap,
+            Motion::Move,
+            Motion::Emphasis,
+            Motion::Popover,
+        ] {
             assert_eq!(spec(m, true).0, Duration::ZERO, "{m:?}");
         }
     }
@@ -111,7 +124,14 @@ mod tests {
 
     #[test]
     fn nothing_exceeds_the_slow_token() {
-        for m in [Motion::Enter, Motion::Exit, Motion::Swap, Motion::Move, Motion::Emphasis, Motion::Popover] {
+        for m in [
+            Motion::Enter,
+            Motion::Exit,
+            Motion::Swap,
+            Motion::Move,
+            Motion::Emphasis,
+            Motion::Popover,
+        ] {
             assert!(spec(m, false).0 <= Duration::from_millis(280), "{m:?}");
         }
     }

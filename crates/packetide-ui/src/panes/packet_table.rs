@@ -15,9 +15,12 @@ use gpui_kit::*;
 use crate::model::{BLOCK_ROWS, Capture, link_type_name};
 use crate::motion::{self, Motion};
 use crate::render::addressing::{
-    DEFAULT_ROW_HEIGHT_PX, effective_row_height_px_f64, map_scroll_y_dpi, max_scroll_y_dpi, sanitize_scale_factor,
+    DEFAULT_ROW_HEIGHT_PX, effective_row_height_px_f64, map_scroll_y_dpi, max_scroll_y_dpi,
+    sanitize_scale_factor,
 };
-use crate::render::text_cache::{AsciiMonoAtlas, DEFAULT_SHAPED_CACHE_CAPACITY, ShapedLineCache, TextStyleId};
+use crate::render::text_cache::{
+    AsciiMonoAtlas, DEFAULT_SHAPED_CACHE_CAPACITY, ShapedLineCache, TextStyleId,
+};
 use crate::theme::{MONO_FONT, PALETTE, UI_FONT};
 
 pub const HEADER_H: f32 = 26.0;
@@ -74,12 +77,15 @@ pub struct TableState {
 
 impl TableState {
     fn new() -> Self {
-        let bench = std::env::var("PACKETIDE_BENCH").ok().and_then(|v| v.parse().ok()).map(|n| Bench {
-            left: n,
-            paint_us: Vec::new(),
-            interval_us: Vec::new(),
-            last: None,
-        });
+        let bench = std::env::var("PACKETIDE_BENCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(|n| Bench {
+                left: n,
+                paint_us: Vec::new(),
+                interval_us: Vec::new(),
+                last: None,
+            });
         Self {
             bench,
             capture: None,
@@ -127,11 +133,19 @@ impl TableState {
     }
 
     fn body_h(&self) -> f64 {
-        self.bounds.map(|b| f64::from(b.size.height) - HEADER_H as f64).unwrap_or(400.0).max(1.0)
+        self.bounds
+            .map(|b| f64::from(b.size.height) - HEADER_H as f64)
+            .unwrap_or(400.0)
+            .max(1.0)
     }
 
     fn max_scroll(&self) -> f64 {
-        max_scroll_y_dpi(self.row_count(), self.body_h(), DEFAULT_ROW_HEIGHT_PX, self.scale)
+        max_scroll_y_dpi(
+            self.row_count(),
+            self.body_h(),
+            DEFAULT_ROW_HEIGHT_PX,
+            self.scale,
+        )
     }
 
     fn visible_rows(&self) -> u64 {
@@ -166,7 +180,13 @@ impl TableState {
             self.anim = None;
             self.scroll_y = y;
         } else {
-            self.anim = Some(ScrollAnim { from: self.scroll_y, to: y, start: Instant::now(), dur, ease });
+            self.anim = Some(ScrollAnim {
+                from: self.scroll_y,
+                to: y,
+                start: Instant::now(),
+                dur,
+                ease,
+            });
         }
     }
 
@@ -186,7 +206,9 @@ impl TableState {
 
     /// Go to packet: centre it, smooth or jump by distance, then flash it once.
     pub fn go_to_frame(&mut self, frame: u64, cx: &App) -> bool {
-        let Some(row) = self.row_of_frame(frame) else { return false };
+        let Some(row) = self.row_of_frame(frame) else {
+            return false;
+        };
         self.selected = Some(frame);
         let target = row as f64 * self.row_h() - (self.body_h() - self.row_h()) / 2.0;
         self.scroll_to(target, cx);
@@ -237,7 +259,13 @@ impl TableState {
         if local < 0.0 || self.row_count() == 0 {
             return None;
         }
-        let a = map_scroll_y_dpi(self.scroll_y + local, DEFAULT_ROW_HEIGHT_PX, self.scale, self.row_count(), CHUNK);
+        let a = map_scroll_y_dpi(
+            self.scroll_y + local,
+            DEFAULT_ROW_HEIGHT_PX,
+            self.scale,
+            self.row_count(),
+            CHUNK,
+        );
         (a.global_first_row < self.row_count()).then_some(a.global_first_row)
     }
 
@@ -274,7 +302,10 @@ impl EventEmitter<TableEvent> for PacketTable {}
 
 impl PacketTable {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        Self { state: Rc::new(RefCell::new(TableState::new())), focus: cx.focus_handle() }
+        Self {
+            state: Rc::new(RefCell::new(TableState::new())),
+            focus: cx.focus_handle(),
+        }
     }
 
     fn select(&mut self, row: u64, cx: &mut Context<Self>) {
@@ -286,7 +317,11 @@ impl PacketTable {
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let (count, cur, page) = {
             let s = self.state.borrow();
-            (s.row_count(), s.selected_row(), s.visible_rows().saturating_sub(1).max(1))
+            (
+                s.row_count(),
+                s.selected_row(),
+                s.visible_rows().saturating_sub(1).max(1),
+            )
         };
         if count == 0 {
             return;
@@ -332,7 +367,8 @@ impl Render for PacketTable {
                     let (on_bar, row) = {
                         let s = this.state.borrow();
                         let on_bar = s.bounds.is_some_and(|b| {
-                            f32::from(ev.position.x) >= f32::from(b.origin.x + b.size.width) - SCROLLBAR_W - 4.0
+                            f32::from(ev.position.x)
+                                >= f32::from(b.origin.x + b.size.width) - SCROLLBAR_W - 4.0
                         });
                         (on_bar, s.row_at_y(f64::from(ev.position.y)))
                     };
@@ -427,7 +463,13 @@ impl Element for TableElement {
                         s.scroll_y = max;
                     } else {
                         let from = s.scroll_y;
-                        s.anim = Some(ScrollAnim { from, to: max, start: Instant::now(), dur, ease });
+                        s.anim = Some(ScrollAnim {
+                            from,
+                            to: max,
+                            start: Instant::now(),
+                            dur,
+                            ease,
+                        });
                     }
                 }
             }
@@ -444,7 +486,10 @@ impl Element for TableElement {
             }
         }
         s.scroll_y = s.scroll_y.clamp(0.0, max);
-        if s.flash.as_ref().is_some_and(|(_, at, d)| at.elapsed() >= *d) {
+        if s.flash
+            .as_ref()
+            .is_some_and(|(_, at, d)| at.elapsed() >= *d)
+        {
             s.flash = None;
         }
         if s.flash.is_some() {
@@ -480,7 +525,10 @@ impl Element for TableElement {
         let mut guard = self.state.borrow_mut();
         let s = &mut *guard;
         let mono = font(MONO_FONT);
-        let ui = Font { weight: FontWeight::MEDIUM, ..font(UI_FONT) };
+        let ui = Font {
+            weight: FontWeight::MEDIUM,
+            ..font(UI_FONT)
+        };
         let phys = px(1.0 / s.scale);
         let header_h = px(HEADER_H);
         let total_w = f32::from(bounds.size.width);
@@ -492,26 +540,53 @@ impl Element for TableElement {
         let header = Bounds::new(bounds.origin, size(bounds.size.width, header_h));
         window.paint_quad(fill(header, p.bg_dark));
         window.paint_quad(fill(
-            Bounds::new(point(bounds.origin.x, bounds.origin.y + header_h - phys), size(bounds.size.width, phys)),
+            Bounds::new(
+                point(bounds.origin.x, bounds.origin.y + header_h - phys),
+                size(bounds.size.width, phys),
+            ),
             p.border,
         ));
         let col_w = |i: usize| -> f32 {
-            let end = if i + 1 < COLS.len() { COLS[i + 1].1 - 10.0 } else { content_w };
+            let end = if i + 1 < COLS.len() {
+                COLS[i + 1].1 - 10.0
+            } else {
+                content_w
+            };
             (end - COLS[i].1).max(0.0)
         };
         for (i, (title, x)) in COLS.iter().enumerate() {
-            let cell = Bounds::new(point(bounds.origin.x + px(*x), bounds.origin.y), size(px(col_w(i)), header_h))
-                .intersect(&header);
+            let cell = Bounds::new(
+                point(bounds.origin.x + px(*x), bounds.origin.y),
+                size(px(col_w(i)), header_h),
+            )
+            .intersect(&header);
             if cell.size.width <= px(0.0) {
                 continue;
             }
             window.with_content_mask(Some(ContentMask { bounds: cell }), |window| {
-                let line = s.text_cache.get_or_shape(TextStyleId::HeaderText, title, &ui, px(12.0), p.muted, window);
-                let _ = line.paint(point(cell.origin.x, cell.origin.y + px(5.0)), px(16.0), TextAlign::Left, None, window, cx);
+                let line = s.text_cache.get_or_shape(
+                    TextStyleId::HeaderText,
+                    title,
+                    &ui,
+                    px(12.0),
+                    p.muted,
+                    window,
+                );
+                let _ = line.paint(
+                    point(cell.origin.x, cell.origin.y + px(5.0)),
+                    px(16.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             });
             if i > 0 {
                 window.paint_quad(fill(
-                    Bounds::new(point(bounds.origin.x + px(x - 6.0), bounds.origin.y + px(7.0)), size(phys, header_h - px(14.0))),
+                    Bounds::new(
+                        point(bounds.origin.x + px(x - 6.0), bounds.origin.y + px(7.0)),
+                        size(phys, header_h - px(14.0)),
+                    ),
                     p.border,
                 ));
             }
@@ -519,11 +594,16 @@ impl Element for TableElement {
 
         let body = Bounds::new(
             point(bounds.origin.x, bounds.origin.y + header_h),
-            size(bounds.size.width, (bounds.size.height - header_h).max(px(0.0))),
+            size(
+                bounds.size.width,
+                (bounds.size.height - header_h).max(px(0.0)),
+            ),
         );
         let body_content = Bounds::new(body.origin, size(px(content_w), body.size.height));
         let count = s.row_count();
-        let Some(capture) = s.capture.clone() else { return };
+        let Some(capture) = s.capture.clone() else {
+            return;
+        };
         if count == 0 {
             return;
         }
@@ -531,108 +611,138 @@ impl Element for TableElement {
         let a = map_scroll_y_dpi(s.scroll_y, DEFAULT_ROW_HEIGHT_PX, s.scale, count, CHUNK);
         let row_h = a.effective_row_height_px;
         let line_h = px(row_h);
-        let visible = ((f32::from(body.size.height) / row_h).ceil() as u64 + 2).min(count - a.global_first_row);
+        let visible = ((f32::from(body.size.height) / row_h).ceil() as u64 + 2)
+            .min(count - a.global_first_row);
         if let Some(f) = s.frame_at(a.global_first_row) {
             capture.set_focus_block(f / BLOCK_ROWS);
         }
         let selected = s.selected;
-        let flash = s.flash.as_ref().map(|(f, at, d)| (*f, 1.0 - (at.elapsed().as_secs_f32() / d.as_secs_f32()).min(1.0)));
+        let flash = s.flash.as_ref().map(|(f, at, d)| {
+            (
+                *f,
+                1.0 - (at.elapsed().as_secs_f32() / d.as_secs_f32()).min(1.0),
+            )
+        });
         let has_iface_names = capture.interface(0).is_some();
         let mut scratch = std::mem::take(&mut s.s);
         let [s_no, s_time, s_len, s_info] = &mut scratch;
 
-        window.with_content_mask(Some(ContentMask { bounds: body_content }), |window| {
-            for i in 0..visible {
-                let row = a.global_first_row + i;
-                let y = body.origin.y + px(a.subpixel_y + i as f32 * row_h);
-                let rb = Bounds::new(point(body.origin.x, y), size(px(content_w), line_h));
-                let Some(frame) = s.frame_at(row) else { continue };
-                let is_sel = selected == Some(frame);
-                let entry = capture.entry(frame);
-                if is_sel {
-                    window.paint_quad(fill(rb, p.selection));
-                    window.paint_quad(fill(Bounds::new(rb.origin, size(px(2.0), line_h)), p.accent));
-                }
-                if let Some((ff, k)) = flash
-                    && ff == frame
-                {
-                    window.paint_quad(fill(rb, p.accent.opacity(0.35 * k)));
-                }
-                window.paint_quad(fill(
-                    Bounds::new(point(body.origin.x, y + line_h - phys), size(px(content_w), phys)),
-                    p.row_border,
-                ));
-                let Some(e) = entry else {
-                    // Block still loading: quiet skeleton bars, no text.
-                    for (ci, (_, x)) in COLS.iter().enumerate().take(6) {
-                        let w = [40.0, 72.0, 96.0, 96.0, 56.0, 32.0][ci];
-                        window.paint_quad(
-                            fill(
-                                Bounds::new(point(body.origin.x + px(*x), y + px(row_h / 2.0 - 4.0)), size(px(w), px(8.0))),
-                                p.surface,
-                            )
-                            .corner_radii(px(4.0)),
-                        );
-                    }
-                    continue;
-                };
-                s_no.clear();
-                let _ = write!(s_no, "{}", frame + 1);
-                s_time.clear();
-                match capture.relative_time(&e) {
-                    Some(t) => {
-                        let _ = write!(s_time, "{t:.6}");
-                    }
-                    None => s_time.push('-'),
-                }
-                s_len.clear();
-                let _ = write!(s_len, "{}", e.orig_len);
-                s_info.clear();
-                if e.cap_len < e.orig_len {
-                    s_info.push_str("[Packet size limited during capture]");
-                }
-                let proto = if has_iface_names {
-                    capture.interface(e.global_iface_id()).map(|i| link_type_name(i.link_type)).unwrap_or("")
-                } else {
-                    ""
-                };
-                let fg = if is_sel { p.fg } else { p.fg.opacity(0.92) };
-                let cells: [(&str, Hsla); 7] = [
-                    (s_no, p.muted),
-                    (s_time, fg),
-                    ("", fg),
-                    ("", fg),
-                    (proto, p.cyan),
-                    (s_len, fg),
-                    (s_info, p.yellow),
-                ];
-                for (ci, (txt, color)) in cells.iter().enumerate() {
-                    if txt.is_empty() {
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: body_content,
+            }),
+            |window| {
+                for i in 0..visible {
+                    let row = a.global_first_row + i;
+                    let y = body.origin.y + px(a.subpixel_y + i as f32 * row_h);
+                    let rb = Bounds::new(point(body.origin.x, y), size(px(content_w), line_h));
+                    let Some(frame) = s.frame_at(row) else {
                         continue;
+                    };
+                    let is_sel = selected == Some(frame);
+                    let entry = capture.entry(frame);
+                    if is_sel {
+                        window.paint_quad(fill(rb, p.selection));
+                        window.paint_quad(fill(
+                            Bounds::new(rb.origin, size(px(2.0), line_h)),
+                            p.accent,
+                        ));
                     }
-                    let x = body.origin.x + px(COLS[ci].1);
-                    let clip = Bounds::new(point(x, y), size(px(col_w(ci)), line_h)).intersect(&body_content);
-                    if clip.size.width <= px(0.0) {
+                    if let Some((ff, k)) = flash
+                        && ff == frame
+                    {
+                        window.paint_quad(fill(rb, p.accent.opacity(0.35 * k)));
+                    }
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(body.origin.x, y + line_h - phys),
+                            size(px(content_w), phys),
+                        ),
+                        p.row_border,
+                    ));
+                    let Some(e) = entry else {
+                        // Block still loading: quiet skeleton bars, no text.
+                        for (ci, (_, x)) in COLS.iter().enumerate().take(6) {
+                            let w = [40.0, 72.0, 96.0, 96.0, 56.0, 32.0][ci];
+                            window.paint_quad(
+                                fill(
+                                    Bounds::new(
+                                        point(body.origin.x + px(*x), y + px(row_h / 2.0 - 4.0)),
+                                        size(px(w), px(8.0)),
+                                    ),
+                                    p.surface,
+                                )
+                                .corner_radii(px(4.0)),
+                            );
+                        }
                         continue;
+                    };
+                    s_no.clear();
+                    let _ = write!(s_no, "{}", frame + 1);
+                    s_time.clear();
+                    match capture.relative_time(&e) {
+                        Some(t) => {
+                            let _ = write!(s_time, "{t:.6}");
+                        }
+                        None => s_time.push('-'),
                     }
-                    let style = if is_sel { TextStyleId::RowSelectedText } else { TextStyleId::RowDarkText };
-                    window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                        s.atlas.paint_ascii_or_cached(
-                            &mut s.text_cache,
-                            style,
-                            txt,
-                            point(x, y),
-                            line_h,
-                            &mono,
-                            px(12.0),
-                            *color,
-                            window,
-                            cx,
-                        );
-                    });
+                    s_len.clear();
+                    let _ = write!(s_len, "{}", e.orig_len);
+                    s_info.clear();
+                    if e.cap_len < e.orig_len {
+                        s_info.push_str("[Packet size limited during capture]");
+                    }
+                    let proto = if has_iface_names {
+                        capture
+                            .interface(e.global_iface_id())
+                            .map(|i| link_type_name(i.link_type))
+                            .unwrap_or("")
+                    } else {
+                        ""
+                    };
+                    let fg = if is_sel { p.fg } else { p.fg.opacity(0.92) };
+                    let cells: [(&str, Hsla); 7] = [
+                        (s_no, p.muted),
+                        (s_time, fg),
+                        ("", fg),
+                        ("", fg),
+                        (proto, p.cyan),
+                        (s_len, fg),
+                        (s_info, p.yellow),
+                    ];
+                    for (ci, (txt, color)) in cells.iter().enumerate() {
+                        if txt.is_empty() {
+                            continue;
+                        }
+                        let x = body.origin.x + px(COLS[ci].1);
+                        let clip = Bounds::new(point(x, y), size(px(col_w(ci)), line_h))
+                            .intersect(&body_content);
+                        if clip.size.width <= px(0.0) {
+                            continue;
+                        }
+                        let style = if is_sel {
+                            TextStyleId::RowSelectedText
+                        } else {
+                            TextStyleId::RowDarkText
+                        };
+                        window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
+                            s.atlas.paint_ascii_or_cached(
+                                &mut s.text_cache,
+                                style,
+                                txt,
+                                point(x, y),
+                                line_h,
+                                &mono,
+                                px(12.0),
+                                *color,
+                                window,
+                                cx,
+                            );
+                        });
+                    }
                 }
-            }
-        });
+            },
+        );
 
         s.s = scratch;
         if let Some(b) = &mut s.bench
@@ -646,9 +756,14 @@ impl Element for TableElement {
             if b.left == 0 && !b.paint_us.is_empty() {
                 let pct = |v: &mut Vec<u64>, q: f64| {
                     v.sort_unstable();
-                    v.get(((v.len() - 1) as f64 * q) as usize).copied().unwrap_or(0)
+                    v.get(((v.len() - 1) as f64 * q) as usize)
+                        .copied()
+                        .unwrap_or(0)
                 };
-                let (mut pu, mut iu) = (std::mem::take(&mut b.paint_us), std::mem::take(&mut b.interval_us));
+                let (mut pu, mut iu) = (
+                    std::mem::take(&mut b.paint_us),
+                    std::mem::take(&mut b.interval_us),
+                );
                 eprintln!(
                     "BENCH table paint: frames={} median={}us p99={}us max={}us | frame interval median={}us p99={}us",
                     pu.len(),
@@ -672,8 +787,15 @@ impl Element for TableElement {
         if th < body_h {
             window.paint_quad(
                 fill(
-                    Bounds::new(point(track_x + px(3.0), body.origin.y + px(ty as f32)), size(px(5.0), px(th as f32))),
-                    if s.dragging_scrollbar { p.accent } else { p.subtle.opacity(0.6) },
+                    Bounds::new(
+                        point(track_x + px(3.0), body.origin.y + px(ty as f32)),
+                        size(px(5.0), px(th as f32)),
+                    ),
+                    if s.dragging_scrollbar {
+                        p.accent
+                    } else {
+                        p.subtle.opacity(0.6)
+                    },
                 )
                 .corner_radii(px(3.0)),
             );

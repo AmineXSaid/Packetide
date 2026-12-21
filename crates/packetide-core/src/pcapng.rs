@@ -1,11 +1,11 @@
-use crate::sync_msg::SyncPipeMessage;
 use crate::positional_io::SlabCacheReader;
+use crate::sync_msg::SyncPipeMessage;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const BLOCK_TYPE_SHB: u32 = 0x0A0D_0D0A;
 pub const BLOCK_TYPE_IDB: u32 = 0x0000_0001;
@@ -473,7 +473,7 @@ pub fn read_sections_idx(path: impl AsRef<Path>) -> io::Result<SectionsIndexSnap
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!("invalid endianness byte {other}"),
-                        ))
+                        ));
                     }
                 };
                 let is_classic_pcap = data[pos + 3] != 0;
@@ -508,7 +508,8 @@ pub fn read_sections_idx(path: impl AsRef<Path>) -> io::Result<SectionsIndexSnap
                 let snaplen = u32::from_le_bytes(data[pos + 12..pos + 16].try_into().unwrap());
                 let ts_offset = i64::from_le_bytes(data[pos + 16..pos + 24].try_into().unwrap());
                 let file_offset = u64::from_le_bytes(data[pos + 24..pos + 32].try_into().unwrap());
-                let name_len = u16::from_le_bytes(data[pos + 32..pos + 34].try_into().unwrap()) as usize;
+                let name_len =
+                    u16::from_le_bytes(data[pos + 32..pos + 34].try_into().unwrap()) as usize;
                 pos += 34;
                 if pos + name_len > data.len() {
                     return Err(io::Error::new(
@@ -685,13 +686,15 @@ impl CaptureTailer {
         let frm_path = frames_idx_path.as_ref().to_path_buf();
 
         if let Some(p) = sec_path.parent()
-            && !p.as_os_str().is_empty() {
-                std::fs::create_dir_all(p)?;
-            }
+            && !p.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(p)?;
+        }
         if let Some(p) = frm_path.parent()
-            && !p.as_os_str().is_empty() {
-                std::fs::create_dir_all(p)?;
-            }
+            && !p.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(p)?;
+        }
 
         let sec_file = OpenOptions::new()
             .create(true)
@@ -743,8 +746,14 @@ impl CaptureTailer {
     /// Shares externally owned counters (e.g. a UI progress model) as this tailer's
     /// `committed_frames` watermark and committed byte cursor. Call before the first poll.
     pub fn set_progress_counters(&mut self, frames: Arc<AtomicU64>, cursor: Arc<AtomicU64>) {
-        frames.store(self.committed_frames.load(Ordering::Acquire), Ordering::Release);
-        cursor.store(self.committed_cursor.load(Ordering::Acquire), Ordering::Release);
+        frames.store(
+            self.committed_frames.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        cursor.store(
+            self.committed_cursor.load(Ordering::Acquire),
+            Ordering::Release,
+        );
         self.committed_frames = frames;
         self.committed_cursor = cursor;
     }
@@ -809,7 +818,8 @@ impl CaptureTailer {
         self.frames_writer.flush()?;
         self.pending_frames.clear();
         // Release ordering guarantees frames.idx bytes are flushed before readers observe count.
-        self.committed_frames.fetch_add(batch_count, Ordering::Release);
+        self.committed_frames
+            .fetch_add(batch_count, Ordering::Release);
         self.committed_cursor.store(self.cursor, Ordering::Release);
         Ok(())
     }
@@ -1366,14 +1376,18 @@ impl CaptureTailer {
                             let cap_len = block_endian.read_u32(&epb_hdr[20..24]);
                             let orig_len = block_endian.read_u32(&epb_hdr[24..28]);
 
-                            let max_payload = (block_len as u64).checked_sub(32).ok_or_else(|| {
-                                io::Error::new(io::ErrorKind::InvalidData, "EPB block_len < 32")
-                            })?;
+                            let max_payload =
+                                (block_len as u64).checked_sub(32).ok_or_else(|| {
+                                    io::Error::new(io::ErrorKind::InvalidData, "EPB block_len < 32")
+                                })?;
                             let padded_cap = (cap_len as u64)
                                 .checked_add(3)
                                 .map(|v| v & !3)
                                 .ok_or_else(|| {
-                                    io::Error::new(io::ErrorKind::InvalidData, "EPB cap_len overflow")
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "EPB cap_len overflow",
+                                    )
                                 })?;
                             if padded_cap > max_payload {
                                 return Err(io::Error::new(
@@ -1427,14 +1441,18 @@ impl CaptureTailer {
                             let cap_len = block_endian.read_u32(&pb_hdr[20..24]);
                             let orig_len = block_endian.read_u32(&pb_hdr[24..28]);
 
-                            let max_payload = (block_len as u64).checked_sub(32).ok_or_else(|| {
-                                io::Error::new(io::ErrorKind::InvalidData, "PB block_len < 32")
-                            })?;
+                            let max_payload =
+                                (block_len as u64).checked_sub(32).ok_or_else(|| {
+                                    io::Error::new(io::ErrorKind::InvalidData, "PB block_len < 32")
+                                })?;
                             let padded_cap = (cap_len as u64)
                                 .checked_add(3)
                                 .map(|v| v & !3)
                                 .ok_or_else(|| {
-                                    io::Error::new(io::ErrorKind::InvalidData, "PB cap_len overflow")
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "PB cap_len overflow",
+                                    )
                                 })?;
                             if padded_cap > max_payload {
                                 return Err(io::Error::new(
@@ -1498,14 +1516,18 @@ impl CaptureTailer {
                                 })?;
 
                             let cap_len = orig_len.min(iface.snaplen);
-                            let max_payload = (block_len as u64).checked_sub(16).ok_or_else(|| {
-                                io::Error::new(io::ErrorKind::InvalidData, "SPB block_len < 16")
-                            })?;
+                            let max_payload =
+                                (block_len as u64).checked_sub(16).ok_or_else(|| {
+                                    io::Error::new(io::ErrorKind::InvalidData, "SPB block_len < 16")
+                                })?;
                             let padded_cap = (cap_len as u64)
                                 .checked_add(3)
                                 .map(|v| v & !3)
                                 .ok_or_else(|| {
-                                    io::Error::new(io::ErrorKind::InvalidData, "SPB cap_len overflow")
+                                    io::Error::new(
+                                        io::ErrorKind::InvalidData,
+                                        "SPB cap_len overflow",
+                                    )
                                 })?;
                             if padded_cap > max_payload {
                                 return Err(io::Error::new(
@@ -1626,9 +1648,10 @@ impl CaptureTailer {
         // returning so external `tailer.slab_reader()` callers never see stale zeros, while
         // skipping no-op polls where file_len == offset.
         if let Some(off) = invalidate_from_offset
-            && file_len > off {
-                self.reader.invalidate_from(off);
-            }
+            && file_len > off
+        {
+            self.reader.invalidate_from(off);
+        }
 
         // Flush any remaining aligned frames BEFORE advancing committed_frames.
         self.flush_frames()?;
@@ -1668,7 +1691,8 @@ impl CaptureTailer {
         let all_zero = if self.verified_zero_tail == Some((self.cursor, file_len)) {
             true
         } else {
-            let zero_tail = is_zero_range_positional(self.reader.positional(), self.cursor, file_len)?;
+            let zero_tail =
+                is_zero_range_positional(self.reader.positional(), self.cursor, file_len)?;
             // Eagerly invalidate any slab-cached trailing bytes from cursor onward.
             self.reader.invalidate_from(self.cursor);
             zero_tail
@@ -1678,7 +1702,9 @@ impl CaptureTailer {
             if self.cursor == 0 || matches!(self.format, CaptureFormat::Unknown) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("capture file contains only {file_len} zero bytes with no valid SHB/pcap header"),
+                    format!(
+                        "capture file contains only {file_len} zero bytes with no valid SHB/pcap header"
+                    ),
                 ));
             }
             return Ok(TailPollOutcome {
@@ -1977,15 +2003,15 @@ impl LiveRingTailer {
         let sections_idx_path = self.index_dir.join(format!("ring_{seq:05}_sections.idx"));
         let frames_idx_path = self.index_dir.join(format!("ring_{seq:05}_frames.idx"));
 
-        let mut new_tailer = match CaptureTailer::open(new_path, &sections_idx_path, &frames_idx_path)
-        {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = std::fs::remove_file(&sections_idx_path);
-                let _ = std::fs::remove_file(&frames_idx_path);
-                return Err(e);
-            }
-        };
+        let mut new_tailer =
+            match CaptureTailer::open(new_path, &sections_idx_path, &frames_idx_path) {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&sections_idx_path);
+                    let _ = std::fs::remove_file(&frames_idx_path);
+                    return Err(e);
+                }
+            };
         if let Err(e) = new_tailer.poll() {
             drop(new_tailer);
             let _ = std::fs::remove_file(&sections_idx_path);
@@ -2314,9 +2340,9 @@ fn validate_shb_options_streaming(
     opts_total: u64,
     endian: Endianness,
 ) -> io::Result<()> {
-    let opts_end = opts_start.checked_add(opts_total).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "SHB options end overflow")
-    })?;
+    let opts_end = opts_start
+        .checked_add(opts_total)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "SHB options end overflow"))?;
     let mut pos = opts_start;
     let mut hdr = [0u8; 4];
 
@@ -2361,9 +2387,9 @@ fn parse_idb_options_streaming(
     let mut ts_offset = 0i64;
     let mut if_name: Option<String> = None;
 
-    let opts_end = opts_start.checked_add(opts_total).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidData, "IDB options end overflow")
-    })?;
+    let opts_end = opts_start
+        .checked_add(opts_total)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "IDB options end overflow"))?;
     let mut pos = opts_start;
     let mut hdr = [0u8; 4];
 
@@ -2415,9 +2441,11 @@ fn parse_idb_options_streaming(
                         if back < slice.len() {
                             let lead_idx = slice.len() - 1 - back;
                             if let Err(e) = std::str::from_utf8(&slice[lead_idx..])
-                                && e.valid_up_to() == 0 && e.error_len().is_none() {
-                                    slice = &slice[..lead_idx];
-                                }
+                                && e.valid_up_to() == 0
+                                && e.error_len().is_none()
+                            {
+                                slice = &slice[..lead_idx];
+                            }
                         }
                     }
                     let s = String::from_utf8_lossy(slice)
@@ -2529,34 +2557,38 @@ mod tests {
         assert_eq!(e, decoded);
 
         // Verify range checks
-        assert!(FrameIndexEntry::new(
-            MAX_BLOCK_OFFSET + 1,
-            0,
-            0,
-            0,
-            false,
-            false,
-            0,
-            0,
-            12,
-            0,
-            FrameBlockKind::Spb
-        )
-        .is_err());
-        assert!(FrameIndexEntry::new(
-            0,
-            0,
-            0,
-            0,
-            false,
-            false,
-            0,
-            0,
-            12,
-            MAX_SECTION_ID + 1,
-            FrameBlockKind::Spb
-        )
-        .is_err());
+        assert!(
+            FrameIndexEntry::new(
+                MAX_BLOCK_OFFSET + 1,
+                0,
+                0,
+                0,
+                false,
+                false,
+                0,
+                0,
+                12,
+                0,
+                FrameBlockKind::Spb
+            )
+            .is_err()
+        );
+        assert!(
+            FrameIndexEntry::new(
+                0,
+                0,
+                0,
+                0,
+                false,
+                false,
+                0,
+                0,
+                12,
+                MAX_SECTION_ID + 1,
+                FrameBlockKind::Spb
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -2757,7 +2789,8 @@ mod tests {
         assert_eq!(tailer.cursor(), 0);
 
         // poll_final() while still partial must return InvalidData
-        let mut tailer_final = CaptureTailer::open(&cap_path, dir.join("s2.idx"), dir.join("f2.idx")).unwrap();
+        let mut tailer_final =
+            CaptureTailer::open(&cap_path, dir.join("s2.idx"), dir.join("f2.idx")).unwrap();
         let err = tailer_final.poll_final().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 

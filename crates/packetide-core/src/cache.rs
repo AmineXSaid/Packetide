@@ -6,7 +6,7 @@
 //! written last via an atomic rename, so a crash mid-scan never leaves a reusable stamp.
 
 use crate::pass0::{self, Pass0Progress, Pass0Result};
-use crate::pcapng::{read_sections_idx, CaptureFormat, Endianness, FrameIndexEntry};
+use crate::pcapng::{CaptureFormat, Endianness, FrameIndexEntry, read_sections_idx};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -42,15 +42,25 @@ pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
 pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO, FILE_ID_INFO,
+        FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
     };
     let f = std::fs::File::open(path)?;
     let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
     let mut id: FILE_ID_INFO = unsafe { std::mem::zeroed() };
     let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
     unsafe {
-        if GetFileInformationByHandleEx(h, FileIdInfo, &mut id as *mut _ as _, size_of::<FILE_ID_INFO>() as u32) == 0
-            || GetFileInformationByHandleEx(h, FileBasicInfo, &mut basic as *mut _ as _, size_of::<FILE_BASIC_INFO>() as u32) == 0
+        if GetFileInformationByHandleEx(
+            h,
+            FileIdInfo,
+            &mut id as *mut _ as _,
+            size_of::<FILE_ID_INFO>() as u32,
+        ) == 0
+            || GetFileInformationByHandleEx(
+                h,
+                FileBasicInfo,
+                &mut basic as *mut _ as _,
+                size_of::<FILE_BASIC_INFO>() as u32,
+            ) == 0
         {
             return Err(io::Error::last_os_error());
         }
@@ -73,7 +83,9 @@ pub fn default_cache_root() -> PathBuf {
     let base = std::env::var_os("XDG_CACHE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")));
-    base.unwrap_or_else(std::env::temp_dir).join("Packetide").join("cache")
+    base.unwrap_or_else(std::env::temp_dir)
+        .join("Packetide")
+        .join("cache")
 }
 
 /// Short per-capture folder name (keeps Win32 paths far from `MAX_PATH`).
@@ -90,7 +102,11 @@ fn format_to_str(f: CaptureFormat) -> String {
         CaptureFormat::ClassicPcap { is_ns, endian } => format!(
             "pcap-{}-{}",
             if is_ns { "ns" } else { "us" },
-            if endian == Endianness::Big { "be" } else { "le" }
+            if endian == Endianness::Big {
+                "be"
+            } else {
+                "le"
+            }
         ),
     }
 }
@@ -98,10 +114,22 @@ fn format_to_str(f: CaptureFormat) -> String {
 fn format_from_str(s: &str) -> Option<CaptureFormat> {
     Some(match s {
         "pcapng" => CaptureFormat::Pcapng,
-        "pcap-us-le" => CaptureFormat::ClassicPcap { is_ns: false, endian: Endianness::Little },
-        "pcap-us-be" => CaptureFormat::ClassicPcap { is_ns: false, endian: Endianness::Big },
-        "pcap-ns-le" => CaptureFormat::ClassicPcap { is_ns: true, endian: Endianness::Little },
-        "pcap-ns-be" => CaptureFormat::ClassicPcap { is_ns: true, endian: Endianness::Big },
+        "pcap-us-le" => CaptureFormat::ClassicPcap {
+            is_ns: false,
+            endian: Endianness::Little,
+        },
+        "pcap-us-be" => CaptureFormat::ClassicPcap {
+            is_ns: false,
+            endian: Endianness::Big,
+        },
+        "pcap-ns-le" => CaptureFormat::ClassicPcap {
+            is_ns: true,
+            endian: Endianness::Little,
+        },
+        "pcap-ns-be" => CaptureFormat::ClassicPcap {
+            is_ns: true,
+            endian: Endianness::Big,
+        },
         _ => return None,
     })
 }
@@ -124,8 +152,14 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
 fn render_meta(stamp: &FileStamp, r: &Pass0Result) -> String {
     format!(
         "{META_MAGIC}\nversion={INDEX_FORMAT_VERSION}\nlen={}\nid={:016x}{:016x}\nctime={}\nmtime={}\nformat={}\nframes={}\nblake3={}\n",
-        stamp.len, stamp.id_hi, stamp.id_lo, stamp.change_time, stamp.mtime,
-        format_to_str(r.format), r.frames, hex(&r.blake3)
+        stamp.len,
+        stamp.id_hi,
+        stamp.id_lo,
+        stamp.change_time,
+        stamp.mtime,
+        format_to_str(r.format),
+        r.frames,
+        hex(&r.blake3)
     )
 }
 
@@ -161,7 +195,11 @@ pub struct Opened {
 }
 
 /// Reuses a valid cached index for `capture`, or runs Pass 0 and stamps the result.
-pub fn open_or_scan(capture: &Path, cache_root: &Path, progress: &Pass0Progress) -> io::Result<Opened> {
+pub fn open_or_scan(
+    capture: &Path,
+    cache_root: &Path,
+    progress: &Pass0Progress,
+) -> io::Result<Opened> {
     let started = Instant::now();
     let dir = index_dir_for(cache_root, capture)?;
     let stamp = file_stamp(capture)?;
@@ -170,30 +208,42 @@ pub fn open_or_scan(capture: &Path, cache_root: &Path, progress: &Pass0Progress)
     let frames_idx_path = dir.join("frames.idx");
 
     if let Ok(meta) = std::fs::read_to_string(&meta_path)
-        && let Some((frames, format, blake3)) = parse_meta(&meta, &stamp) {
-            let idx_len = std::fs::metadata(&frames_idx_path).map(|m| m.len()).unwrap_or(u64::MAX);
-            if idx_len == frames * FrameIndexEntry::RECORD_SIZE as u64
-                && let Ok(sections) = read_sections_idx(&sections_idx_path) {
-                    progress.total_bytes.store(stamp.len, std::sync::atomic::Ordering::Relaxed);
-                    progress.indexed_bytes.store(stamp.len, std::sync::atomic::Ordering::Relaxed);
-                    progress.hashed_bytes.store(stamp.len, std::sync::atomic::Ordering::Relaxed);
-                    progress.frames.store(frames, std::sync::atomic::Ordering::Relaxed);
-                    return Ok(Opened {
-                        result: Pass0Result {
-                            capture_path: capture.to_path_buf(),
-                            sections_idx_path,
-                            frames_idx_path,
-                            file_len: stamp.len,
-                            frames,
-                            format,
-                            sections,
-                            blake3,
-                            elapsed: started.elapsed(),
-                        },
-                        reused: true,
-                    });
-                }
+        && let Some((frames, format, blake3)) = parse_meta(&meta, &stamp)
+    {
+        let idx_len = std::fs::metadata(&frames_idx_path)
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX);
+        if idx_len == frames * FrameIndexEntry::RECORD_SIZE as u64
+            && let Ok(sections) = read_sections_idx(&sections_idx_path)
+        {
+            progress
+                .total_bytes
+                .store(stamp.len, std::sync::atomic::Ordering::Relaxed);
+            progress
+                .indexed_bytes
+                .store(stamp.len, std::sync::atomic::Ordering::Relaxed);
+            progress
+                .hashed_bytes
+                .store(stamp.len, std::sync::atomic::Ordering::Relaxed);
+            progress
+                .frames
+                .store(frames, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Opened {
+                result: Pass0Result {
+                    capture_path: capture.to_path_buf(),
+                    sections_idx_path,
+                    frames_idx_path,
+                    file_len: stamp.len,
+                    frames,
+                    format,
+                    sections,
+                    blake3,
+                    elapsed: started.elapsed(),
+                },
+                reused: true,
+            });
         }
+    }
 
     let _ = std::fs::remove_file(&meta_path);
     let result = pass0::run(capture, &dir, progress)?;
@@ -212,5 +262,8 @@ pub fn open_or_scan(capture: &Path, cache_root: &Path, progress: &Pass0Progress)
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &meta_path)?;
-    Ok(Opened { result, reused: false })
+    Ok(Opened {
+        result,
+        reused: false,
+    })
 }
