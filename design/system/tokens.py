@@ -2,14 +2,14 @@
 import json
 T = {
  "dark": {
-  "bg.app":"#15181D","bg.surface":"#1A1E24","bg.raised":"#20252C","bg.row-alt":"#181B21",
-  "bg.hover":"#242A32","bg.selected":"#3A311E","bg.selected-unfocused":"#2A2F37","bg.input":"#111418",
-  "border.subtle":"#262B33","border.strong":"#363C46",
-  "text.primary":"#E6E8EB","text.secondary":"#A0A7B1","text.disabled":"#6E7580",
+  "bg.app":"#000000","bg.surface":"#0A0A0A","bg.raised":"#141414","bg.row-alt":"#070707",
+  "bg.hover":"#1A1A1A","bg.selected":"#2E2510","bg.selected-unfocused":"#1F1F1F","bg.input":"#050505",
+  "border.subtle":"#1F1F1F","border.strong":"#2E2E2E",
+  "text.primary":"#EDEDED","text.secondary":"#A3A3A3","text.disabled":"#6B6B6B",
   "accent":"#F2B22E","accent.text":"#F2B22E","on-accent":"#1A1408","focus":"#F2B22E",
   "success":"#86B092","danger":"#DE8573","info":"#8EAACB",
-  "filter.valid":"#1C2A21","filter.invalid":"#36201C","filter.warn":"#33291A",
-  "hex.highlight":"#4A3C1E","hex.hover":"#2C3440",
+  "filter.valid":"#0E1C12","filter.invalid":"#2A120F","filter.warn":"#271E0C",
+  "hex.highlight":"#3E3013","hex.hover":"#1B2129",
  },
  "light": {
   "bg.app":"#E7EAEE","bg.surface":"#FFFFFF","bg.raised":"#F6F7F9","bg.row-alt":"#F7F8FA",
@@ -24,12 +24,12 @@ T = {
 }
 # Packet colouring-rule tints: (dark bg, light bg). Text stays text.primary except "error".
 TINTS = {
- "tcp":("#1D2430","#E8EEF7"),"udp":("#1B282C","#E3F2F2"),"web":("#212A1E","#ECF4E2"),
- "smb-rpc":("#25222F","#EEEAF6"),"icmp":("#2B2130","#F3E7F5"),"arp-broadcast":("#2A2620","#F6F0E3"),
- "routing":("#29291E","#F4F3DF"),"syn-fin":("#262A31","#E8EAEE"),"rst-abort":("#33201D","#F8E0DA"),
- "expert-warn":("#33291A","#FBEFD3"),
+ "tcp":("#111823","#E8EEF7"),"udp":("#0E1D1F","#E3F2F2"),"web":("#141E10","#ECF4E2"),
+ "smb-rpc":("#191522","#EEEAF6"),"icmp":("#1F1423","#F3E7F5"),"arp-broadcast":("#1E1910","#F6F0E3"),
+ "routing":("#1C1C10","#F4F3DF"),"syn-fin":("#17181A","#E8EAEE"),"rst-abort":("#28130F","#F8E0DA"),
+ "expert-warn":("#271E0C","#FBEFD3"),
 }
-ERROR = {"dark":("#3B1C18","#F2A898"),"light":("#5A1C14","#FFE1DA")}  # (bg, fg): Bad TCP, checksum errors
+ERROR = {"dark":("#2E110E","#F2A898"),"light":("#5A1C14","#FFE1DA")}  # (bg, fg): Bad TCP, checksum errors
 
 def lum(h):
     c=[int(h[i:i+2],16)/255 for i in (1,3,5)]
