@@ -24,19 +24,19 @@ Always use semantic tokens in code. Never use raw hex values.
 
 | Token | Dark | Light | Use |
 | --- | --- | --- | --- |
-| `bg.app` | `#15181D` | `#E7EAEE` | Window background, menu bar, toolbar |
-| `bg.surface` | `#1A1E24` | `#FFFFFF` | Panes: packet list, details, bytes |
-| `bg.raised` | `#20252C` | `#F6F7F9` | Column headers, menus, popovers, dialogs |
-| `bg.row-alt` | `#181B21` | `#F7F8FA` | Alternating rows (off by default) |
-| `bg.hover` | `#242A32` | `#ECEFF3` | Hovered rows, menu items, buttons |
-| `bg.selected` | `#3A311E` | `#FBE8BC` | Selected row in the focused pane |
-| `bg.selected-unfocused` | `#2A2F37` | `#E3E6EB` | Selected row when its pane isn't focused |
-| `bg.input` | `#111418` | `#FFFFFF` | Filter bar and text fields |
-| `border.subtle` | `#262B33` | `#E1E4E9` | Pane dividers, row separators, menu edges |
-| `border.strong` | `#363C46` | `#C6CBD3` | Input borders, splitter handles on hover |
-| `text.primary` | `#E6E8EB` | `#1A1408` | Data, labels, menu text |
-| `text.secondary` | `#A0A7B1` | `#545C66` | Column headers, offsets, hints, status text |
-| `text.disabled` | `#6E7580` | `#868D97` | Disabled items only, never on selected rows |
+| `bg.app` | `#000000` | `#E7EAEE` | Window background, menu bar, toolbar |
+| `bg.surface` | `#0A0A0A` | `#FFFFFF` | Panes: packet list, details, bytes |
+| `bg.raised` | `#141414` | `#F6F7F9` | Column headers, menus, popovers, dialogs |
+| `bg.row-alt` | `#070707` | `#F7F8FA` | Alternating rows (off by default) |
+| `bg.hover` | `#1A1A1A` | `#ECEFF3` | Hovered rows, menu items, buttons |
+| `bg.selected` | `#2E2510` | `#FBE8BC` | Selected row in the focused pane |
+| `bg.selected-unfocused` | `#1F1F1F` | `#E3E6EB` | Selected row when its pane isn't focused |
+| `bg.input` | `#050505` | `#FFFFFF` | Filter bar and text fields |
+| `border.subtle` | `#1F1F1F` | `#E1E4E9` | Pane dividers, row separators, menu edges |
+| `border.strong` | `#2E2E2E` | `#C6CBD3` | Input borders, splitter handles on hover |
+| `text.primary` | `#EDEDED` | `#1A1408` | Data, labels, menu text |
+| `text.secondary` | `#A3A3A3` | `#545C66` | Column headers, offsets, hints, status text |
+| `text.disabled` | `#6B6B6B` | `#868D97` | Disabled items only, never on selected rows |
 | `accent` | `#F2B22E` | `#F2B22E` | Fills: selection bar, active toggle, primary button |
 | `accent.text` | `#F2B22E` | `#8A5A00` | Amber text and links |
 | `on-accent` | `#1A1408` | `#1A1408` | Text and icons on amber fills |
@@ -44,11 +44,11 @@ Always use semantic tokens in code. Never use raw hex values.
 | `success` | `#86B092` | `#2F6E44` | Valid filter, capture running |
 | `danger` | `#DE8573` | `#A8402E` | Invalid filter, errors, quarantine |
 | `info` | `#8EAACB` | `#3A6390` | Bounded-RAM mode, neutral notices |
-| `filter.valid` | `#1C2A21` | `#E3F3E7` | Filter bar background: valid |
-| `filter.invalid` | `#36201C` | `#FBE3DE` | Filter bar background: invalid |
-| `filter.warn` | `#33291A` | `#FCF0D2` | Filter bar background: deprecated or slow |
-| `hex.highlight` | `#4A3C1E` | `#F8DE9E` | Bytes of the selected tree field |
-| `hex.hover` | `#2C3440` | `#E4EAF2` | Bytes of the hovered tree field |
+| `filter.valid` | `#0E1C12` | `#E3F3E7` | Filter bar background: valid |
+| `filter.invalid` | `#2A120F` | `#FBE3DE` | Filter bar background: invalid |
+| `filter.warn` | `#271E0C` | `#FCF0D2` | Filter bar background: deprecated or slow |
+| `hex.highlight` | `#3E3013` | `#F8DE9E` | Bytes of the selected tree field |
+| `hex.hover` | `#1B2129` | `#E4EAF2` | Bytes of the hovered tree field |
 
 Every text token passes WCAG AA (4.5:1) on `bg.surface`, `bg.raised`, `bg.hover` and `bg.selected` in both themes. See `contrast.txt`.
 
@@ -58,17 +58,17 @@ Wireshark's colouring rules stay, but their colours are rebuilt as quiet tints, 
 
 | Tint | Dark | Light | Default rules mapped |
 | --- | --- | --- | --- |
-| `tint.tcp` | `#1D2430` | `#E8EEF7` | TCP |
-| `tint.udp` | `#1B282C` | `#E3F2F2` | UDP, DNS |
-| `tint.web` | `#212A1E` | `#ECF4E2` | HTTP, TLS, QUIC |
-| `tint.smb-rpc` | `#25222F` | `#EEEAF6` | SMB, DCERPC, NFS |
-| `tint.icmp` | `#2B2130` | `#F3E7F5` | ICMP, ICMPv6 |
-| `tint.arp-broadcast` | `#2A2620` | `#F6F0E3` | ARP, broadcast, system events |
-| `tint.routing` | `#29291E` | `#F4F3DF` | OSPF, BGP, RIP, spanning tree, HSRP |
-| `tint.syn-fin` | `#262A31` | `#E8EAEE` | TCP SYN/FIN |
-| `tint.rst-abort` | `#33201D` | `#F8E0DA` | TCP RST, SCTP ABORT |
-| `tint.expert-warn` | `#33291A` | `#FBEFD3` | TTL low, expert warnings |
-| `packet-error` | bg `#3B1C18`, text `#F2A898` | bg `#5A1C14`, text `#FFE1DA` | Bad TCP, checksum errors |
+| `tint.tcp` | `#111823` | `#E8EEF7` | TCP |
+| `tint.udp` | `#0E1D1F` | `#E3F2F2` | UDP, DNS |
+| `tint.web` | `#141E10` | `#ECF4E2` | HTTP, TLS, QUIC |
+| `tint.smb-rpc` | `#191522` | `#EEEAF6` | SMB, DCERPC, NFS |
+| `tint.icmp` | `#1F1423` | `#F3E7F5` | ICMP, ICMPv6 |
+| `tint.arp-broadcast` | `#1E1910` | `#F6F0E3` | ARP, broadcast, system events |
+| `tint.routing` | `#1C1C10` | `#F4F3DF` | OSPF, BGP, RIP, spanning tree, HSRP |
+| `tint.syn-fin` | `#17181A` | `#E8EAEE` | TCP SYN/FIN |
+| `tint.rst-abort` | `#28130F` | `#F8E0DA` | TCP RST, SCTP ABORT |
+| `tint.expert-warn` | `#271E0C` | `#FBEFD3` | TTL low, expert warnings |
+| `packet-error` | bg `#2E110E`, text `#F2A898` | bg `#5A1C14`, text `#FFE1DA` | Bad TCP, checksum errors |
 
 - `packet-error` is the only rule that changes text colour. It must stand out like Wireshark's black-and-red rows.
 - User-defined colouring rules keep their own colours. Tide only replaces the defaults.
