@@ -395,7 +395,7 @@ impl Message {
                 warning,
             } => {
                 let mut w = W::new(tag::FILTER_CHECK);
-                let (start, len) = loc.map_or((u32::MAX, 0), |(s, l)| (s, l));
+                let (start, len) = loc.unwrap_or((u32::MAX, 0));
                 w.u32(*req)
                     .u8(*ok as u8)
                     .str(message)
