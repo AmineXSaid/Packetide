@@ -5154,6 +5154,7 @@ dependencies = [
  "gpui-kit",
  "packetide-capture",
  "packetide-core",
+ "packetide-engine",
  "serde",
  "serde_json",
  "windows-sys 0.59.0",

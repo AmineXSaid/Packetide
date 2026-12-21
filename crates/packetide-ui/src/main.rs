@@ -1,4 +1,5 @@
 mod app;
+mod dissect;
 mod elevate;
 mod filter;
 mod model;

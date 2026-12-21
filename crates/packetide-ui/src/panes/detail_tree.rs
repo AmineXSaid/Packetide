@@ -1,10 +1,14 @@
-//! Packet details: frame-level fields only until the dissection engine lands (M2).
+//! Packet details: the dissection tree, fetched one level at a time from the engine as
+//! nodes are expanded. Without a worker it falls back to frame-level fields.
 //!
-//! Motion: chevrons rotate in 120 ms and children open by height in 180 ms. Expand all /
-//! collapse all are instant, as are selection changes.
+//! Subtrees stay open across packets by field name, as in Wireshark. Motion: chevrons rotate
+//! in 120 ms and children open by height in 180 ms. Expand all / collapse all are instant, as
+//! are selection changes.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -12,6 +16,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use packetide_core::pcapng::{FrameIndexEntry, InterfaceRecord};
 
+use crate::dissect::Dissection;
 use crate::model::{block_kind_name, link_type_name};
 use crate::motion::{self, Motion};
 use crate::theme::{MONO_FONT, PALETTE};
@@ -141,69 +146,286 @@ pub fn format_utc(secs: i64, nsecs: u32) -> String {
     )
 }
 
+/// One displayed node, from the engine or the frame-only fallback.
+#[derive(Clone)]
+struct Item {
+    id: u32,
+    label: String,
+    abbrev: String,
+    has_children: bool,
+    severity: u8,
+    /// (data source, start, len) of the bytes this field covers.
+    bytes: Option<(usize, usize, usize)>,
+}
+
+pub enum DetailEvent {
+    /// Bytes to highlight in the bytes pane: (data source, start, len).
+    Highlight(Option<(usize, usize, usize)>),
+}
+
+impl EventEmitter<DetailEvent> for DetailTree {}
+
+const TREE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Wait this long before saying a packet is still being dissected (motion rule 3).
+const GRACE: Duration = Duration::from_millis(150);
+
 pub struct DetailTree {
     selected: Option<Selected>,
-    expanded: HashSet<&'static str>,
+    dissect: Option<Arc<Dissection>>,
+    /// Children by parent id (0 = roots).
+    kids: HashMap<u32, Vec<Item>>,
+    loading: HashSet<u32>,
+    open: HashSet<u32>,
+    /// Field names of open subtrees, carried to the next packet.
+    remember: HashSet<String>,
+    expand_all: bool,
+    provisional: bool,
+    error: Option<String>,
+    started: Instant,
+    picked: Option<u32>,
+    hovered: Option<u32>,
     /// Node toggled last, and whether it opened: drives its one animation.
-    toggled: Option<(&'static str, bool, u64)>,
+    toggled: Option<(u32, bool, u64)>,
     gen_: u64,
+    /// Bumped per selection; replies for an older one are dropped.
+    sel_gen: u64,
+    tasks: Vec<Task<()>>,
 }
 
 impl DetailTree {
     pub fn new() -> Self {
         Self {
             selected: None,
-            expanded: HashSet::from(["frame"]),
+            dissect: None,
+            kids: HashMap::new(),
+            loading: HashSet::new(),
+            open: HashSet::new(),
+            remember: HashSet::from(["frame".to_string()]),
+            expand_all: false,
+            provisional: false,
+            error: None,
+            started: Instant::now(),
+            picked: None,
+            hovered: None,
             toggled: None,
             gen_: 0,
+            sel_gen: 0,
+            tasks: Vec::new(),
         }
     }
 
-    pub fn set_selected(&mut self, s: Option<Selected>, cx: &mut Context<Self>) {
-        self.selected = s;
+    pub fn is_provisional(&self) -> bool {
+        self.provisional
+    }
+
+    /// Shows `s`, dissected by `dissect` when there is one.
+    pub fn set_selected(
+        &mut self,
+        s: Option<Selected>,
+        dissect: Option<Arc<Dissection>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sel_gen += 1;
+        self.tasks.clear();
+        self.kids.clear();
+        self.loading.clear();
+        self.open.clear();
         self.toggled = None;
+        self.picked = None;
+        self.hovered = None;
+        self.provisional = false;
+        self.error = None;
+        self.expand_all = false;
+        self.started = Instant::now();
+        self.dissect = dissect;
+        self.selected = s;
+        if let Some(sel) = &self.selected {
+            if self.dissect.is_some() {
+                self.fetch(0, cx);
+                let g = self.sel_gen;
+                self.tasks.push(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(GRACE).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.sel_gen == g {
+                            cx.notify();
+                        }
+                    });
+                }));
+            } else {
+                let mut next = 1;
+                let roots = fallback(&build(sel), &mut self.kids, &mut next);
+                self.kids.insert(0, roots);
+                self.reopen(0);
+            }
+        }
+        cx.emit(DetailEvent::Highlight(None));
         cx.notify();
+    }
+
+    /// Opens remembered subtrees among `parent`'s (loaded) children.
+    fn reopen(&mut self, parent: u32) {
+        let Some(kids) = self.kids.get(&parent) else {
+            return;
+        };
+        let want: Vec<u32> = kids
+            .iter()
+            .filter(|k| k.has_children && (self.expand_all || self.remember.contains(&k.abbrev)))
+            .map(|k| k.id)
+            .collect();
+        for id in want {
+            self.open.insert(id);
+            if self.kids.contains_key(&id) {
+                self.reopen(id);
+            }
+        }
+    }
+
+    fn fetch(&mut self, parent: u32, cx: &mut Context<Self>) {
+        let (Some(d), Some(sel)) = (self.dissect.clone(), self.selected.as_ref()) else {
+            return;
+        };
+        if self.kids.contains_key(&parent) || !self.loading.insert(parent) {
+            return;
+        }
+        let (frame, off, g) = (sel.frame, sel.entry.block_offset(), self.sel_gen);
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_spawn(async move { d.engine.tree(frame, off, parent, TREE_TIMEOUT) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sel_gen != g {
+                    return;
+                }
+                this.loading.remove(&parent);
+                match r {
+                    Ok(t) => {
+                        this.provisional |= t.provisional;
+                        let items = t
+                            .nodes
+                            .into_iter()
+                            .map(|n| Item {
+                                id: n.id,
+                                bytes: (n.data_source >= 0 && n.len > 0).then_some((
+                                    n.data_source as usize,
+                                    n.start as usize,
+                                    n.len as usize,
+                                )),
+                                label: n.label,
+                                abbrev: n.abbrev,
+                                has_children: n.has_children,
+                                severity: n.severity,
+                            })
+                            .collect();
+                        this.kids.insert(parent, items);
+                        this.reopen(parent);
+                        // Children of reopened nodes that aren't loaded yet.
+                        let more: Vec<u32> = this
+                            .open
+                            .iter()
+                            .copied()
+                            .filter(|id| !this.kids.contains_key(id))
+                            .collect();
+                        for id in more {
+                            this.fetch(id, cx);
+                        }
+                    }
+                    Err(e) => this.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub fn set_all(&mut self, open: bool, cx: &mut Context<Self>) {
         self.toggled = None;
+        self.expand_all = open;
         if open {
-            self.expanded.extend(["frame", "iface"]);
+            let all: Vec<u32> = self
+                .kids
+                .values()
+                .flatten()
+                .filter(|k| k.has_children)
+                .map(|k| k.id)
+                .collect();
+            for id in all {
+                self.open.insert(id);
+                self.fetch(id, cx);
+            }
         } else {
-            self.expanded.clear();
+            self.open.clear();
+            self.remember.clear();
         }
         cx.notify();
     }
 
-    fn toggle(&mut self, id: &'static str, cx: &mut Context<Self>) {
-        let open = !self.expanded.contains(id);
+    fn toggle(&mut self, item: &Item, cx: &mut Context<Self>) {
+        let id = item.id;
+        let open = !self.open.contains(&id);
         if open {
-            self.expanded.insert(id);
+            self.open.insert(id);
+            self.remember.insert(item.abbrev.clone());
+            self.fetch(id, cx);
         } else {
-            self.expanded.remove(id);
+            self.open.remove(&id);
+            self.remember.remove(&item.abbrev);
         }
         self.gen_ += 1;
         self.toggled = Some((id, open, self.gen_));
         cx.notify();
     }
 
-    fn render_node(
+    fn pick(&mut self, item: &Item, cx: &mut Context<Self>) {
+        self.picked = Some(item.id);
+        cx.emit(DetailEvent::Highlight(item.bytes));
+        cx.notify();
+    }
+
+    /// Test hook: selects the first loaded field named `abbrev`.
+    pub fn pick_abbrev(&mut self, abbrev: &str, cx: &mut Context<Self>) {
+        if let Some(it) = self
+            .kids
+            .values()
+            .flatten()
+            .find(|i| i.abbrev == abbrev)
+            .cloned()
+        {
+            self.pick(&it, cx);
+        }
+    }
+
+    fn hover(&mut self, item: &Item, on: bool, cx: &mut Context<Self>) {
+        if on {
+            self.hovered = Some(item.id);
+            cx.emit(DetailEvent::Highlight(item.bytes));
+        } else if self.hovered == Some(item.id) {
+            self.hovered = None;
+            // Back to the selected field's bytes, if any.
+            let picked = self.picked.and_then(|p| self.find(p)).and_then(|i| i.bytes);
+            cx.emit(DetailEvent::Highlight(picked));
+        }
+    }
+
+    fn find(&self, id: u32) -> Option<&Item> {
+        self.kids.values().flatten().find(|i| i.id == id)
+    }
+
+    fn render_item(
         &self,
-        n: &Node,
+        n: &Item,
         depth: usize,
         out: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
         let p = PALETTE();
-        let has_kids = !n.children.is_empty();
-        let open = has_kids && self.expanded.contains(n.id);
+        let has_kids = n.has_children;
+        let open = has_kids && self.open.contains(&n.id);
         let id = n.id;
         let anim = self.toggled.filter(|(t, _, _)| *t == id);
         let chevron: AnyElement = if has_kids {
             let icon = Icon::new(IconName::ChevronRight)
                 .size_3p5()
                 .text_color(p.muted);
-            match anim {
+            let icon = match anim {
                 Some((_, opening, g)) => icon
                     .with_animation(
                         ("chev", g),
@@ -217,16 +439,31 @@ impl DetailTree {
                 None => icon
                     .rotate(radians(if open { FRAC_PI_2 } else { 0.0 }))
                     .into_any_element(),
-            }
+            };
+            let it = n.clone();
+            div()
+                .id(("chev", id))
+                .cursor_pointer()
+                .child(icon)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle(&it, cx);
+                }))
+                .into_any_element()
         } else {
             div().size_3p5().into_any_element()
         };
-        let mut row = div()
-            .id(SharedString::from(format!(
-                "node-{}-{}",
-                depth,
-                n.text.len() ^ out.len()
-            )))
+        let color = match n.severity {
+            8.. => p.red,
+            6..=7 => p.yellow,
+            4..=5 => p.cyan,
+            _ if depth == 0 => p.fg,
+            _ => p.fg.opacity(0.9),
+        };
+        let picked = self.picked == Some(id);
+        let (it_click, it_hover) = (n.clone(), n.clone());
+        let row = div()
+            .id(("node", id))
             .h(px(ROW_H))
             .flex()
             .items_center()
@@ -234,23 +471,29 @@ impl DetailTree {
             .pl(px(8.0 + depth as f32 * 16.0))
             .pr_2()
             .rounded_sm()
-            .text_color(if depth == 0 { p.fg } else { p.fg.opacity(0.9) })
+            .text_color(color)
             .whitespace_nowrap()
-            .hover(|s| s.bg(p.surface))
+            .when(picked, |d| d.bg(p.selection))
+            .when(!picked, |d| d.hover(|s| s.bg(p.surface)))
             .child(chevron)
-            .child(n.text.clone());
-        if has_kids {
-            row = row
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle(id, cx)));
-        }
+            .child(n.label.clone())
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| this.hover(&it_hover, *on, cx)))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                this.pick(&it_click, cx);
+                if ev.click_count() == 2 && it_click.has_children {
+                    this.toggle(&it_click, cx);
+                }
+            }));
         out.push(row.into_any_element());
         if open {
+            let Some(children) = self.kids.get(&id) else {
+                return;
+            };
             let mut kids = Vec::new();
-            for c in &n.children {
-                self.render_node(c, depth + 1, &mut kids, cx);
+            for c in children {
+                self.render_item(c, depth + 1, &mut kids, cx);
             }
-            let rows = count_rows(n, &self.expanded) - 1;
+            let rows = self.count_rows(id);
             let body = div().flex().flex_col().overflow_hidden().children(kids);
             match anim {
                 Some((_, true, g)) => {
@@ -268,30 +511,76 @@ impl DetailTree {
             }
         }
     }
+
+    /// Rows shown under an open node.
+    fn count_rows(&self, id: u32) -> usize {
+        self.kids.get(&id).map_or(0, |kids| {
+            kids.iter()
+                .map(|k| {
+                    1 + if self.open.contains(&k.id) {
+                        self.count_rows(k.id)
+                    } else {
+                        0
+                    }
+                })
+                .sum()
+        })
+    }
 }
 
-fn count_rows(n: &Node, expanded: &HashSet<&'static str>) -> usize {
-    1 + if !n.children.is_empty() && expanded.contains(n.id) {
-        n.children.iter().map(|c| count_rows(c, expanded)).sum()
-    } else {
-        0
-    }
+/// Frame-only nodes as items, depth first.
+fn fallback(nodes: &[Node], kids: &mut HashMap<u32, Vec<Item>>, next: &mut u32) -> Vec<Item> {
+    nodes
+        .iter()
+        .map(|n| {
+            let id = *next;
+            *next += 1;
+            if !n.children.is_empty() {
+                let c = fallback(&n.children, kids, next);
+                kids.insert(id, c);
+            }
+            Item {
+                id,
+                label: n.text.clone(),
+                abbrev: n.id.to_string(),
+                has_children: !n.children.is_empty(),
+                severity: 0,
+                bytes: None,
+            }
+        })
+        .collect()
 }
 
 impl Render for DetailTree {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = PALETTE();
         let mut rows = Vec::new();
-        if let Some(sel) = &self.selected {
-            for n in build(sel) {
-                self.render_node(&n, 0, &mut rows, cx);
+        let mut note: Option<SharedString> = None;
+        if self.selected.is_some() {
+            if let Some(roots) = self.kids.get(&0).cloned() {
+                for n in &roots {
+                    self.render_item(n, 0, &mut rows, cx);
+                }
+                if self.dissect.is_none() {
+                    note = Some(
+                        "Only frame fields are shown: the dissection worker isn't running.".into(),
+                    );
+                }
+            } else if let Some(e) = &self.error {
+                note = Some(format!("This packet couldn't be dissected: {e}").into());
+            } else if self.started.elapsed() >= GRACE {
+                note = Some("Dissecting …".into());
             }
+        }
+        if let Some(n) = note {
             rows.push(
                 div()
                     .mt_2()
                     .px_2()
+                    .font_family(crate::theme::UI_FONT)
+                    .text_size(px(12.5))
                     .text_color(p.subtle)
-                    .child("Protocol layers appear here once the dissection engine lands (M2).")
+                    .child(n)
                     .into_any_element(),
             );
         }

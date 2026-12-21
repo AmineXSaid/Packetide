@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 
+use crate::dissect::rgb16;
 use crate::model::{BLOCK_ROWS, Capture, link_type_name};
 use crate::motion::{self, Motion};
 use crate::render::addressing::{
@@ -613,8 +614,12 @@ impl Element for TableElement {
         let line_h = px(row_h);
         let visible = ((f32::from(body.size.height) / row_h).ceil() as u64 + 2)
             .min(count - a.global_first_row);
+        let dissect = capture.dissection();
         if let Some(f) = s.frame_at(a.global_first_row) {
             capture.set_focus_block(f / BLOCK_ROWS);
+            if let Some(d) = &dissect {
+                d.set_focus_block(f / BLOCK_ROWS);
+            }
         }
         let selected = s.selected;
         let flash = s.flash.as_ref().map(|(f, at, d)| {
@@ -692,7 +697,11 @@ impl Element for TableElement {
                     if e.cap_len < e.orig_len {
                         s_info.push_str("[Packet size limited during capture]");
                     }
-                    let proto = if has_iface_names {
+                    let cols = dissect.as_ref().and_then(|d| d.block(frame));
+                    let row = cols
+                        .as_ref()
+                        .and_then(|b| b.row((frame % BLOCK_ROWS) as usize));
+                    let link_proto = if has_iface_names {
                         capture
                             .interface(e.global_iface_id())
                             .map(|i| link_type_name(i.link_type))
@@ -700,15 +709,49 @@ impl Element for TableElement {
                     } else {
                         ""
                     };
-                    let fg = if is_sel { p.fg } else { p.fg.opacity(0.92) };
+                    // Wireshark's colouring rules are pastel backgrounds for a light theme:
+                    // here they tint the row, and only a bright rule foreground (the
+                    // "bad packet" rules) recolours the text.
+                    let base_fg = if is_sel { p.fg } else { p.fg.opacity(0.92) };
+                    let mut text_fg = base_fg;
+                    if let Some(r) = &row {
+                        if r.quarantined {
+                            text_fg = p.red;
+                        } else if let Some(bg) = r.bg
+                            && !is_sel
+                        {
+                            let bg = rgb16(bg);
+                            let a = if bg.l < 0.25 { 0.45 } else { 0.13 };
+                            window.paint_quad(fill(
+                                Bounds::new(rb.origin, size(px(content_w), line_h - phys)),
+                                bg.opacity(a),
+                            ));
+                        }
+                        if let Some(fg) = r.fg {
+                            let fg = rgb16(fg);
+                            if fg.l > 0.35 && fg.s > 0.3 {
+                                text_fg = fg;
+                            }
+                        }
+                    }
+                    let fg = text_fg;
+                    let (src, dst, proto, proto_color) = match &row {
+                        Some(r) => (r.src, r.dst, r.protocol, p.cyan),
+                        None => ("", "", link_proto, p.subtle),
+                    };
+                    if let Some(r) = &row {
+                        s_info.clear();
+                        s_info.push_str(r.info);
+                    }
+                    let info_color = if row.is_some() { fg } else { p.yellow };
                     let cells: [(&str, Hsla); 7] = [
                         (s_no, p.muted),
                         (s_time, fg),
-                        ("", fg),
-                        ("", fg),
-                        (proto, p.cyan),
+                        (src, fg),
+                        (dst, fg),
+                        (proto, if fg != base_fg { fg } else { proto_color }),
                         (s_len, fg),
-                        (s_info, p.yellow),
+                        (s_info, info_color),
                     ];
                     for (ci, (txt, color)) in cells.iter().enumerate() {
                         if txt.is_empty() {

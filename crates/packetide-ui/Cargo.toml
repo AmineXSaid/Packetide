@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 packetide-core.workspace = true
 packetide-capture = { path = "../packetide-capture" }
+packetide-engine = { path = "../packetide-engine" }
 gpui-kit = "=1.1.0"
 serde_json = "1"
 anyhow = "1"

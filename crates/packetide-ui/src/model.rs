@@ -22,6 +22,8 @@ use packetide_core::pcapng::{
 };
 use packetide_core::positional_io::PositionalReader;
 
+use crate::dissect::{self, Dissection};
+
 pub const BLOCK_ROWS: u64 = 4096;
 /// 96 blocks x 4096 rows x 32 B = 12 MiB of row metadata at most.
 const MAX_BLOCKS: usize = 96;
@@ -103,6 +105,31 @@ pub struct Capture {
     /// Timestamp of frame 1, once its block is loaded.
     first_ts: Mutex<Option<(i64, u32)>>,
     done_flag: Arc<AtomicBool>,
+    /// Pass 1 and everything the worker answers; None until started (live: once the file
+    /// exists) or if there is no worker.
+    dissect: Arc<Mutex<Option<Arc<Dissection>>>>,
+    /// Why there is no dissection, for the status bar.
+    pub dissect_error: Arc<Mutex<Option<String>>>,
+}
+
+/// Starts the engine into `slot`, or records why it couldn't start.
+fn start_dissection(
+    capture: &Path,
+    dir: &Path,
+    live: bool,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    slot: &Mutex<Option<Arc<Dissection>>>,
+    err: &Mutex<Option<String>>,
+) {
+    let r = dissect::worker().and_then(|w| {
+        Dissection::start(w, capture, dir, live, Arc::clone(wake))
+            .map_err(|e| format!("The dissection worker couldn't start: {e}"))
+    });
+    match r {
+        Ok(d) => *slot.lock().unwrap() = Some(d),
+        Err(e) => *err.lock().unwrap() = Some(e),
+    }
+    wake();
 }
 
 impl Capture {
@@ -127,6 +154,11 @@ impl Capture {
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let (tx, rx) = mpsc::channel();
         spawn_loader(Arc::clone(&shared), rx, Arc::clone(&wake));
+
+        let dissect_slot = Arc::new(Mutex::new(None));
+        let dissect_error = Arc::new(Mutex::new(None));
+        // Pass 1 runs alongside Pass 0: it reads the capture itself.
+        start_dissection(&path, &dir, false, &wake, &dissect_slot, &dissect_error);
 
         let state = Arc::new(Mutex::new(OpenState::Indexing));
         let sections = Arc::new(Mutex::new(SectionsIndexSnapshot::default()));
@@ -187,6 +219,8 @@ impl Capture {
             live: None,
             first_ts: Mutex::new(None),
             done_flag,
+            dissect: dissect_slot,
+            dissect_error,
         }))
     }
 
@@ -227,6 +261,9 @@ impl Capture {
             admin_only: Arc::new(AtomicBool::new(false)),
         };
 
+        let dissect_slot: Arc<Mutex<Option<Arc<Dissection>>>> = Arc::new(Mutex::new(None));
+        let dissect_error = Arc::new(Mutex::new(None));
+
         let mut ctrl = DumpcapController::spawn(DumpcapSpawnConfig {
             executable: dumpcap.to_path_buf(),
             args: vec![
@@ -249,6 +286,7 @@ impl Capture {
                 Arc::clone(&done_flag),
                 info.clone(),
             );
+            let (dslot, derr) = (Arc::clone(&dissect_slot), Arc::clone(&dissect_error));
             std::thread::Builder::new()
                 .name("live-capture".into())
                 .spawn(move || {
@@ -319,6 +357,16 @@ impl Capture {
                             match t.poll() {
                                 Ok(_) => {
                                     *sections.lock().unwrap() = t.snapshot_sections();
+                                    let frames = progress.frames.load(Ordering::Acquire);
+                                    if frames > 0
+                                        && dslot.lock().unwrap().is_none()
+                                        && derr.lock().unwrap().is_none()
+                                    {
+                                        start_dissection(&path, &dir, true, &wake, &dslot, &derr);
+                                    }
+                                    if let Some(d) = dslot.lock().unwrap().as_ref() {
+                                        d.advance(frames);
+                                    }
                                     wake();
                                 }
                                 // A malformed or unreadable file ends the capture with the reason shown;
@@ -341,6 +389,18 @@ impl Capture {
                             failed = Some(e.to_string());
                         }
                         *sections.lock().unwrap() = t.snapshot_sections();
+                    }
+                    let frames = progress.frames.load(Ordering::Acquire);
+                    if frames > 0
+                        && dslot.lock().unwrap().is_none()
+                        && derr.lock().unwrap().is_none()
+                    {
+                        start_dissection(&path, &dir, true, &wake, &dslot, &derr);
+                    }
+                    // The file is final: let Pass 1 finish it and seal the sidecars.
+                    if let Some(d) = dslot.lock().unwrap().as_ref() {
+                        d.advance(frames);
+                        d.engine.run_to_end();
                     }
                     *state.lock().unwrap() = match failed {
                         Some(f) => OpenState::Failed(f),
@@ -366,7 +426,13 @@ impl Capture {
             live: Some(info),
             first_ts: Mutex::new(None),
             done_flag,
+            dissect: dissect_slot,
+            dissect_error,
         }))
+    }
+
+    pub fn dissection(&self) -> Option<Arc<Dissection>> {
+        self.dissect.lock().unwrap().clone()
     }
 
     pub fn stop_live(&self) {

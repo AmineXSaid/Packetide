@@ -21,14 +21,16 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use packetide_capture::dumpcap::{DumpcapInterface, run_dumpcap_list_interfaces};
 
+use crate::dissect::Dissection;
 use crate::filter::{self, Check};
 use crate::model::{Capture, OpenState};
 use crate::motion::{self, Motion, lerp};
-use crate::panes::detail_tree::{DetailTree, Selected};
-use crate::panes::hex_view::HexView;
+use crate::panes::detail_tree::{DetailEvent, DetailTree, Selected};
+use crate::panes::hex_view::{HexView, Source as HexSource};
 use crate::panes::packet_table::{PacketTable, TableEvent};
 use crate::recents::{self, Recent, human_ago, human_size, thousands};
 use crate::theme::{MONO_FONT, PALETTE, UI_FONT};
+use packetide_engine::{FilterCheck, FilterEvent};
 
 actions!(
     packetide,
@@ -76,9 +78,10 @@ fn wireshark_menus() -> [(&'static str, &'static str, MenuBuild); 11] {
             .iter()
             .fold(m, |m, l| m.menu_with_disabled(*l, Box::new(NotYet), true))
     }
-    fn needs_m2(m: PopupMenu, items: &[&'static str]) -> PopupMenu {
+    fn needs_m4(m: PopupMenu, items: &[&'static str]) -> PopupMenu {
         later(
-            m.label("Needs the dissection engine (M2)").separator(),
+            m.label("Arrives with the M4 analysis workflows")
+                .separator(),
             items,
         )
     }
@@ -138,10 +141,10 @@ fn wireshark_menus() -> [(&'static str, &'static str, MenuBuild); 11] {
             later(m, &["Capture Filters …", "Refresh Interfaces"])
         }),
         ("m-analyze", "Analyze", |m| {
-            needs_m2(
-                m,
+            needs_m4(
+                m.menu("Display Filters …", Box::new(FocusFilter))
+                    .separator(),
                 &[
-                    "Display Filters …",
                     "Apply as Column",
                     "Enabled Protocols …",
                     "Decode As …",
@@ -151,7 +154,7 @@ fn wireshark_menus() -> [(&'static str, &'static str, MenuBuild); 11] {
             )
         }),
         ("m-stats", "Statistics", |m| {
-            needs_m2(
+            needs_m4(
                 m,
                 &[
                     "Capture File Properties",
@@ -163,13 +166,13 @@ fn wireshark_menus() -> [(&'static str, &'static str, MenuBuild); 11] {
             )
         }),
         ("m-tel", "Telephony", |m| {
-            needs_m2(m, &["VoIP Calls", "RTP Streams", "SIP Flows"])
+            needs_m4(m, &["VoIP Calls", "RTP Streams", "SIP Flows"])
         }),
         ("m-wireless", "Wireless", |m| {
-            needs_m2(m, &["Bluetooth ATT Server Attributes", "WLAN Traffic"])
+            needs_m4(m, &["Bluetooth ATT Server Attributes", "WLAN Traffic"])
         }),
         ("m-tools", "Tools", |m| {
-            needs_m2(m, &["Firewall ACL Rules", "Lua Console"])
+            needs_m4(m, &["Firewall ACL Rules", "Lua Console"])
         }),
         ("m-help", "Help", |m| {
             m.menu("About Packetide", Box::new(About))
@@ -211,11 +214,16 @@ struct FilterJob {
     gen_: u64,
     cancel: Arc<AtomicBool>,
     scanned: Arc<AtomicU64>,
+    /// A libwireshark filter running in the worker: cancelled there, not by `cancel`.
+    engine: Option<(Arc<Dissection>, u32)>,
     _task: Task<()>,
 }
 
+/// One completion: (field, description, runs without the worker).
+type Completion = (SharedString, SharedString, bool);
+
 struct Autocomplete {
-    items: Vec<usize>,
+    items: Vec<Completion>,
     sel: usize,
     gen_: u64,
 }
@@ -243,6 +251,12 @@ pub struct Shell {
     rows_fx: RowsFx,
     displayed: (u64, u64, u64),
     ac: Option<Autocomplete>,
+    /// libwireshark's verdict on the filter text it was asked about.
+    wcheck: Option<(String, FilterCheck)>,
+    _wcheck_task: Option<Task<()>>,
+    /// Every protocol and field the worker knows, sorted, for autocomplete.
+    wfields: Option<Arc<Vec<packetide_engine::Field>>>,
+    _wfields_task: Option<Task<()>>,
 
     detail_tab: (usize, usize, u64),
 
@@ -277,7 +291,7 @@ impl Shell {
         let details = cx.new(|_| DetailTree::new());
         let hex = cx.new(|_| HexView::new());
         let filter = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Apply a display filter …  (frame.len > 1000)")
+            InputState::new(window, cx).placeholder("Apply a display filter …  (tcp.port == 443)")
         });
 
         let (wake, wake_rx) = async_channel::bounded::<()>(1);
@@ -324,6 +338,13 @@ impl Shell {
         }
 
         let subs = vec![
+            cx.subscribe(&details, |this, _, ev: &DetailEvent, cx| match ev {
+                DetailEvent::Highlight(h) => {
+                    let h = *h;
+                    this.hex.update(cx, |x, cx| x.set_highlight(h, cx));
+                    cx.notify();
+                }
+            }),
             cx.subscribe(&table, |this, _, ev: &TableEvent, cx| match ev {
                 TableEvent::Selected(f) => this.on_select(*f, cx),
             }),
@@ -371,6 +392,10 @@ impl Shell {
             rows_fx: RowsFx::Idle,
             displayed: (0, 0, 0),
             ac: None,
+            wcheck: None,
+            _wcheck_task: None,
+            wfields: None,
+            _wfields_task: None,
             detail_tab: (0, 0, 0),
             recents: recents::load(),
             recent_flash: None,
@@ -455,7 +480,8 @@ impl Shell {
             s.follow_tail = false;
             s.unseen_from = None;
         });
-        self.details.update(cx, |d, cx| d.set_selected(None, cx));
+        self.details
+            .update(cx, |d, cx| d.set_selected(None, None, cx));
         self.hex.update(cx, |h, cx| h.set_bytes(None, cx));
         self.selected_bytes = None;
     }
@@ -528,7 +554,7 @@ impl Shell {
                     .timer(Duration::from_millis(100))
                     .await;
                 let Some(c) = weak.upgrade() else { break };
-                let running = c.is_indexing();
+                let running = c.is_indexing() || c.dissection().is_some_and(|d| d.is_running());
                 if this.update(cx, |this, cx| this.tick(&c, cx)).is_err() || !running {
                     break;
                 }
@@ -560,7 +586,6 @@ impl Shell {
                         self.set_chip(Some(Chip::Saved(c.path.clone())), cx);
                         self.toast_saved(&c.path, cx);
                     } else {
-                        self.set_chip(None, cx);
                         recents::touch(&mut self.recents, &c.path, c.file_len, c.frame_count());
                         recents::save(&self.recents);
                     }
@@ -590,6 +615,12 @@ impl Shell {
                 }
                 OpenState::Cancelled | OpenState::Indexing => {}
             }
+        }
+        if matches!(self.chip, Some((Chip::Indexing, _)))
+            && !c.is_indexing()
+            && !c.dissection().is_some_and(|d| d.is_running())
+        {
+            self.set_chip(None, cx);
         }
         cx.notify();
     }
@@ -641,7 +672,8 @@ impl Shell {
             return;
         };
         let Some(f) = frame else {
-            self.details.update(cx, |d, cx| d.set_selected(None, cx));
+            self.details
+                .update(cx, |d, cx| d.set_selected(None, None, cx));
             self.hex.update(cx, |h, cx| h.set_bytes(None, cx));
             return;
         };
@@ -668,57 +700,121 @@ impl Shell {
             iface: c.interface(e.global_iface_id()),
             rel_time: c.relative_time(&e),
         };
+        let dissect = c.dissection();
         self.details
-            .update(cx, |d, cx| d.set_selected(Some(sel), cx));
+            .update(cx, |d, cx| d.set_selected(Some(sel), dissect.clone(), cx));
         self.selected_bytes = Some(e.cap_len as usize);
         self.hex.update(cx, |h, cx| h.set_loading(cx));
         self._selected_task = Some(cx.spawn(async move |this, cx| {
+            // The raw frame first (instant), then the dissector's data sources, which add
+            // reassembled and decrypted data once Pass 1 has reached this frame.
+            let c2 = c.clone();
             let bytes = cx
-                .background_spawn(async move { c.read_packet(&e).ok().map(Arc::new) })
+                .background_spawn(async move { c2.read_packet(&e).ok().map(Arc::new) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.hex.update(cx, |h, cx| h.set_bytes(bytes, cx))
             });
+            let Some(d) = dissect else { return };
+            let off = e.block_offset();
+            let r = cx
+                .background_spawn(async move { d.engine.bytes(f, off, Duration::from_secs(60)) })
+                .await;
+            if let Ok(b) = r {
+                let sources = b
+                    .sources
+                    .into_iter()
+                    .map(|s| HexSource {
+                        name: s.name,
+                        data: Arc::new(s.data),
+                    })
+                    .collect();
+                let _ = this.update(cx, |this, cx| {
+                    this.hex.update(cx, |h, cx| h.set_sources(sources, cx));
+                    cx.notify();
+                });
+            }
         }));
         cx.notify();
     }
 
     // ---------------------------------------------------------------- filter
 
-    fn border_for(check: &Check) -> Hsla {
+    /// What the filter bar shows for the current text: (tag, colour), or None while unknown.
+    fn filter_verdict(&self, text: &str) -> Option<(&'static str, Hsla)> {
         let p = PALETTE();
-        match check {
-            Check::Empty => p.border,
-            Check::Valid(_) => p.green,
-            Check::NeedsDissector { .. } => p.yellow,
-            Check::Invalid { .. } => p.red,
+        match &self.check {
+            Check::Empty => return None,
+            Check::Valid(_) => return Some(("Runs now", p.green)),
+            _ => {}
+        }
+        if self.dissection().is_none() {
+            return Some(match &self.check {
+                Check::NeedsDissector { .. } => ("Needs worker", p.yellow),
+                _ => ("Invalid", p.red),
+            });
+        }
+        match &self.wcheck {
+            Some((t, c)) if t == text => Some(match c {
+                FilterCheck::Ok { warning: None } => ("Valid", p.green),
+                FilterCheck::Ok { warning: Some(_) } => ("Check warning", p.yellow),
+                FilterCheck::Invalid { .. } => ("Invalid", p.red),
+            }),
+            _ => None,
+        }
+    }
+
+    fn dissection(&self) -> Option<Arc<Dissection>> {
+        self.capture.as_ref().and_then(|c| c.dissection())
+    }
+
+    fn update_border(&mut self, cx: &mut Context<Self>) {
+        let text = self.filter.read(cx).value().to_string();
+        let to = match self.filter_verdict(&text) {
+            Some((_, c)) => c,
+            None if self.check == Check::Empty => PALETTE().border,
+            // Still asking libwireshark: keep the current colour rather than flicker.
+            None => return,
+        };
+        if to != self.border.1 {
+            let g = self.next_gen();
+            self.border = (self.border.1, to, g);
         }
     }
 
     fn on_filter_change(&mut self, text: &str, cx: &mut Context<Self>) {
-        let check = filter::check(text);
-        let to = Self::border_for(&check);
-        if to != self.border.1 {
-            let (from_prev, to_prev, g0) = self.border;
-            let _ = (from_prev, g0);
-            let g = self.next_gen();
-            self.border = (to_prev, to, g);
-        }
-        self.check = check;
+        self.check = filter::check(text);
         // Messages describe the last Apply; editing clears them.
         self.filter_msg = None;
+        if let Some(d) = self.dissection()
+            && !matches!(self.check, Check::Empty | Check::Valid(_))
+            && self.wcheck.as_ref().is_none_or(|(t, _)| t != text)
+        {
+            let t = text.to_string();
+            self._wcheck_task = Some(cx.spawn(async move |this, cx| {
+                // Typing quickly: only ask about the text that's still there.
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
+                let t2 = t.clone();
+                let r = cx
+                    .background_spawn(
+                        async move { d.engine.check_filter(&t2, Duration::from_secs(10)) },
+                    )
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Ok(c) = r {
+                        this.wcheck = Some((t, c));
+                        this.update_border(cx);
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        self.update_border(cx);
+        self.ensure_fields(cx);
         let (_, word) = filter::word_at_end(text);
-        let items: Vec<usize> = if word.is_empty() {
-            vec![]
-        } else {
-            filter::FIELDS
-                .iter()
-                .enumerate()
-                .filter(|(_, (n, _, _))| n.starts_with(word) && *n != word)
-                .map(|(i, _)| i)
-                .take(8)
-                .collect()
-        };
+        let items = self.completions(word);
         self.ac = if items.is_empty() {
             None
         } else {
@@ -735,11 +831,72 @@ impl Shell {
         cx.notify();
     }
 
+    /// Loads libwireshark's field list once per capture, for autocomplete.
+    fn ensure_fields(&mut self, cx: &mut Context<Self>) {
+        if self.wfields.is_some() || self._wfields_task.is_some() {
+            return;
+        }
+        let Some(d) = self.dissection() else { return };
+        self._wfields_task = Some(cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_spawn(async move { d.engine.fields(Duration::from_secs(30)) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(f) = r {
+                    this.wfields = Some(f);
+                    let text = this.filter.read(cx).value().to_string();
+                    let (_, word) = filter::word_at_end(&text);
+                    let items = this.completions(word);
+                    if let Some(ac) = &mut this.ac {
+                        ac.items = items;
+                        ac.sel = 0;
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn completions(&self, word: &str) -> Vec<Completion> {
+        if word.is_empty() {
+            return vec![];
+        }
+        let local = |n: &str| filter::FIELDS.iter().any(|(f, _, run)| *run && *f == n);
+        if let Some(all) = &self.wfields {
+            let start = all.partition_point(|f| f.abbrev.as_str() < word);
+            let mut hits: Vec<&packetide_engine::Field> = all[start..]
+                .iter()
+                .take_while(|f| f.abbrev.starts_with(word))
+                .filter(|f| f.abbrev != word)
+                .take(400)
+                .collect();
+            // Shallow names first: "tcp.port" before "tcp.analysis.ack_rtt".
+            hits.sort_by_key(|f| f.abbrev.matches('.').count());
+            return hits
+                .into_iter()
+                .take(8)
+                .map(|f| {
+                    (
+                        SharedString::from(f.abbrev.clone()),
+                        SharedString::from(f.name.clone()),
+                        local(&f.abbrev),
+                    )
+                })
+                .collect();
+        }
+        filter::FIELDS
+            .iter()
+            .filter(|(n, _, _)| n.starts_with(word) && *n != word)
+            .take(8)
+            .map(|(n, d, r)| (SharedString::from(*n), SharedString::from(*d), *r))
+            .collect()
+    }
+
     fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ac) = self.ac.take() else { return };
         let text = self.filter.read(cx).value().to_string();
         let (start, _) = filter::word_at_end(&text);
-        let field = filter::FIELDS[ac.items[ac.sel]].0;
+        let field = ac.items[ac.sel].0.clone();
         let new = format!("{}{} ", &text[..start], field);
         self.filter
             .update(cx, |f, cx| f.set_value(new.clone(), window, cx));
@@ -773,6 +930,9 @@ impl Shell {
     fn cancel_filter(&mut self, cx: &mut Context<Self>) {
         if let Some(job) = self.job.take() {
             job.cancel.store(true, Ordering::Relaxed);
+            if let Some((d, req)) = &job.engine {
+                d.engine.cancel_filter(*req);
+            }
             self.rows_fx = RowsFx::Idle;
             cx.notify();
         }
@@ -785,7 +945,25 @@ impl Shell {
         let text = self.filter.read(cx).value().to_string();
         let p = PALETTE();
         self.cancel_filter(cx);
-        match filter::check(&text) {
+        self.ac = None;
+        let local = filter::check(&text);
+        if !matches!(local, Check::Empty | Check::Valid(_))
+            && let Some(d) = c.dissection()
+        {
+            match self.wcheck.clone() {
+                Some((t, FilterCheck::Invalid { message, span })) if t == text => {
+                    let g = self.next_gen();
+                    let at = span
+                        .map(|(a, _)| format!(", column {}", a + 1))
+                        .unwrap_or_default();
+                    self.filter_msg = Some((format!("{message}{at}.").into(), p.red, g));
+                }
+                _ => self.apply_engine_filter(d, text, cx),
+            }
+            cx.notify();
+            return;
+        }
+        match local {
             Check::Empty => self.clear_filter(window, cx),
             Check::Invalid { message, span } => {
                 let g = self.next_gen();
@@ -798,7 +976,7 @@ impl Shell {
             Check::NeedsDissector { field, .. } => {
                 let g = self.next_gen();
                 self.filter_msg = Some((
-                    format!("\"{field}\" needs the dissection engine (M2). This build can filter on frame.number, frame.len, frame.cap_len and frame.interface_id.").into(),
+                    format!("\"{field}\" needs the dissection worker, which isn't running. Without it, filters can use frame.number, frame.len, frame.cap_len and frame.interface_id.").into(),
                     p.yellow,
                     g,
                 ));
@@ -852,11 +1030,114 @@ impl Shell {
                     gen_,
                     cancel,
                     scanned,
+                    engine: None,
                     _task: task,
                 });
             }
         }
         cx.notify();
+    }
+
+    /// Runs `text` in the worker over the packets dissected so far, showing matches as they
+    /// stream in once the grace period has passed.
+    fn apply_engine_filter(&mut self, d: Arc<Dissection>, text: String, cx: &mut Context<Self>) {
+        let gen_ = self.next_gen();
+        let scanned = Arc::new(AtomicU64::new(0));
+        let (tx, rx) = async_channel::unbounded::<FilterEvent>();
+        let req = d.engine.apply_filter(&text, 0, move |ev| {
+            let _ = tx.try_send(ev);
+        });
+        let scanned2 = scanned.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let started = Instant::now();
+            let mut rows: Vec<u64> = Vec::new();
+            let mut shown_at: Option<Instant> = None;
+            let mut dim = std::pin::pin!(cx.background_executor().timer(LOADING_GRACE));
+            let mut dimmed = false;
+            loop {
+                let mut next = std::pin::pin!(rx.recv());
+                let ev = if dimmed {
+                    next.await.ok()
+                } else {
+                    match futures_lite_select(&mut next, &mut dim).await {
+                        Some(ev) => ev.ok(),
+                        None => {
+                            dimmed = true;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.job.as_ref().is_some_and(|j| j.gen_ == gen_) {
+                                    this.rows_fx = RowsFx::Dimming(gen_);
+                                    cx.notify();
+                                }
+                            });
+                            continue;
+                        }
+                    }
+                };
+                match ev {
+                    Some(FilterEvent::Matches(m)) => {
+                        if let Some(&last) = m.last() {
+                            scanned2.store(last + 1, Ordering::Relaxed);
+                        }
+                        rows.extend(m);
+                        // A slow filter shows what it has found so far, a few times a second.
+                        if dimmed && shown_at.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
+                            shown_at = Some(Instant::now());
+                            let snap = Arc::new(rows.clone());
+                            let _ = this.update(cx, |this, cx| {
+                                if this.job.as_ref().is_some_and(|j| j.gen_ == gen_) {
+                                    this.table.update(cx, |t, _| t.state.borrow_mut().set_rows(Some(snap)));
+                                    cx.notify();
+                                }
+                            });
+                        }
+                    }
+                    Some(FilterEvent::Done { scanned_to, cancelled, error, .. }) => {
+                        let _ = started;
+                        let out = match (cancelled, error) {
+                            (true, _) => None,
+                            (_, Some(e)) => Some(Err(std::io::Error::other(e))),
+                            _ => Some(Ok(std::mem::take(&mut rows))),
+                        };
+                        let _ = this.update(cx, |this, cx| {
+                            let total = this.capture.as_ref().map_or(0, |c| c.frame_count());
+                            this.finish_filter(gen_, text.clone(), out, cx);
+                            if scanned_to < total && this.filter_msg.is_none() {
+                                let g = this.next_gen();
+                                this.filter_msg = Some((
+                                    format!(
+                                        "Filtered the first {} of {} packets; the rest are still being dissected. Apply again when dissection finishes.",
+                                        thousands(scanned_to),
+                                        thousands(total)
+                                    )
+                                    .into(),
+                                    PALETTE().muted,
+                                    g,
+                                ));
+                            }
+                        });
+                        break;
+                    }
+                    None => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.finish_filter(
+                                gen_,
+                                text.clone(),
+                                Some(Err(std::io::Error::other("the dissection engine stopped"))),
+                                cx,
+                            )
+                        });
+                        break;
+                    }
+                }
+            }
+        });
+        self.job = Some(FilterJob {
+            gen_,
+            cancel: Arc::new(AtomicBool::new(false)),
+            scanned,
+            engine: Some((d, req)),
+            _task: task,
+        });
     }
 
     fn finish_filter(
@@ -1603,7 +1884,17 @@ impl Shell {
         let p = PALETTE();
         let (color, content): (Hsla, AnyElement) = match chip {
             Chip::Indexing => {
-                let frac = self.capture.as_ref().map_or(0.0, |c| c.indexed_fraction());
+                // Pass 0 (frame index), then Pass 1 (columns) for the rest of the file.
+                let (verb, frac) = match &self.capture {
+                    Some(c) if !c.is_indexing() => (
+                        "Dissecting",
+                        c.dissection().map_or(1.0, |d| {
+                            (d.rows() as f64 / c.frame_count().max(1) as f64).min(1.0) as f32
+                        }),
+                    ),
+                    Some(c) => ("Indexing", c.indexed_fraction()),
+                    None => ("Indexing", 0.0),
+                };
                 // Hidden during the grace period: cached reopens never show it.
                 if self.opened_at.elapsed() < LOADING_GRACE && !leaving {
                     return div().into_any_element();
@@ -1612,7 +1903,7 @@ impl Shell {
                     p.accent,
                     h_flex()
                         .gap_2()
-                        .child(format!("Indexing {:.0}%", frac * 100.0))
+                        .child(format!("{verb} {:.0}%", (frac * 100.0).floor()))
                         .child(
                             div()
                                 .w(px(72.0))
@@ -1685,12 +1976,24 @@ impl Shell {
     fn render_filter(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let p = PALETTE();
         let (from, to, g) = self.border;
-        let tag = match &self.check {
-            Check::Empty => None,
-            Check::Valid(_) => Some(("Runs now", p.green)),
-            Check::NeedsDissector { .. } => Some(("Needs M2", p.yellow)),
-            Check::Invalid { .. } => Some(("Invalid", p.red)),
-        };
+        let text = self.filter.read(cx).value().to_string();
+        let tag = self.filter_verdict(&text);
+        // libwireshark's own words while typing, until Apply has something to say.
+        let hint: Option<(SharedString, Hsla)> = match &self.wcheck {
+            Some((t, FilterCheck::Ok { warning: Some(w) })) if *t == text => {
+                Some((w.clone().into(), p.yellow))
+            }
+            Some((t, FilterCheck::Invalid { message, span })) if *t == text => Some((
+                match span {
+                    Some((a, _)) => format!("{message} (column {})", a + 1),
+                    None => message.clone(),
+                }
+                .into(),
+                p.red,
+            )),
+            _ => None,
+        }
+        .filter(|_| self.check != Check::Empty && !matches!(self.check, Check::Valid(_)));
         let field_box = h_flex()
             .flex_1()
             .h(px(34.0))
@@ -1738,37 +2041,42 @@ impl Shell {
             );
 
         let popover = self.ac.as_ref().map(|ac| {
-            let rows = ac.items.iter().enumerate().map(|(i, &fi)| {
-                let (name, desc, runnable) = filter::FIELDS[fi];
-                h_flex()
-                    .id(("ac", i))
-                    .justify_between()
-                    .gap_4()
-                    .px_2()
-                    .py_1p5()
-                    .rounded_sm()
-                    .when(i == ac.sel, |d| d.bg(p.selection))
-                    .child(div().font_family(MONO_FONT).text_color(p.fg).child(name))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_color(p.muted)
-                            .child(desc)
-                            .when(!runnable, |d| {
-                                d.child(div().text_color(p.yellow).child("M2"))
+            let has_worker = self.wfields.is_some();
+            let rows = ac
+                .items
+                .iter()
+                .enumerate()
+                .map(|(i, (name, desc, runnable))| {
+                    let (name, desc, runnable) = (name.clone(), desc.clone(), *runnable);
+                    h_flex()
+                        .id(("ac", i))
+                        .justify_between()
+                        .gap_4()
+                        .px_2()
+                        .py_1p5()
+                        .rounded_sm()
+                        .when(i == ac.sel, |d| d.bg(p.selection))
+                        .child(div().font_family(MONO_FONT).text_color(p.fg).child(name))
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .text_color(p.muted)
+                                .child(desc)
+                                .when(!runnable && !has_worker, |d| {
+                                    d.child(div().text_color(p.yellow).child("Needs worker"))
+                                }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                if let Some(a) = &mut this.ac {
+                                    a.sel = i;
+                                }
+                                this.accept_completion(window, cx);
+                                cx.stop_propagation();
                             }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            if let Some(a) = &mut this.ac {
-                                a.sel = i;
-                            }
-                            this.accept_completion(window, cx);
-                            cx.stop_propagation();
-                        }),
-                    )
-            });
+                        )
+                });
             deferred(
                 div()
                     .absolute()
@@ -1792,17 +2100,21 @@ impl Shell {
             .with_priority(1)
         });
 
-        let msg = self.filter_msg.clone().map(|(m, c, g)| {
-            div()
-                .px_3()
-                .pb_2()
-                .text_xs()
-                .text_color(c)
-                .child(m)
-                .with_animation(("fmsg", g), motion::animation(Motion::Enter, cx), |d, t| {
-                    d.opacity(t)
-                })
-        });
+        let msg = self
+            .filter_msg
+            .clone()
+            .or_else(|| hint.map(|(m, c)| (m, c, 0)))
+            .map(|(m, c, g)| {
+                div()
+                    .px_3()
+                    .pb_2()
+                    .text_xs()
+                    .text_color(c)
+                    .child(m)
+                    .with_animation(("fmsg", g), motion::animation(Motion::Enter, cx), |d, t| {
+                        d.opacity(t)
+                    })
+            });
 
         v_flex()
             .border_b_1()
@@ -2007,32 +2319,59 @@ impl Shell {
         let tab = self.detail_tab.1;
         let details_body: AnyElement = match tab {
             0 => self.details.clone().into_any_element(),
-            1 => placeholder("Expert info is produced by the dissection engine (M2).")
+            1 => placeholder("The expert info list arrives with the M4 analysis workflows. Expert items are coloured in Packet details.")
                 .into_any_element(),
-            _ => placeholder("Packet comments are shown here from M2.").into_any_element(),
+            _ => placeholder("Packet comments are shown here in a later milestone.").into_any_element(),
         };
-        let bytes_title = match self.selected_bytes {
-            Some(n) => format!("Frame ({} bytes)", thousands(n as u64)),
-            None => "Frame".into(),
+        let (tabs, active) = {
+            let h = self.hex.read(cx);
+            (h.tabs(), h.active())
         };
+        let tabs = if tabs.is_empty() {
+            vec![("Frame".to_string(), self.selected_bytes.unwrap_or(0))]
+        } else {
+            tabs
+        };
+        let show_len = self.selected_bytes.is_some();
         let bytes_tab = h_flex()
+            .id("btabs")
             .h(px(32.0))
             .px_2()
+            .gap_1()
             .bg(p.bg_dark)
             .border_b_1()
             .border_color(p.border)
-            .child(
+            .overflow_x_scroll()
+            .children(tabs.into_iter().enumerate().map(|(i, (name, len))| {
+                let is = i == active;
+                let label = if show_len {
+                    format!("{name} ({} bytes)", thousands(len as u64))
+                } else {
+                    name
+                };
                 div()
+                    .id(("btab", i))
                     .px_3()
                     .h_full()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .text_size(px(12.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .border_b_2()
-                    .border_color(p.accent)
-                    .child(bytes_title),
-            );
+                    .whitespace_nowrap()
+                    .cursor_pointer()
+                    .text_color(if is { p.fg } else { p.muted })
+                    .hover(|d| d.text_color(p.fg))
+                    .when(is, |d| {
+                        d.font_weight(FontWeight::MEDIUM)
+                            .border_b_2()
+                            .border_color(p.accent)
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.hex.update(cx, |h, cx| h.set_active(i, cx));
+                        cx.notify();
+                    }))
+            }));
 
         v_flex()
             .size_full()
@@ -2126,6 +2465,51 @@ impl Shell {
             .map(|l| l.drops.load(Ordering::Relaxed))
             .filter(|d| *d > 0);
         let load_error = c.load_error();
+        let provisional = self.details.read(cx).is_provisional();
+        let engine_note: Option<(Tag, SharedString)> = match c.dissection() {
+            None => c
+                .dissect_error
+                .lock()
+                .unwrap()
+                .clone()
+                .map(|e| (Tag::warning().small().child("Frame columns only"), e.into())),
+            Some(_) if provisional => Some((
+                Tag::warning().small().child("Provisional"),
+                "This packet was dissected on its own because Pass 1 hasn't reached it yet. \
+                 Reassembly, decryption and conversation state may be missing; select it \
+                 again once dissection gets here."
+                    .into(),
+            )),
+            Some(d) => match d.state() {
+                packetide_engine::Pass1State::Failed(why) => Some((
+                    Tag::danger().small().child("Dissection stopped"),
+                    format!("{why}. Packets dissected so far are shown.").into(),
+                )),
+                _ => {
+                    let q = d.engine.quarantined();
+                    (!q.is_empty()).then(|| {
+                        let list = q
+                            .iter()
+                            .take(8)
+                            .map(|f| (f + 1).to_string())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        (
+                            Tag::danger().small().child(format!(
+                                "{} packet{} skipped",
+                                q.len(),
+                                if q.len() == 1 { "" } else { "s" }
+                            )),
+                            format!(
+                                "The dissector crashed on packet {list}. {} skipped so the rest of the file could be dissected.",
+                                if q.len() == 1 { "It was" } else { "They were" }
+                            )
+                            .into(),
+                        )
+                    })
+                }
+            },
+        };
         h_flex()
             .h(px(30.0))
             .px_3()
@@ -2144,11 +2528,12 @@ impl Shell {
                     .text_color(p.fg)
                     .child(left),
             )
-            .child(
-                Tag::info()
-                    .small()
-                    .child("Columns: frame metadata only (M2 adds protocols)"),
-            )
+            .children(engine_note.map(|(tag, tip)| {
+                div()
+                    .id("engine-note")
+                    .child(tag)
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+            }))
             .children(drops.map(|d| {
                 Tag::danger()
                     .small()
@@ -2478,6 +2863,7 @@ impl Shell {
                         "close" => this.act_close(&CloseFile, window, cx),
                         "tab" => this.select_detail_tab(arg.parse().unwrap_or(0), cx),
                         "expand" => this.details.update(cx, |d, cx| d.set_all(true, cx)),
+                        "pick" => this.details.update(cx, |d, cx| d.pick_abbrev(&arg, cx)),
                         "escape" => this.cancel_filter(cx),
                         "quit" => cx.quit(),
                         other => eprintln!("packetide script: unknown step {other}"),
