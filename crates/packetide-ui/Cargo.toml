@@ -1,0 +1,22 @@
+[package]
+name = "packetide-ui"
+description = "Packetide desktop app: GPUI + gpui-kit shell (Welcome, Live Picker, 3-pane analyzer)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "packetide"
+path = "src/main.rs"
+
+[dependencies]
+packetide-core.workspace = true
+packetide-capture = { path = "../packetide-capture" }
+gpui-kit = "=1.1.0"
+serde_json = "1"
+anyhow = "1"
+async-channel = "2"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }

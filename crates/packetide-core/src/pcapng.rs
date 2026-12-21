@@ -185,7 +185,7 @@ pub enum FrameBlockKind {
 
 /// 32-byte aligned `frames.idx` entry matching `docs/plan.md`.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FrameIndexEntry {
     pub block_offset_and_iface: u64,
     pub ts_secs: i64,

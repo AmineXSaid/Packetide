@@ -1,0 +1,589 @@
+//! The UI's view of one open capture.
+//!
+//! Nothing here does file I/O on the UI thread. Rows come from `frames.idx` in blocks of
+//! [`BLOCK_ROWS`] loaded by a background thread; the UI asks for blocks while painting and is
+//! woken through an async channel when they land. Rows below the committed watermark
+//! (`frames`) are always valid, even while Pass 0 or a live capture is still writing.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use packetide_core::cache::{self, Opened};
+use packetide_core::frames::FrameIndex;
+use packetide_core::pass0::Pass0Progress;
+use packetide_core::pcapng::{FrameBlockKind, FrameIndexEntry, InterfaceRecord, SectionsIndexSnapshot};
+use packetide_core::pcapng::CaptureTailer;
+use packetide_core::positional_io::PositionalReader;
+use packetide_capture::dumpcap::{DumpcapController, DumpcapSpawnConfig, SyncPipeMessage};
+
+pub const BLOCK_ROWS: u64 = 4096;
+/// 96 blocks x 4096 rows x 32 B = 12 MiB of row metadata at most.
+const MAX_BLOCKS: usize = 96;
+
+/// One loaded block of index entries. `entries.len()` can be short at the live tail.
+pub struct Block {
+    pub entries: Vec<FrameIndexEntry>,
+}
+
+#[derive(Default)]
+struct BlockTable {
+    blocks: HashMap<u64, Arc<Block>>,
+    pending: HashSet<u64>,
+    /// Block nearest the viewport, used to pick what to evict.
+    focus: u64,
+}
+
+enum LoaderMsg {
+    Block(u64),
+}
+
+/// Shared between the UI and the loader thread.
+struct Shared {
+    table: Mutex<BlockTable>,
+    frames: Arc<AtomicU64>,
+    frames_idx: PathBuf,
+    index: Mutex<Option<Arc<FrameIndex>>>,
+}
+
+impl Shared {
+    fn index(&self) -> Option<Arc<FrameIndex>> {
+        let mut g = self.index.lock().unwrap();
+        if g.is_none() {
+            *g = FrameIndex::open(&self.frames_idx).ok().map(Arc::new);
+        }
+        g.clone()
+    }
+}
+
+#[derive(Clone)]
+pub struct LiveInfo {
+    pub iface: String,
+    stop: Arc<AtomicBool>,
+    pub drops: Arc<AtomicU64>,
+}
+
+/// What Pass 0 / open produced once it finishes.
+pub enum OpenState {
+    Indexing,
+    #[allow(dead_code)] // shown by the status bar once timings are surfaced
+    Ready { reused: bool, elapsed_ms: u128 },
+    Failed(String),
+    Cancelled,
+}
+
+pub struct Capture {
+    pub path: PathBuf,
+    pub file_len: u64,
+    pub progress: Arc<Pass0Progress>,
+    pub state: Arc<Mutex<OpenState>>,
+    pub sections: Arc<Mutex<SectionsIndexSnapshot>>,
+    shared: Arc<Shared>,
+    tx: mpsc::Sender<LoaderMsg>,
+    /// Opened on first use: a live capture file may not exist yet.
+    bytes: Mutex<Option<Arc<PositionalReader>>>,
+    pub live: Option<LiveInfo>,
+    /// Timestamp of frame 1, once its block is loaded.
+    first_ts: Mutex<Option<(i64, u32)>>,
+    done_flag: Arc<AtomicBool>,
+}
+
+impl Capture {
+    /// Starts opening `path` in the background. `wake` is called (from any thread) whenever
+    /// something the UI shows has changed: a block arrived or the open finished.
+    pub fn open(path: &Path, wake: impl Fn() + Send + Sync + 'static) -> std::io::Result<Arc<Self>> {
+        let path = std::fs::canonicalize(path)?;
+        let file_len = std::fs::metadata(&path)?.len();
+        let root = cache::default_cache_root();
+        let dir = cache::index_dir_for(&root, &path)?;
+        let progress = Arc::new(Pass0Progress::default());
+        progress.total_bytes.store(file_len, Ordering::Relaxed);
+        let shared = Arc::new(Shared {
+            table: Mutex::new(BlockTable::default()),
+            frames: Arc::clone(&progress.frames),
+            frames_idx: dir.join("frames.idx"),
+            index: Mutex::new(None),
+        });
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let (tx, rx) = mpsc::channel();
+        spawn_loader(Arc::clone(&shared), rx, Arc::clone(&wake));
+
+        let state = Arc::new(Mutex::new(OpenState::Indexing));
+        let sections = Arc::new(Mutex::new(SectionsIndexSnapshot::default()));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        {
+            let (path, progress, state, sections, shared, wake, done_flag) = (
+                path.clone(),
+                Arc::clone(&progress),
+                Arc::clone(&state),
+                Arc::clone(&sections),
+                Arc::clone(&shared),
+                Arc::clone(&wake),
+                Arc::clone(&done_flag),
+            );
+            std::thread::Builder::new().name("pass0".into()).spawn(move || {
+                let t = Instant::now();
+                let r = cache::open_or_scan(&path, &root, &progress);
+                let next = match r {
+                    Ok(Opened { result, reused }) => {
+                        progress.frames.store(result.frames, Ordering::Release);
+                        *sections.lock().unwrap() = result.sections;
+                        // A fresh scan rewrote frames.idx: drop the handle and any short blocks.
+                        *shared.index.lock().unwrap() = None;
+                        shared.table.lock().unwrap().blocks.retain(|_, b| b.entries.len() as u64 == BLOCK_ROWS);
+                        OpenState::Ready { reused, elapsed_ms: t.elapsed().as_millis() }
+                    }
+                    Err(e) if progress.cancel.load(Ordering::Relaxed) => {
+                        let _ = e;
+                        OpenState::Cancelled
+                    }
+                    Err(e) => OpenState::Failed(e.to_string()),
+                };
+                *state.lock().unwrap() = next;
+                done_flag.store(true, Ordering::Release);
+                wake();
+            })?;
+        }
+
+        Ok(Arc::new(Self {
+            path,
+            file_len,
+            progress,
+            state,
+            sections,
+            shared,
+            tx,
+            bytes: Mutex::new(None),
+            live: None,
+            first_ts: Mutex::new(None),
+            done_flag,
+        }))
+    }
+
+    /// Starts dumpcap on `iface`, writing to a new file under the cache root, and tails it.
+    /// The capture stays "indexing" until [`Capture::stop_live`] (or dumpcap exits).
+    pub fn open_live(
+        dumpcap: &Path,
+        iface: &str,
+        iface_label: &str,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> std::io::Result<Arc<Self>> {
+        let root = cache::default_cache_root();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
+        let dir = root.join("live").join(format!("{stamp}"));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("capture-{stamp}.pcapng"));
+        let progress = Arc::new(Pass0Progress::default());
+        let shared = Arc::new(Shared {
+            table: Mutex::new(BlockTable::default()),
+            frames: Arc::clone(&progress.frames),
+            frames_idx: dir.join("frames.idx"),
+            index: Mutex::new(None),
+        });
+        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
+        let (tx, rx) = mpsc::channel();
+        spawn_loader(Arc::clone(&shared), rx, Arc::clone(&wake));
+        let state = Arc::new(Mutex::new(OpenState::Indexing));
+        let sections = Arc::new(Mutex::new(SectionsIndexSnapshot::default()));
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let info = LiveInfo { iface: iface_label.to_string(), stop: Arc::new(AtomicBool::new(false)), drops: Arc::new(AtomicU64::new(0)) };
+
+        let mut ctrl = DumpcapController::spawn(DumpcapSpawnConfig {
+            executable: dumpcap.to_path_buf(),
+            args: vec!["-i".into(), iface.into(), "-w".into(), path.to_string_lossy().into_owned()],
+            working_dir: dir.clone(),
+        })?;
+        {
+            let (path, dir, progress, state, sections, wake, done_flag, info) = (
+                path.clone(),
+                dir.clone(),
+                Arc::clone(&progress),
+                Arc::clone(&state),
+                Arc::clone(&sections),
+                Arc::clone(&wake),
+                Arc::clone(&done_flag),
+                info.clone(),
+            );
+            std::thread::Builder::new().name("live-capture".into()).spawn(move || {
+                let mut tailer: Option<CaptureTailer> = None;
+                let mut failed: Option<String> = None;
+                let open_tailer = |p: &Path| -> std::io::Result<CaptureTailer> {
+                    let mut t = CaptureTailer::open(p, dir.join("sections.idx"), dir.join("frames.idx"))?;
+                    t.set_progress_counters(Arc::clone(&progress.frames), Arc::clone(&progress.indexed_bytes));
+                    Ok(t)
+                };
+                let mut last_poll = Instant::now();
+                loop {
+                    if info.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let msg = ctrl.receiver().recv_timeout(std::time::Duration::from_millis(100));
+                    let mut poll = last_poll.elapsed() > std::time::Duration::from_millis(250);
+                    match msg {
+                        Ok(Ok(SyncPipeMessage::PacketCount(_))) => poll = true,
+                        Ok(Ok(SyncPipeMessage::Drops { count, .. })) => info.drops.store(count, Ordering::Relaxed),
+                        Ok(Ok(SyncPipeMessage::ErrorMsg { primary, secondary, .. })) => {
+                            failed = Some(match secondary {
+                                Some(s) if !s.is_empty() => format!("{primary}\n{s}"),
+                                _ => primary,
+                            });
+                        }
+                        Ok(Ok(SyncPipeMessage::BadFilter { message, .. })) => failed = Some(message),
+                        Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Ok(Err(e)) => failed = Some(e.to_string()),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    if failed.is_some() {
+                        break;
+                    }
+                    // Don't rely on SP_FILE: some dumpcap builds never send it for a single -w file.
+                    // Wait for the section header block to be fully written before tailing.
+                    if tailer.is_none() && std::fs::metadata(&path).is_ok_and(|m| m.len() >= 28) {
+                        match open_tailer(&path) {
+                            Ok(t) => {
+                                tailer = Some(t);
+                                poll = true;
+                            }
+                            Err(e) => failed = Some(e.to_string()),
+                        }
+                    }
+                    if poll && let Some(t) = tailer.as_mut() {
+                        last_poll = Instant::now();
+                        if t.poll().is_ok() {
+                            *sections.lock().unwrap() = t.snapshot_sections();
+                            wake();
+                        }
+                    }
+                }
+                let _ = ctrl.stop();
+                if tailer.is_none() && path.exists() {
+                    tailer = open_tailer(&path).ok();
+                }
+                if let Some(mut t) = tailer {
+                    if let Err(e) = t.poll_final()
+                        && failed.is_none()
+                    {
+                        failed = Some(e.to_string());
+                    }
+                    *sections.lock().unwrap() = t.snapshot_sections();
+                }
+                *state.lock().unwrap() = match failed {
+                    Some(f) => OpenState::Failed(f),
+                    None => OpenState::Ready { reused: false, elapsed_ms: 0 },
+                };
+                done_flag.store(true, Ordering::Release);
+                wake();
+            })?;
+        }
+
+        Ok(Arc::new(Self {
+            path,
+            file_len: 0,
+            progress,
+            state,
+            sections,
+            shared,
+            tx,
+            bytes: Mutex::new(None),
+            live: Some(info),
+            first_ts: Mutex::new(None),
+            done_flag,
+        }))
+    }
+
+    pub fn stop_live(&self) {
+        if let Some(l) = &self.live {
+            l.stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn file_name(&self) -> String {
+        self.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// Rows that can be shown now.
+    pub fn frame_count(&self) -> u64 {
+        self.shared.frames.load(Ordering::Acquire)
+    }
+
+    pub fn is_indexing(&self) -> bool {
+        !self.done_flag.load(Ordering::Acquire)
+    }
+
+    pub fn indexed_fraction(&self) -> f32 {
+        if self.live.is_some() {
+            return 0.0;
+        }
+        if self.file_len == 0 {
+            return 1.0;
+        }
+        (self.progress.indexed_bytes.load(Ordering::Relaxed) as f64 / self.file_len as f64).clamp(0.0, 1.0) as f32
+    }
+
+    pub fn cancel(&self) {
+        self.progress.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Tells the loader which block the viewport is on, so eviction keeps nearby blocks.
+    pub fn set_focus_block(&self, block: u64) {
+        self.shared.table.lock().unwrap().focus = block;
+    }
+
+    /// Returns the entry for `frame` (0-based) if its block is loaded; otherwise asks for it.
+    pub fn entry(&self, frame: u64) -> Option<FrameIndexEntry> {
+        let block = frame / BLOCK_ROWS;
+        let b = self.block(block)?;
+        b.entries.get((frame % BLOCK_ROWS) as usize).copied()
+    }
+
+    /// Loads `frame`'s block synchronously. Background tasks only.
+    pub fn entry_blocking(&self, frame: u64) -> Option<FrameIndexEntry> {
+        if frame >= self.frame_count() {
+            return None;
+        }
+        let block = frame / BLOCK_ROWS;
+        let start = block * BLOCK_ROWS;
+        let want = (self.frame_count() - start).min(BLOCK_ROWS) as usize;
+        let mut buf = Vec::new();
+        let n = self.shared.index()?.read_range(start, want, &mut buf).ok()?;
+        buf.truncate(n);
+        let e = buf.get((frame - start) as usize).copied();
+        let mut t = self.shared.table.lock().unwrap();
+        t.blocks.insert(block, Arc::new(Block { entries: buf }));
+        e
+    }
+
+    /// The loaded block, requesting a (re)load if missing or short of the committed tail.
+    pub fn block(&self, block: u64) -> Option<Arc<Block>> {
+        let committed = self.frame_count();
+        let start = block * BLOCK_ROWS;
+        if start >= committed {
+            return None;
+        }
+        let want = (committed - start).min(BLOCK_ROWS) as usize;
+        let mut t = self.shared.table.lock().unwrap();
+        let have = t.blocks.get(&block).cloned();
+        let stale = have.as_ref().is_none_or(|b| b.entries.len() < want);
+        if stale && t.pending.insert(block) {
+            let _ = self.tx.send(LoaderMsg::Block(block));
+        }
+        have
+    }
+
+    /// Seconds since frame 1, Wireshark's default Time column.
+    pub fn relative_time(&self, e: &FrameIndexEntry) -> Option<f64> {
+        if !e.has_ts() {
+            return None;
+        }
+        let mut first = self.first_ts.lock().unwrap();
+        if first.is_none()
+            && let Some(f) = self.entry(0)
+            && f.has_ts()
+        {
+            *first = Some((f.ts_secs, f.nsecs()));
+        }
+        let (s0, n0) = (*first)?;
+        Some((e.ts_secs - s0) as f64 + (e.nsecs() as f64 - n0 as f64) * 1e-9)
+    }
+
+    pub fn interface(&self, global_id: u16) -> Option<InterfaceRecord> {
+        self.sections.lock().unwrap().interfaces.iter().find(|i| i.global_iface_id == global_id).cloned()
+    }
+
+    /// Reads the captured bytes of one frame. Call from a background task.
+    pub fn read_packet(&self, e: &FrameIndexEntry) -> std::io::Result<Vec<u8>> {
+        let reader = {
+            let mut g = self.bytes.lock().unwrap();
+            if g.is_none() {
+                *g = Some(Arc::new(PositionalReader::open(&self.path)?));
+            }
+            Arc::clone(g.as_ref().unwrap())
+        };
+        let mut buf = vec![0u8; e.cap_len as usize];
+        let n = reader.read_at(e.packet_offset(), &mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    /// Reads every committed entry in order, for filters. Call from a background task.
+    pub fn scan_entries(&self, mut f: impl FnMut(u64, &FrameIndexEntry) -> bool) -> std::io::Result<()> {
+        let Some(index) = self.shared.index() else { return Ok(()) };
+        let total = self.frame_count();
+        let mut buf = Vec::with_capacity(BLOCK_ROWS as usize);
+        let mut at = 0;
+        while at < total {
+            let n = index.read_range(at, (total - at).min(BLOCK_ROWS) as usize, &mut buf)?;
+            if n == 0 {
+                break;
+            }
+            for (i, e) in buf.iter().enumerate() {
+                if !f(at + i as u64, e) {
+                    return Ok(());
+                }
+            }
+            at += n as u64;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        self.cancel();
+        self.stop_live();
+    }
+}
+
+fn spawn_loader(shared: Arc<Shared>, rx: mpsc::Receiver<LoaderMsg>, wake: Arc<dyn Fn() + Send + Sync>) {
+    std::thread::Builder::new()
+        .name("row-blocks".into())
+        .spawn(move || {
+            let mut buf = Vec::new();
+            while let Ok(LoaderMsg::Block(block)) = rx.recv() {
+                let committed = shared.frames.load(Ordering::Acquire);
+                let start = block * BLOCK_ROWS;
+                let want = committed.saturating_sub(start).min(BLOCK_ROWS) as usize;
+                let loaded = match shared.index() {
+                    Some(index) if want > 0 => index.read_range(start, want, &mut buf).ok().map(|n| {
+                        buf.truncate(n);
+                        Arc::new(Block { entries: std::mem::take(&mut buf) })
+                    }),
+                    _ => None,
+                };
+                let mut t = shared.table.lock().unwrap();
+                t.pending.remove(&block);
+                if let Some(b) = loaded {
+                    t.blocks.insert(block, b);
+                    while t.blocks.len() > MAX_BLOCKS {
+                        let focus = t.focus;
+                        let far = *t.blocks.keys().max_by_key(|k| k.abs_diff(focus)).unwrap();
+                        t.blocks.remove(&far);
+                    }
+                }
+                drop(t);
+                wake();
+            }
+        })
+        .expect("spawn row loader");
+}
+
+/// Short link-layer name for the Protocol column until dissection lands (M2).
+pub fn link_type_name(link_type: u16) -> &'static str {
+    match link_type {
+        0 => "Null/Loopback",
+        1 => "Ethernet",
+        101 => "Raw IP",
+        105 => "802.11",
+        113 => "Linux SLL",
+        127 => "802.11 Radiotap",
+        228 => "IPv4",
+        229 => "IPv6",
+        276 => "Linux SLL2",
+        _ => "Link",
+    }
+}
+
+pub fn block_kind_name(k: FrameBlockKind) -> &'static str {
+    match k {
+        FrameBlockKind::Epb => "Enhanced Packet Block",
+        FrameBlockKind::Spb => "Simple Packet Block",
+        FrameBlockKind::Pb => "Packet Block (obsolete)",
+        FrameBlockKind::ClassicPcap => "pcap record",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn gen_capture(dir: &Path, frames: usize) -> PathBuf {
+        // Minimal little-endian pcapng: SHB, one Ethernet IDB, `frames` EPBs of 60 bytes.
+        let mut v = Vec::new();
+        let shb_len = 28u32;
+        v.extend_from_slice(&0x0A0D0D0Au32.to_le_bytes());
+        v.extend_from_slice(&shb_len.to_le_bytes());
+        v.extend_from_slice(&0x1A2B3C4Du32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&(-1i64).to_le_bytes());
+        v.extend_from_slice(&shb_len.to_le_bytes());
+        let idb_len = 20u32;
+        v.extend_from_slice(&1u32.to_le_bytes());
+        v.extend_from_slice(&idb_len.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes());
+        v.extend_from_slice(&0u16.to_le_bytes());
+        v.extend_from_slice(&65535u32.to_le_bytes());
+        v.extend_from_slice(&idb_len.to_le_bytes());
+        for i in 0..frames {
+            let epb_len = 32 + 60u32;
+            let ts = 1_000_000u64 * 1_700_000_000 + i as u64 * 1000;
+            v.extend_from_slice(&6u32.to_le_bytes());
+            v.extend_from_slice(&epb_len.to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&((ts >> 32) as u32).to_le_bytes());
+            v.extend_from_slice(&(ts as u32).to_le_bytes());
+            v.extend_from_slice(&60u32.to_le_bytes());
+            v.extend_from_slice(&(60u32 + i as u32 % 7).to_le_bytes());
+            v.extend((0..60).map(|b| (b as u8).wrapping_add(i as u8)));
+            v.extend_from_slice(&epb_len.to_le_bytes());
+        }
+        let p = dir.join("t.pcapng");
+        std::fs::write(&p, v).unwrap();
+        p
+    }
+
+    fn wait_ready(c: &Capture) {
+        let t = Instant::now();
+        while c.is_indexing() {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_entry(c: &Capture, f: u64) -> FrameIndexEntry {
+        let t = Instant::now();
+        loop {
+            if let Some(e) = c.entry(f) {
+                return e;
+            }
+            assert!(t.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn rows_load_in_background_and_match_the_file() {
+        let dir = std::env::temp_dir().join(format!("pi-ui-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // SAFETY: test-only; isolates the index cache from the user's.
+        unsafe { std::env::set_var("LOCALAPPDATA", &dir); std::env::set_var("XDG_CACHE_HOME", &dir) };
+        let p = gen_capture(&dir, 10_000);
+        let c = Capture::open(&p, || {}).unwrap();
+        wait_ready(&c);
+        assert!(matches!(*c.state.lock().unwrap(), OpenState::Ready { .. }));
+        assert_eq!(c.frame_count(), 10_000);
+        let e = wait_entry(&c, 9_999);
+        assert_eq!(e.cap_len, 60);
+        assert_eq!(e.orig_len, 60 + 9_999 % 7);
+        let first = wait_entry(&c, 0);
+        let _ = c.relative_time(&first);
+        let rel = c.relative_time(&e).unwrap();
+        assert!((rel - 9.999).abs() < 1e-6, "{rel}");
+        let bytes = c.read_packet(&e).unwrap();
+        assert_eq!(bytes[0], (9_999u32 as u8));
+        assert_eq!(c.interface(0).map(|i| i.link_type), Some(1));
+        let mut n = 0;
+        c.scan_entries(|_, _| {
+            n += 1;
+            true
+        })
+        .unwrap();
+        assert_eq!(n, 10_000);
+        assert!(c.entry(10_000).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
