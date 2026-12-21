@@ -1469,14 +1469,21 @@ impl Render for PacketideApp {
                                         div()
                                             .id("hex-tab-frame")
                                             .px_2()
-                                            .py(px(1.0))
+                                            .h_full()
+                                            .relative()
+                                            .flex()
+                                            .items_center()
                                             .cursor_pointer()
-                                            .border_b_2()
-                                            .border_color(if hex_source == HexDataSource::Frame {
-                                                rgb(t.accent)
-                                            } else {
-                                                rgb(t.bg_raised)
-                                            })
+                                            // Tide: the active data-source tab carries a 2 px amber underline.
+                                            .children((hex_source == HexDataSource::Frame).then(|| {
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .bottom_0()
+                                                    .h(px(2.0))
+                                                    .bg(rgb(t.accent))
+                                            }))
                                             .text_color(if hex_source == HexDataSource::Frame {
                                                 rgb(t.text_primary)
                                             } else {
@@ -1498,14 +1505,21 @@ impl Render for PacketideApp {
                                         div()
                                             .id("hex-tab-reassembled")
                                             .px_2()
-                                            .py(px(1.0))
+                                            .h_full()
+                                            .relative()
+                                            .flex()
+                                            .items_center()
                                             .cursor_pointer()
-                                            .border_b_2()
-                                            .border_color(if hex_source == HexDataSource::Reassembled {
-                                                rgb(t.accent)
-                                            } else {
-                                                rgb(t.bg_raised)
-                                            })
+                                            // Tide: the active data-source tab carries a 2 px amber underline.
+                                            .children((hex_source == HexDataSource::Reassembled).then(|| {
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .bottom_0()
+                                                    .h(px(2.0))
+                                                    .bg(rgb(t.accent))
+                                            }))
                                             .text_color(if hex_source == HexDataSource::Reassembled {
                                                 rgb(t.text_primary)
                                             } else {
@@ -1563,10 +1577,17 @@ impl Render for PacketideApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_4()
                     .text_xs()
                     .text_color(rgb(t.text_secondary))
+                    .whitespace_nowrap()
+                    // Left group gives way first: it shrinks and clips, so it can never
+                    // run under the right-hand telemetry and profile pill.
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap_4()
@@ -1580,6 +1601,7 @@ impl Render for PacketideApp {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_3()
