@@ -1,0 +1,8 @@
+@font-face {
+  font-family: 'Martian Mono';
+  font-style: normal;
+  font-weight: 700;
+  font-stretch: 112%;
+  src: url(https://fonts.gstatic.com/l/font?kit=2V0PKIcADoYhV6w87xrTKjs4CYE5v_lS9YA4TrPhWTivzAHGVz0tCObW&skey=46e4853ff9c7b052&v=v6) format('woff2');
+  unicode-range: U+50, U+61, U+63-65, U+69, U+6b, U+74;
+}
