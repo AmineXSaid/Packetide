@@ -43,6 +43,16 @@ fn every_request_and_message_round_trips() {
             ipc_version: IPC_VERSION,
             abi: "x".into(),
             protos: vec!["eth".into(), "ip".into()],
+            config: vec![
+                ConfigInput {
+                    kind: ConfigKind::Dir,
+                    path: "/home/u/.config/wireshark".into(),
+                },
+                ConfigInput {
+                    kind: ConfigKind::File,
+                    path: "keys.log".into(),
+                },
+            ],
         },
         Message::Slice {
             first: 4097,

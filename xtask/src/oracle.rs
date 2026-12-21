@@ -36,11 +36,35 @@ const FILTERS: &[&str] = &[
     "!(tcp || udp)",
     "frame contains 47:45:54",
     "eth.addr == ff:ff:ff:ff:ff:ff",
+    "http.request.uri",
+    "tls.handshake.type",
+    "tcp.reassembled_in",
+    "ip.reassembled_in",
+    "tcp.analysis.retransmission",
+    "dns.qry.name",
+    "quic",
+    "smb2",
+    "frame.time_delta_displayed > 0",
+    "tcp.len > 0 && !tcp.analysis",
+    "_ws.expert",
+    "data",
+    "tcp.segments",
+    "http2.streamid",
+    "ip.src == 10.0.0.0/8",
 ];
 
-/// Frames whose trees are compared per file: the first few, then evenly spaced.
-const TREE_HEAD: u64 = 12;
-const TREE_SPREAD: u64 = 12;
+/// Every frame's tree is compared in files up to this size. Bigger files compare the
+/// first `TREE_HEAD` frames, `TREE_SPREAD` evenly spaced ones and the last `TREE_TAIL`.
+const TREE_ALL: u64 = 5000;
+/// A read filter that keeps every frame but makes tshark build a protocol tree in its first
+/// pass, as Wireshark's GUI does (its colouring rules need one) and so does the worker. A
+/// few dissectors keep different state depending on whether that tree exists
+/// (nvme-mi-admin-logpage-windowed.pcapng frame 70).
+const FIRST_PASS_TREE: &str = "frame";
+const SHOW_HIDDEN: &str = "protocols.display_hidden_proto_items:TRUE";
+const TREE_HEAD: u64 = 400;
+const TREE_SPREAD: u64 = 64;
+const TREE_TAIL: u64 = 16;
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 pub struct Options {
@@ -339,10 +363,11 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     };
 
     let dir = ctx.scratch.join(idx.to_string());
-    let engine = Engine::start(
-        EngineConfig::new(ctx.worker.clone(), file.to_path_buf(), dir.clone()),
-        || {},
-    )?;
+    let mut cfg = EngineConfig::new(ctx.worker.clone(), file.to_path_buf(), dir.clone());
+    // Trees are compared with hidden items shown on both sides: PDML marks hidden fields
+    // but not hidden text items, so with them hidden it can't be compared exactly.
+    cfg.prefs = vec![SHOW_HIDDEN.into()];
+    let engine = Engine::start(cfg, || {})?;
     let t = Instant::now();
     while engine.state() == Pass1State::Running {
         if t.elapsed() > TIMEOUT {
@@ -381,47 +406,53 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     }
     let frames = theirs.len().min(ours.len()) as u64;
 
-    if ctx.filters {
-        for f in FILTERS {
-            out.filters += 1;
-            if let Some(d) = check_filter(ctx, &engine, &path, f)? {
-                out.failures.push((format!("filter `{f}`"), d));
-            }
-        }
-    }
-
     if ctx.tree && frames > 0 {
-        let mut sample: Vec<u64> = (1..=frames.min(TREE_HEAD)).collect();
-        if frames > TREE_HEAD {
-            let step = (frames / TREE_SPREAD).max(1);
-            sample.extend((1..=TREE_SPREAD).map(|k| (k * step).min(frames)));
+        let all = frames <= TREE_ALL;
+        let sample: Vec<u64> = if all {
+            (1..=frames).collect()
+        } else {
+            let step = frames / TREE_SPREAD;
+            let mut v: Vec<u64> = (1..=TREE_HEAD).collect();
+            v.extend((1..=TREE_SPREAD).map(|k| (k * step).min(frames)));
+            v.extend(frames + 1 - TREE_TAIL..=frames);
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        let filter = if all {
+            String::new()
+        } else {
+            let list = sample
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("frame.number in {{{list}}}")
+        };
+        let mut args = vec![
+            "-2",
+            "-R",
+            FIRST_PASS_TREE,
+            "-o",
+            SHOW_HIDDEN,
+            "-r",
+            &path,
+            "-T",
+            "pdml",
+        ];
+        if !all {
+            args.extend(["-Y", &filter]);
         }
-        sample.sort_unstable();
-        sample.dedup();
-        let list = sample
-            .iter()
-            .map(u64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let (_, pdml, _) = tshark(
-            ctx,
-            &[
-                "-2",
-                "-r",
-                &path,
-                "-Y",
-                &format!("frame.number in {{{list}}}"),
-                "-T",
-                "pdml",
-            ],
-        )?;
+        let (_, pdml, _) = tshark(ctx, &args)?;
         let packets = parse_pdml(&pdml)?;
         for (frame, theirs) in sample.iter().zip(packets.iter()) {
             out.trees += 1;
             let mut mine = Vec::new();
             our_tree(&engine, frame - 1, 0, None, 0, &mut mine)?;
-            mask(&mut mine);
-            if let Some(d) = diff_tree(&mine, theirs) {
+            mask(&mut mine, !all);
+            let mut theirs = theirs.clone();
+            mask(&mut theirs, !all);
+            if let Some(d) = diff_tree(&mine, &theirs) {
                 out.failures.push((format!("tree #{frame}"), d));
                 break;
             }
@@ -435,6 +466,18 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
                     sample.len()
                 ),
             ));
+        }
+    }
+    // Filters after trees: every filter run re-dissects the file, and a few dissectors
+    // change their state each time they see a frame again (nvme-mi-admin-logpage-
+    // windowed.pcapng frame 70). tshark runs each filter in a new process, so trees are
+    // compared after Pass 1 plus one visited pass, as `tshark -2` prints them.
+    if ctx.filters {
+        for f in FILTERS {
+            out.filters += 1;
+            if let Some(d) = check_filter(ctx, &engine, &path, f)? {
+                out.failures.push((format!("filter `{f}`"), d));
+            }
         }
     }
     drop(engine);
@@ -502,6 +545,8 @@ fn check_filter(ctx: &Ctx, engine: &Engine, path: &str, f: &str) -> io::Result<O
         ctx,
         &[
             "-2",
+            "-R",
+            FIRST_PASS_TREE,
             "-r",
             path,
             "-Y",
@@ -684,19 +729,16 @@ fn parse_pdml(xml: &str) -> io::Result<Vec<Flat>> {
             _ => {}
         }
     }
-    for p in &mut packets {
-        mask(p);
-    }
     Ok(packets)
 }
 
 /// What PDML can't express the same way:
-/// * the displayed-frame delta depends on which frames tshark displays (the sample);
+/// * with a sample, the displayed-frame delta depends on which frames tshark displays;
 /// * the Data protocol is printed as `<field name="data" value=…>`, without label or offsets.
-fn mask(t: &mut Flat) {
+fn mask(t: &mut Flat, sampled: bool) {
     for (_, name, label, pos, size) in t.iter_mut() {
         match name.as_str() {
-            "frame.time_delta_displayed" => {
+            "frame.time_delta_displayed" if sampled => {
                 *label = "Time delta from previous displayed frame".into();
             }
             "data" => {

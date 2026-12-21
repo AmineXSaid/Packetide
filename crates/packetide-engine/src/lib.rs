@@ -9,14 +9,20 @@
 //!   the file without that frame.
 //! * A request far beyond the Pass 1 frontier goes to a temporary stateless "peek" worker;
 //!   its answers are marked provisional.
-//! * Reopening a fully dissected file shows its columns straight from the sidecars.
+//! * Reopening a fully dissected file shows its columns straight from the sidecars. The
+//!   worker still has to rebuild its session state (no libwireshark state is saved), so
+//!   until it catches up ([`Engine::warming`]) far trees go to the peek worker and
+//!   filters stream their matches as frames are re-dissected.
+//! * The sidecars are reused only while the capture file (size, identity, times), the
+//!   `-o` preferences, the worker build and the settings the worker read (profile,
+//!   global data, plugins, key log) are all unchanged.
 //!
 //! Frame numbers in this API are 0-based, like `frames.idx`; the wire protocol is 1-based.
 
 mod process;
 
 pub use packetide_core::cols::{BLOCK_ROWS, ColBlock, ColRow, RowRef};
-pub use packetide_ipc::{DataSource, Field, FieldKind, Node};
+pub use packetide_ipc::{ConfigInput, ConfigKind, DataSource, Field, FieldKind, Node};
 pub use process::find_worker;
 
 use packetide_core::cols::{self, ColsReader, ColsWriter};
@@ -26,7 +32,7 @@ use process::WorkerProc;
 use std::collections::HashMap;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -35,6 +41,13 @@ pub const PEEK_DISTANCE: u64 = 500_000;
 /// Give up quarantining after this many worker crashes in one session.
 pub const MAX_QUARANTINE: usize = 32;
 const META: &str = "pass1.meta";
+const SIDECARS: [&str; 5] = [
+    "cols.lz4",
+    "cols.idx",
+    "protos.roarchunk",
+    "protos.roaridx",
+    META,
+];
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -123,11 +136,19 @@ struct Writers {
     protos: ProtosWriter,
 }
 
+struct Peek {
+    proc: Option<WorkerProc>,
+    /// Incremented per peek worker; a reader only cleans up its own.
+    generation: u64,
+    /// Requests sent to the current peek worker (failed if it dies).
+    reqs: Vec<u32>,
+}
+
 struct Shared {
     cfg: EngineConfig,
     wake: Arc<dyn Fn() + Send + Sync>,
     main: Mutex<Option<WorkerProc>>,
-    peek: Mutex<Option<WorkerProc>>,
+    peek: Mutex<Peek>,
     pending: Mutex<HashMap<u32, Pending>>,
     next_req: AtomicU32,
     /// Rows available to the packet list (sealed blocks + live tail).
@@ -144,6 +165,20 @@ struct Shared {
     shutting_down: AtomicBool,
     /// Incremented per main-worker incarnation; stale reader threads stop.
     incarnation: AtomicU64,
+    /// Frames the main worker has dissected in this session (its session frontier).
+    session: AtomicU64,
+    /// The main worker has read the whole file in this session.
+    session_done: AtomicBool,
+    /// Bumped whenever rows already handed out may have changed (cache rebuilt, cut back).
+    epoch: AtomicU64,
+    /// Main-worker restarts so far (crashes and unexplained exits).
+    restarts: AtomicUsize,
+    /// Pass 1 stopped on a read error (kept so the finished cache records it).
+    pass1_error: Mutex<Option<String>>,
+    /// The capture's stamp when this session started.
+    stamp: Option<String>,
+    /// Settings the worker said it read, once its Hello arrives.
+    config: Mutex<Vec<ConfigInput>>,
 }
 
 pub struct Engine {
@@ -156,18 +191,30 @@ impl Engine {
     pub fn start(cfg: EngineConfig, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Engine> {
         let dir = cfg.cache_dir.clone();
         std::fs::create_dir_all(&dir)?;
-        let meta = Meta::read(&dir);
+        let stamp = capture_stamp(&cfg.capture);
+        let mut meta = Meta::read(&dir);
+        // Sidecars from another file, other preferences or other settings are useless,
+        // complete or not: start over.
+        let key_ok = meta.as_ref().is_some_and(|m| {
+            stamp.is_some()
+                && m.stamp == stamp
+                && m.prefs == prefs_key(&cfg.prefs)
+                && m.config == config_key(&m.inputs)
+        });
+        if !key_ok {
+            for f in SIDECARS {
+                let _ = std::fs::remove_file(dir.join(f));
+            }
+            meta = None;
+        }
         let complete = !cfg.live
-            && meta
-                .as_ref()
-                .is_some_and(|m| m.complete && m.prefs == prefs_key(&cfg.prefs))
+            && meta.as_ref().is_some_and(|m| m.complete)
             && ColsReader::open(&dir)
                 .is_ok_and(|r| Some(r.rows()) == meta.as_ref().map(|m| m.frames));
 
         let s = Arc::new(Shared {
             wake: Arc::new(wake),
             main: Mutex::new(None),
-            peek: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             next_req: AtomicU32::new(1),
             rows: AtomicU64::new(0),
@@ -189,18 +236,37 @@ impl Engine {
             fields: Mutex::new(None),
             shutting_down: AtomicBool::new(false),
             incarnation: AtomicU64::new(0),
+            session: AtomicU64::new(0),
+            session_done: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
+            restarts: AtomicUsize::new(0),
+            pass1_error: Mutex::new(None),
+            stamp,
+            config: Mutex::new(Vec::new()),
+            peek: Mutex::new(Peek {
+                proc: None,
+                generation: 0,
+                reqs: Vec::new(),
+            }),
             cfg,
         });
 
         let emit_from = if complete {
             // Instant reopen: the list comes from the sidecars; the worker only rebuilds
             // its session state for trees and filters.
-            let frames = meta.as_ref().unwrap().frames;
-            s.rows.store(frames, Ordering::Release);
-            *s.state.lock().unwrap() = Pass1State::Done;
-            frames + 1
+            let m = meta.as_ref().unwrap();
+            s.rows.store(m.frames, Ordering::Release);
+            *s.config.lock().unwrap() = m.inputs.clone();
+            *s.state.lock().unwrap() = match &m.error {
+                Some(e) => Pass1State::Failed(e.clone()),
+                None => Pass1State::Done,
+            };
+            *s.pass1_error.lock().unwrap() = m.error.clone();
+            m.frames + 1
         } else {
-            let _ = std::fs::remove_file(dir.join(META));
+            if let Some(m) = &meta {
+                *s.config.lock().unwrap() = m.inputs.clone();
+            }
             s.open_writers()? + 1
         };
         s.spawn_main(emit_from)?;
@@ -230,6 +296,24 @@ impl Engine {
 
     pub fn state(&self) -> Pass1State {
         self.s.state.lock().unwrap().clone()
+    }
+
+    /// While the worker is rebuilding its session after an instant reopen:
+    /// `Some((frames re-dissected, total))`. Trees near the end come from the peek worker
+    /// (provisional) and filters stream as it goes.
+    pub fn warming(&self) -> Option<(u64, u64)> {
+        let total = self.rows();
+        let done = self.s.session.load(Ordering::Acquire);
+        (self.state() != Pass1State::Running
+            && !self.s.session_done.load(Ordering::Acquire)
+            && done < total)
+            .then_some((done, total))
+    }
+
+    /// Changes whenever rows already read through [`Engine::block`] may be stale (the
+    /// cache was rebuilt or cut back after a crash). Drop cached blocks when it moves.
+    pub fn epoch(&self) -> u64 {
+        self.s.epoch.load(Ordering::Acquire)
     }
 
     /// Frames (0-based) whose dissection crashed the worker and were skipped.
@@ -390,27 +474,35 @@ impl Engine {
     }
 
     fn use_peek(&self, frame: u64) -> bool {
-        self.state() == Pass1State::Running && frame >= self.rows() + self.s.cfg.peek_distance
+        !self.s.session_done.load(Ordering::Acquire)
+            && frame >= self.s.session.load(Ordering::Acquire) + self.s.cfg.peek_distance
     }
 }
 
 impl Drop for Engine {
     fn drop(&mut self) {
         self.s.shutting_down.store(true, Ordering::Release);
-        for slot in [&self.s.main, &self.s.peek] {
-            if let Some(mut p) = slot.lock().unwrap().take() {
-                let _ = Request::Quit.write_to(&mut p.stdin);
-                drop(p.stdin);
-                // Give it a moment to exit cleanly, then make sure it's gone.
-                for _ in 0..50 {
-                    if p.child.try_wait().ok().flatten().is_some() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                let _ = p.child.kill();
-                let _ = p.child.wait();
+        let main = self.s.main.lock().unwrap().take();
+        let peek = self.s.peek.lock().unwrap().proc.take();
+        let mut procs: Vec<WorkerProc> = main.into_iter().chain(peek).collect();
+        for p in &mut procs {
+            let _ = Request::Quit.write_to(&mut p.stdin);
+        }
+        // Closing stdin is the worker's other stop signal.
+        let mut children: Vec<_> = procs.into_iter().map(|p| p.child).collect();
+        // Give them a moment to exit cleanly, then make sure they're gone.
+        for _ in 0..50 {
+            if children
+                .iter_mut()
+                .all(|c| c.try_wait().ok().flatten().is_some())
+            {
+                break;
             }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for c in &mut children {
+            let _ = c.kill();
+            let _ = c.wait();
         }
     }
 }
@@ -493,19 +585,33 @@ impl Shared {
         Ok(())
     }
 
-    fn spawn_peek(self: &Arc<Self>) -> io::Result<()> {
-        let args = self.worker_args(true, 0);
-        let (proc, out) = process::spawn(
-            &self.cfg.worker,
-            &args,
-            &self.cfg.cache_dir.join("peek.log"),
-        )?;
-        *self.peek.lock().unwrap() = Some(proc);
-        let me = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("peek-rx".into())
-            .spawn(move || me.peek_reader(out))?;
-        Ok(())
+    /// Sends `r` to the peek worker, starting one if none is running. The check and the
+    /// spawn happen under one lock, so concurrent callers share a single worker.
+    fn send_peek(self: &Arc<Self>, req: u32, r: &Request) -> io::Result<bool> {
+        let mut g = self.peek.lock().unwrap();
+        if g.proc.is_none() {
+            let args = self.worker_args(true, 0);
+            let (proc, out) = process::spawn(
+                &self.cfg.worker,
+                &args,
+                &self.cfg.cache_dir.join("peek.log"),
+            )?;
+            g.proc = Some(proc);
+            g.generation += 1;
+            g.reqs.clear();
+            let (me, generation) = (Arc::clone(self), g.generation);
+            std::thread::Builder::new()
+                .name("peek-rx".into())
+                .spawn(move || me.peek_reader(out, generation))?;
+        }
+        let ok = g
+            .proc
+            .as_mut()
+            .is_some_and(|p| r.write_to(&mut p.stdin).is_ok());
+        if ok {
+            g.reqs.push(req);
+        }
+        Ok(ok)
     }
 
     fn send_main(&self, r: &Request) -> bool {
@@ -526,14 +632,13 @@ impl Shared {
         self.pending.lock().unwrap().insert(req, Pending::Reply(tx));
         let r = build(req);
         let sent = if peek {
-            if self.peek.lock().unwrap().is_none() {
-                self.spawn_peek()?;
+            match self.send_peek(req, &r) {
+                Ok(ok) => ok,
+                Err(e) => {
+                    self.pending.lock().unwrap().remove(&req);
+                    return Err(e);
+                }
             }
-            self.peek
-                .lock()
-                .unwrap()
-                .as_mut()
-                .is_some_and(|p| r.write_to(&mut p.stdin).is_ok())
         } else {
             self.send_main(&r)
         };
@@ -629,7 +734,12 @@ impl Shared {
         }
     }
 
-    fn on_slice(&self, rows: Vec<Row>) -> io::Result<()> {
+    fn on_slice(&self, first: u32, rows: Vec<Row>) -> io::Result<()> {
+        let frontier = (first as u64).saturating_sub(1) + rows.len() as u64;
+        self.session.store(frontier, Ordering::Release);
+        if rows.is_empty() {
+            return Ok(());
+        }
         let names = self.protos.lock().unwrap().clone();
         let mut g = self.writers.lock().unwrap();
         let Some(w) = g.as_mut() else { return Ok(()) };
@@ -656,6 +766,9 @@ impl Shared {
     }
 
     fn on_pass1_done(&self, frames: u32) -> io::Result<()> {
+        self.session.store(frames as u64, Ordering::Release);
+        self.session_done.store(true, Ordering::Release);
+        let was_writing = self.writers.lock().unwrap().is_some();
         if let Some(w) = self.writers.lock().unwrap().as_mut() {
             w.cols.finish()?;
             w.protos.finish()?;
@@ -663,23 +776,46 @@ impl Shared {
         }
         self.tail.lock().unwrap().clear();
         *self.writers.lock().unwrap() = None;
-        if !self.cfg.live || self.advance.load(Ordering::Relaxed) == u32::MAX {
-            Meta {
-                frames: frames as u64,
-                complete: true,
-                prefs: prefs_key(&self.cfg.prefs),
-                quarantined: self.quarantined.lock().unwrap().clone(),
+        let error = self.pass1_error.lock().unwrap().clone();
+        if was_writing {
+            // Stamp the cache with the file as it is now (a live file has grown), but
+            // only if it didn't change underneath a finished file's Pass 1.
+            let now = capture_stamp(&self.cfg.capture);
+            let unchanged = self.cfg.live || now == self.stamp;
+            if unchanged
+                && now.is_some()
+                && (!self.cfg.live || self.advance.load(Ordering::Relaxed) == u32::MAX)
+            {
+                self.meta(frames as u64, true, now)
+                    .write(&self.cfg.cache_dir)?;
             }
-            .write(&self.cfg.cache_dir)?;
         }
-        *self.state.lock().unwrap() = Pass1State::Done;
-        // The peek worker's job is over once Pass 1 has caught up.
-        if let Some(mut p) = self.peek.lock().unwrap().take() {
+        *self.state.lock().unwrap() = match error {
+            Some(e) => Pass1State::Failed(e),
+            None => Pass1State::Done,
+        };
+        // The peek worker's job is over once the session has caught up.
+        let p = self.peek.lock().unwrap().proc.take();
+        if let Some(mut p) = p {
             let _ = Request::Quit.write_to(&mut p.stdin);
             let _ = p.child.kill();
             let _ = p.child.wait();
         }
         Ok(())
+    }
+
+    fn meta(&self, frames: u64, complete: bool, stamp: Option<String>) -> Meta {
+        let inputs = self.config.lock().unwrap().clone();
+        Meta {
+            frames,
+            complete,
+            prefs: prefs_key(&self.cfg.prefs),
+            config: config_key(&inputs),
+            inputs,
+            stamp,
+            error: self.pass1_error.lock().unwrap().clone(),
+            quarantined: self.quarantined.lock().unwrap().clone(),
+        }
     }
 
     fn main_reader(self: Arc<Self>, mut out: impl BufRead, inc: u64, emit_from: u64) {
@@ -693,28 +829,45 @@ impl Shared {
                 Ok(None) | Err(_) => break,
             };
             let res = match m {
-                Message::Hello { protos, abi, .. } => {
+                Message::Hello {
+                    protos,
+                    abi,
+                    config,
+                    ..
+                } => {
                     *self.protos.lock().unwrap() = protos;
                     if !checked_abi {
                         checked_abi = true;
-                        if self.abi_changed(&abi) && emit_from > 1 {
-                            // Sidecars came from another libwireshark: start over.
+                        let abi_changed = self.abi_changed(&abi);
+                        let config_changed = *self.config.lock().unwrap() != config;
+                        *self.config.lock().unwrap() = config;
+                        if (abi_changed || config_changed) && emit_from > 1 {
+                            // Sidecars came from another libwireshark or other settings
+                            // (another profile, plugin folder or key log): start over.
                             if self.restart_from_scratch().is_err() {
                                 self.set_failed("the dissection engine couldn't restart");
                             }
+                            self.wake();
                             return;
+                        }
+                        if self.writers.lock().unwrap().is_some() {
+                            // Record the key now, so an interrupted Pass 1 can resume.
+                            let m = self.meta(0, false, self.stamp.clone());
+                            if let Err(e) = m.write(&self.cfg.cache_dir) {
+                                self.set_failed(&format!(
+                                    "writing the dissection cache failed: {e}"
+                                ));
+                            }
                         }
                     }
                     Ok(())
                 }
-                Message::Slice { rows, .. } => self.on_slice(rows),
+                Message::Slice { first, rows } => self.on_slice(first, rows),
                 Message::Pass1Done { frames } => self.on_pass1_done(frames),
                 Message::Error { req: 0, message } => {
-                    // Pass 1 stopped (e.g. a truncated file). Keep what we have.
-                    if let Some(w) = self.writers.lock().unwrap().as_mut() {
-                        let _ = w.cols.finish();
-                        let _ = w.protos.finish();
-                    }
+                    // Pass 1 stopped (e.g. a truncated file). Keep what we have; the
+                    // Pass1Done that follows records the error with the cache.
+                    *self.pass1_error.lock().unwrap() = Some(message.clone());
                     *self.state.lock().unwrap() = Pass1State::Failed(message);
                     Ok(())
                 }
@@ -757,19 +910,17 @@ impl Shared {
             let _ = p.child.wait();
         }
         let dir = &self.cfg.cache_dir;
-        for f in [
-            "cols.lz4",
-            "cols.idx",
-            "protos.roarchunk",
-            "protos.roaridx",
-            META,
-        ] {
+        for f in SIDECARS {
             let _ = std::fs::remove_file(dir.join(f));
         }
         *self.reader.lock().unwrap() = None;
         self.quarantined.lock().unwrap().clear();
+        *self.pass1_error.lock().unwrap() = None;
+        self.session.store(0, Ordering::Release);
+        self.session_done.store(false, Ordering::Release);
         *self.state.lock().unwrap() = Pass1State::Running;
         self.open_writers()?;
+        self.epoch.fetch_add(1, Ordering::AcqRel);
         self.spawn_main(1)
     }
 
@@ -777,31 +928,49 @@ impl Shared {
         *self.state.lock().unwrap() = Pass1State::Failed(why.to_string());
     }
 
-    /// The main worker exited unexpectedly: quarantine the frame it was on and replay.
+    /// The main worker exited unexpectedly. If it crashed dissecting a frame, quarantine
+    /// that frame; either way start a new one that replays the file.
     fn on_crash(self: &Arc<Self>) {
-        let status = self.main.lock().unwrap().take().map(|mut p| p.child.wait());
+        let p = self.main.lock().unwrap().take();
+        let status = p.map(|mut p| p.child.wait());
         let (phase, frame) = read_breadcrumb(&self.breadcrumb_path());
-        let n_q = self.quarantined.lock().unwrap().len();
-        if frame == 0 || n_q >= MAX_QUARANTINE {
-            let why = match status {
-                Some(Ok(s)) => format!("the dissection engine stopped ({s})"),
-                _ => "the dissection engine stopped".to_string(),
-            };
+        let crashed = matches!(&status, Some(Ok(s)) if process::is_crash(s));
+        let stopped = || match &status {
+            Some(Ok(s)) => format!("the dissection engine stopped ({s})"),
+            _ => "the dissection engine stopped".to_string(),
+        };
+        let restarts = self.restarts.fetch_add(1, Ordering::AcqRel) + 1;
+        if restarts > MAX_QUARANTINE {
+            let why = format!("{}; it stopped too often to restart again", stopped());
             self.fail_pending(&why);
             self.set_failed(&why);
             return;
         }
-        self.quarantined.lock().unwrap().push(frame);
-        let why =
-            format!("the dissection engine crashed on frame {frame}; that frame is now skipped");
+        // Only a crash while dissecting a known frame (Pass 1, a tree or a filter) is
+        // that frame's fault. A crash while reading the file would recur on replay.
+        let dissecting = crashed && (1..=3).contains(&phase) && frame != 0;
+        if crashed && phase == 4 {
+            let why = format!(
+                "the dissection engine crashed reading frame {frame}; the rest of the file can't be read"
+            );
+            self.fail_pending(&why);
+            self.set_failed(&why);
+            return;
+        }
+        let why = if dissecting {
+            self.quarantined.lock().unwrap().push(frame);
+            format!("the dissection engine crashed on frame {frame}; that frame is now skipped")
+        } else {
+            format!("{}; restarting it", stopped())
+        };
         self.fail_pending(&why);
 
-        // Pass 1 crash: cut the sidecars back to a sealed protocol chunk and re-emit from
-        // there. Crashes while answering a request leave Pass 1 output untouched.
+        // A Pass 1 crash on a frame: cut the sidecars back to a sealed protocol chunk and
+        // re-emit from there. Otherwise Pass 1 output is untouched.
         let resume = {
             let mut g = self.writers.lock().unwrap();
             match g.as_mut() {
-                Some(w) if phase == 1 => {
+                Some(w) if dissecting && phase == 1 => {
                     let at = (w.protos.frames() / CHUNK_FRAMES) * CHUNK_FRAMES;
                     let at = w
                         .protos
@@ -812,6 +981,7 @@ impl Shared {
                             self.tail.lock().unwrap().clear();
                             self.rows.store(at, Ordering::Release);
                             *self.reader.lock().unwrap() = None;
+                            self.epoch.fetch_add(1, Ordering::AcqRel);
                             at + 1
                         }
                         Err(e) => {
@@ -827,23 +997,47 @@ impl Shared {
                 None => self.rows.load(Ordering::Acquire) + 1,
             }
         };
+        self.session.store(0, Ordering::Release);
+        self.session_done.store(false, Ordering::Release);
         if let Err(e) = self.spawn_main(resume) {
             self.set_failed(&format!("the dissection engine couldn't restart: {e}"));
         }
     }
 
-    fn peek_reader(self: Arc<Self>, mut out: impl BufRead) {
+    fn peek_reader(self: Arc<Self>, mut out: impl BufRead, generation: u64) {
         while let Ok(Some(m)) = Message::read_from(&mut out) {
             match m {
                 Message::Tree { req, .. }
                 | Message::Bytes { req, .. }
-                | Message::Error { req, .. } => self.route(req, m),
+                | Message::Error { req, .. } => {
+                    self.peek.lock().unwrap().reqs.retain(|&r| r != req);
+                    self.route(req, m)
+                }
                 _ => {}
             }
         }
-        // Peek worker gone (finished or crashed); a later far jump starts a new one.
-        if let Some(mut p) = self.peek.lock().unwrap().take() {
+        // This peek worker is gone (finished or crashed); a later far jump starts a new
+        // one. Take it out of the slot only if it's still ours, and wait without the lock.
+        let (proc, orphans) = {
+            let mut g = self.peek.lock().unwrap();
+            if g.generation == generation {
+                (g.proc.take(), std::mem::take(&mut g.reqs))
+            } else {
+                (None, Vec::new())
+            }
+        };
+        if let Some(mut p) = proc {
+            let _ = p.child.kill();
             let _ = p.child.wait();
+        }
+        for req in orphans {
+            self.route(
+                req,
+                Message::Error {
+                    req,
+                    message: "the preview dissector stopped before answering".into(),
+                },
+            );
         }
     }
 }
@@ -868,12 +1062,86 @@ fn prefs_key(prefs: &[String]) -> String {
     blake3::hash(prefs.join("\n").as_bytes()).to_hex()[..16].to_string()
 }
 
-/// `pass1.meta`: written when Pass 1 finishes; lets a reopen skip it.
+/// The capture's file stamp (size, identity, change and write times), as text.
+fn capture_stamp(path: &Path) -> Option<String> {
+    let s = packetide_core::cache::file_stamp(path).ok()?;
+    Some(format!(
+        "{}:{:016x}{:016x}:{}:{}",
+        s.len, s.id_hi, s.id_lo, s.change_time, s.mtime
+    ))
+}
+
+/// Fingerprint of the settings the worker read: names, sizes and write times of the
+/// files, so an edited profile, a new plugin or a changed key log invalidates the cache.
+/// Wireshark's own `recent*` files (window state) are left out.
+pub fn config_key(inputs: &[ConfigInput]) -> String {
+    let mut h = blake3::Hasher::new();
+    for i in inputs {
+        h.update(&[i.kind as u8]);
+        h.update(i.path.as_bytes());
+        h.update(&[0]);
+        let p = Path::new(&i.path);
+        match i.kind {
+            ConfigKind::File => stamp_into(&mut h, p, ""),
+            ConfigKind::Dir => walk_into(&mut h, p, p, 0),
+            ConfigKind::Tree => walk_into(&mut h, p, p, 8),
+        }
+    }
+    h.finalize().to_hex()[..16].to_string()
+}
+
+fn stamp_into(h: &mut blake3::Hasher, p: &Path, name: &str) {
+    h.update(name.as_bytes());
+    match std::fs::metadata(p) {
+        Ok(m) => {
+            h.update(&m.len().to_le_bytes());
+            let t = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_nanos());
+            h.update(&t.to_le_bytes());
+        }
+        Err(_) => {
+            h.update(b"\xffmissing");
+        }
+    }
+}
+
+/// Files in `dir` (and below, up to `depth` more levels), in name order.
+fn walk_into(h: &mut blake3::Hasher, root: &Path, dir: &Path, depth: u32) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        h.update(b"\xffmissing");
+        return;
+    };
+    let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for e in entries {
+        let path = e.path();
+        let Ok(ft) = e.file_type() else { continue };
+        let rel = path.strip_prefix(root).unwrap_or(&path).to_string_lossy();
+        if ft.is_dir() {
+            if depth > 0 {
+                walk_into(h, root, &path, depth - 1);
+            }
+        } else if !(depth == 0 && e.file_name().to_string_lossy().starts_with("recent")) {
+            stamp_into(h, &path, &rel);
+        }
+    }
+}
+
+/// `pass1.meta`: the cache key (file stamp, preferences, settings) and, once Pass 1
+/// has finished, the row count. Lets a reopen skip Pass 1 or resume it.
 #[derive(Debug, PartialEq, Eq)]
 struct Meta {
     frames: u64,
     complete: bool,
     prefs: String,
+    config: String,
+    inputs: Vec<ConfigInput>,
+    stamp: Option<String>,
+    /// Pass 1 ended on this read error (rows before it are good).
+    error: Option<String>,
     quarantined: Vec<u32>,
 }
 
@@ -884,6 +1152,10 @@ impl Meta {
             frames: 0,
             complete: false,
             prefs: String::new(),
+            config: String::new(),
+            inputs: Vec::new(),
+            stamp: None,
+            error: None,
             quarantined: Vec::new(),
         };
         for line in text.lines() {
@@ -892,6 +1164,22 @@ impl Meta {
                 "frames" => m.frames = v.parse().ok()?,
                 "complete" => m.complete = v == "1",
                 "prefs" => m.prefs = v.to_string(),
+                "config" => m.config = v.to_string(),
+                "stamp" => m.stamp = Some(v.to_string()),
+                "error" => m.error = Some(v.to_string()),
+                "input" => {
+                    let (kind, path) = v.split_once(':')?;
+                    let kind = match kind {
+                        "dir" => ConfigKind::Dir,
+                        "tree" => ConfigKind::Tree,
+                        "file" => ConfigKind::File,
+                        _ => return None,
+                    };
+                    m.inputs.push(ConfigInput {
+                        kind,
+                        path: path.to_string(),
+                    });
+                }
                 "quarantined" => {
                     m.quarantined = v
                         .split(',')
@@ -906,14 +1194,30 @@ impl Meta {
     }
 
     fn write(&self, dir: &Path) -> io::Result<()> {
+        use std::fmt::Write as _;
         let q: Vec<String> = self.quarantined.iter().map(u32::to_string).collect();
-        let text = format!(
-            "frames={}\ncomplete={}\nprefs={}\nquarantined={}\n",
+        let mut text = format!(
+            "frames={}\ncomplete={}\nprefs={}\nconfig={}\nquarantined={}\n",
             self.frames,
             self.complete as u8,
             self.prefs,
+            self.config,
             q.join(",")
         );
+        if let Some(s) = &self.stamp {
+            let _ = writeln!(text, "stamp={s}");
+        }
+        if let Some(e) = &self.error {
+            let _ = writeln!(text, "error={}", e.replace(['\n', '\r'], " "));
+        }
+        for i in &self.inputs {
+            let kind = match i.kind {
+                ConfigKind::Dir => "dir",
+                ConfigKind::Tree => "tree",
+                ConfigKind::File => "file",
+            };
+            let _ = writeln!(text, "input={kind}:{}", i.path.replace(['\n', '\r'], " "));
+        }
         let tmp = dir.join(format!("{META}.tmp"));
         std::fs::write(&tmp, text)?;
         std::fs::rename(tmp, dir.join(META))

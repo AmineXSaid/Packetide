@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 1u
+#define PACKETIDE_IPC_VERSION 2u
 
 /* app -> worker */
 enum {
@@ -27,8 +27,10 @@ enum {
 
 /* worker -> app */
 enum {
-	PI_MSG_HELLO = 0x81,        /* u32 ipc_version, str abi, u32 n_protos, n x str proto_filter_name */
-	PI_MSG_SLICE = 0x82,        /* u32 first_frame, u32 count, rows (see below) */
+	PI_MSG_HELLO = 0x81,        /* u32 ipc_version, str abi, u32 n_protos, n x str proto_filter_name,
+	                               u32 n_config, n x (u8 kind: 0 dir, 1 tree, 2 file; str path) */
+	PI_MSG_SLICE = 0x82,        /* u32 first_frame, u32 count, rows (see below). Sent after every
+	                               slice; first_frame - 1 + count = frames dissected so far */
 	PI_MSG_PASS1_DONE = 0x83,   /* u32 frames */
 	PI_MSG_TREE = 0x84,         /* u32 req, u32 frame, u32 parent, u32 n, nodes */
 	PI_MSG_BYTES = 0x85,        /* u32 req, u32 frame, u16 n, n x (str name, u32 len, bytes) */
@@ -53,7 +55,8 @@ enum {
 
 /* Breadcrumb file layout (64 bytes, shared memory). */
 #define PI_BREADCRUMB_SIZE 64
-/* u32 magic, u32 phase (1 pass1, 2 tree, 3 filter), u32 frame, u32 pid */
+/* u32 magic, u32 phase (0 idle/request, 1 pass1, 2 tree, 3 filter, 4 reading), u32 frame, u32 pid.
+ * Only phases 1-3 name a frame whose dissection can be skipped. */
 #define PI_BREADCRUMB_MAGIC 0x50494243u /* "PIBC" */
 
 #endif

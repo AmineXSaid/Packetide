@@ -40,7 +40,7 @@ while [ $# -gt 0 ]; do
 	--stage) stage="$2"; shift 2 ;;
 	--jobs) jobs="$2"; shift 2 ;;
 	--no-tshark) tshark=0; shift ;;
-	-h | --help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h | --help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "build.sh: unknown option $1 (try --help)" >&2; exit 2 ;;
 	esac
 done
@@ -65,16 +65,34 @@ if [ ! -f "$tarball" ] || ! verify "$tarball"; then
 	verify "$tarball.part" || { echo "build.sh: checksum mismatch for $WS_URL" >&2; rm -f "$tarball.part"; exit 1; }
 	mv "$tarball.part" "$tarball"
 fi
-if [ ! -d "$src" ]; then
+# A source tree is reused only if this script extracted it from the verified tarball.
+stamp="$src/.packetide-source"
+extract() {
 	echo "==> extracting"
+	rm -rf -- "$src"
 	tar -xJf "$tarball" -C "$work"
+	echo "$WS_SHA256" > "$stamp"
+}
+if [ ! -f "$stamp" ] || [ "$(cat "$stamp")" != "$WS_SHA256" ]; then
+	extract
 fi
 
 # 2. The patch refers to the worker sources as ../src from the Wireshark tree.
+if [ -e "$work/src" ] && [ ! -L "$work/src" ]; then
+	echo "build.sh: $work/src exists and isn't a link to the worker sources; remove it" >&2
+	exit 1
+fi
 ln -sfn "$here/src" "$work/src"
-if patch -d "$src" -p1 --dry-run --reverse --force --silent < "$patch_file" >/dev/null 2>&1; then
+applied() { patch -d "$src" -p1 --dry-run --reverse --force --silent < "$patch_file" >/dev/null 2>&1; }
+applies() { patch -d "$src" -p1 --dry-run --forward --silent < "$patch_file" >/dev/null 2>&1; }
+if applied; then
 	echo "==> patch already applied"
 else
+	if ! applies; then
+		# Partly applied or edited by hand: start again from the release.
+		echo "==> source tree doesn't match the patch; re-extracting"
+		extract
+	fi
 	echo "==> applying $(basename "$patch_file")"
 	patch -d "$src" -p1 --forward --silent < "$patch_file"
 fi

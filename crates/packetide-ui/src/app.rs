@@ -554,7 +554,7 @@ impl Shell {
                     .timer(Duration::from_millis(100))
                     .await;
                 let Some(c) = weak.upgrade() else { break };
-                let running = c.is_indexing() || c.dissection().is_some_and(|d| d.is_running());
+                let running = c.is_indexing() || c.dissection().is_some_and(|d| d.is_busy());
                 if this.update(cx, |this, cx| this.tick(&c, cx)).is_err() || !running {
                     break;
                 }
@@ -618,9 +618,15 @@ impl Shell {
         }
         if matches!(self.chip, Some((Chip::Indexing, _)))
             && !c.is_indexing()
-            && !c.dissection().is_some_and(|d| d.is_running())
+            && !c.dissection().is_some_and(|d| d.is_busy())
         {
             self.set_chip(None, cx);
+        }
+        // A provisional tree (from the peek worker) is replaced by the real one once the
+        // stateful worker has caught up.
+        if self.details.read(cx).is_provisional() && c.dissection().is_some_and(|d| !d.is_busy()) {
+            let sel = self.table.read(cx).state.borrow().selected;
+            self.on_select(sel, cx);
         }
         cx.notify();
     }
@@ -1886,6 +1892,16 @@ impl Shell {
             Chip::Indexing => {
                 // Pass 0 (frame index), then Pass 1 (columns) for the rest of the file.
                 let (verb, frac) = match &self.capture {
+                    // Instant reopen: the list is ready; trees and filters wait for the
+                    // worker to re-dissect the file.
+                    Some(c)
+                        if let Some((done, total)) = c.dissection().and_then(|d| d.warming()) =>
+                    {
+                        (
+                            "Re-dissecting",
+                            (done as f64 / total.max(1) as f64).min(1.0) as f32,
+                        )
+                    }
                     Some(c) if !c.is_indexing() => (
                         "Dissecting",
                         c.dissection().map_or(1.0, |d| {

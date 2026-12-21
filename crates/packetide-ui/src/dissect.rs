@@ -22,6 +22,8 @@ struct ColTable {
     pending: HashSet<u64>,
     failed: HashMap<u64, u64>,
     focus: u64,
+    /// [`Engine::epoch`] the cached blocks belong to.
+    epoch: u64,
 }
 
 pub struct Dissection {
@@ -63,10 +65,17 @@ impl Dissection {
             .spawn(move || {
                 while let Ok(block) = rx.recv() {
                     let Some(d) = weak.upgrade() else { break };
+                    let epoch = d.engine.epoch();
                     let rows = d.engine.rows();
                     let r = d.engine.block(block as usize);
                     let mut t = d.table.lock().unwrap();
                     t.pending.remove(&block);
+                    if epoch != t.epoch || d.engine.epoch() != epoch {
+                        // The cache changed while this block was read: ask again.
+                        drop(t);
+                        wake();
+                        continue;
+                    }
                     match r {
                         Ok(Some(b)) => {
                             t.failed.remove(&block);
@@ -103,6 +112,16 @@ impl Dissection {
         self.engine.state() == Pass1State::Running
     }
 
+    /// Pass 1 is running, or the session is being rebuilt after a reopen.
+    pub fn is_busy(&self) -> bool {
+        self.is_running() || self.warming().is_some()
+    }
+
+    /// Rebuilding the session after an instant reopen: (frames done, total).
+    pub fn warming(&self) -> Option<(u64, u64)> {
+        self.engine.warming()
+    }
+
     /// Live capture: frames up to `frames` are safe to dissect.
     pub fn advance(&self, frames: u64) {
         self.engine.advance(frames);
@@ -122,6 +141,13 @@ impl Dissection {
         let block = frame / BLOCK_ROWS;
         let want = (rows - block * BLOCK_ROWS).min(BLOCK_ROWS) as usize;
         let mut t = self.table.lock().unwrap();
+        let epoch = self.engine.epoch();
+        if t.epoch != epoch {
+            // Rows already shown may have changed (cache rebuilt or cut back): drop them.
+            t.blocks.clear();
+            t.failed.clear();
+            t.epoch = epoch;
+        }
         let have = t.blocks.get(&block).cloned();
         let stale = have.as_ref().is_none_or(|b| b.len() < want);
         let gave_up = t.failed.get(&block).is_some_and(|&at| at == rows);

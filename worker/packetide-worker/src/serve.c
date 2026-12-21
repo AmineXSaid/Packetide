@@ -51,6 +51,7 @@
 #include <epan/frame_data_sequence.h>
 #include <epan/packet.h>
 #include <epan/prefs.h>
+#include <epan/prefs-int.h>
 #include <epan/proto.h>
 #include <epan/register.h>
 #include <epan/secrets.h>
@@ -368,6 +369,8 @@ static bool pass1_slice(uint32_t limit)
 	int64_t data_offset = 0;
 
 	for (uint32_t n = 0; n < limit; n++) {
+		/* A crash while reading isn't a frame's dissection: it can't be skipped. */
+		breadcrumb(4, cf.count + 1);
 		if (!wtap_read(cf.provider.wth, &g_p1_rec, &err, &err_info, &data_offset)) {
 			more = false;
 			break;
@@ -461,15 +464,18 @@ static bool pass1_slice(uint32_t limit)
 		/* A quarantined frame was never dissected: nothing to reset. */
 		if (!quarantined) epan_dissect_reset(g_p1_edt);
 	}
+	breadcrumb(0, 0);
 	(void)first;
 
 	if (emitted > 0) {
 		uint8_t *p = b->data + count_pos + 4;
 		p[0] = (uint8_t)emitted; p[1] = (uint8_t)(emitted >> 8); p[2] = (uint8_t)(emitted >> 16); p[3] = (uint8_t)(emitted >> 24);
-		msg_send(b);
 	} else {
-		g_byte_array_free(b, TRUE);
+		/* Nothing to show (replaying before --emit-from): still report progress. */
+		put_u32(b, cf.count + 1);
+		put_u32(b, 0);
 	}
+	msg_send(b);
 
 	if (!more && err != 0) {
 		char *m = g_strdup_printf("reading frame %u failed: %s%s%s", cf.count + 1, wtap_strerror(err),
@@ -496,6 +502,16 @@ static struct {
 	wtap_rec rec;
 	GArray *nodes; /* tnode_t, id = index + 1 */
 } sel;
+
+static char *read_error(uint32_t frame, int err, char *err_info)
+{
+	char *m = err != 0
+		? g_strdup_printf("reading frame %u failed: %s%s%s", frame, wtap_strerror(err),
+				  err_info ? ": " : "", err_info ? err_info : "")
+		: g_strdup_printf("reading frame %u failed: no frame at that file offset", frame);
+	g_free(err_info);
+	return m;
+}
 
 static void flatten(proto_node *parent_node, uint32_t parent_id)
 {
@@ -526,11 +542,8 @@ static char *sel_load(uint32_t frame, uint64_t file_off)
 	if (g_peek) {
 		int err = 0;
 		char *err_info = NULL;
-		if (!wtap_seek_read(cf.provider.wth, (int64_t)file_off, &sel.rec, &err, &err_info)) {
-			char *m = g_strdup_printf("reading frame %u failed: %s", frame, wtap_strerror(err));
-			g_free(err_info);
-			return m;
-		}
+		if (!wtap_seek_read(cf.provider.wth, (int64_t)file_off, &sel.rec, &err, &err_info))
+			return read_error(frame, err, err_info);
 		frame_data_destroy(&g_peek_fd);
 		frame_data_init(&g_peek_fd, frame, &sel.rec, (int64_t)file_off, 0);
 		nstime_t elapsed = NSTIME_INIT_ZERO;
@@ -555,10 +568,8 @@ static char *sel_load(uint32_t frame, uint64_t file_off)
 	int err = 0;
 	char *err_info = NULL;
 	if (!wtap_seek_read(cf.provider.wth, fd->file_off, &sel.rec, &err, &err_info)) {
-		char *m = g_strdup_printf("reading frame %u failed: %s", frame, wtap_strerror(err));
-		g_free(err_info);
 		sel.frame = 0;
-		return m;
+		return read_error(frame, err, err_info);
 	}
 	breadcrumb(2, frame);
 	sel.edt = epan_dissect_new(cf.epan, true, true);
@@ -730,11 +741,55 @@ static void filter_done(uint32_t req, uint32_t scanned_to, uint32_t matched, boo
 }
 
 /*
- * Mirrors tshark -2 -Y: frames are visited in order; only frames that pass update
- * prev_dis / cum_bytes. Frames outside Upper(F) cannot match and are not dissected.
+ * A display filter run. Mirrors tshark -2 -Y: frames are visited in order; only frames
+ * that pass update prev_dis / cum_bytes. It follows Pass 1: frames are filtered as soon
+ * as they are dissected, and the run finishes when Pass 1 has read the whole file (or,
+ * for a live capture, has caught up with what is written).
  */
+typedef struct {
+	uint32_t req;
+	dfilter_t *df;
+	uint64_t *upper; /* Upper(F) frame bitmap (--prune, Pass 1 done), or NULL: no pruning */
+	uint32_t upper_frames;
+	bool need_cols;
+	wtap_rec rec;
+	epan_dissect_t *edt;
+	frame_data ref_frame;
+	const frame_data *ref;
+	uint32_t ref_scan; /* frames searched for the first timestamped one */
+	nstime_t elapsed;
+	frame_data *prev_dis;
+	uint32_t cum;
+	uint32_t next; /* next frame to check */
+	uint32_t matched;
+	GArray *matches;
+} fjob_t;
+
+static fjob_t *g_job;
+
+static void job_free(fjob_t *j)
+{
+	if (j->edt) epan_dissect_free(j->edt);
+	wtap_rec_cleanup(&j->rec);
+	g_free(j->upper);
+	g_array_free(j->matches, TRUE);
+	if (j->df) dfilter_free(j->df);
+	g_free(j);
+}
+
+static void job_finish(fjob_t *j, bool cancelled, const char *error)
+{
+	filter_flush(j->req, j->matches);
+	filter_done(j->req, j->next - 1, j->matched, cancelled, error ? error : "");
+	job_free(j);
+}
+
 static void serve_apply(const request_t *r)
 {
+	if (g_job) { /* one run at a time: a new filter replaces the old one */
+		job_finish(g_job, true, NULL);
+		g_job = NULL;
+	}
 	dfilter_t *df = NULL;
 	df_error_t *derr = NULL;
 	if (!dfilter_compile(r->expr, &df, &derr)) {
@@ -742,103 +797,100 @@ static void serve_apply(const request_t *r)
 		df_error_free(&derr);
 		return;
 	}
-	uint32_t total = cf.count;
-	uint32_t from = r->frame ? r->frame : 1;
-	GArray *matches = g_array_new(FALSE, FALSE, sizeof(uint32_t));
-	uint32_t matched = 0;
-
-	if (df == NULL) { /* empty filter: everything matches */
-		for (uint32_t f = from; f <= total; f++) {
-			g_array_append_val(matches, f);
-			matched++;
-			if (matches->len >= 65536) filter_flush(r->req, matches);
+	fjob_t *j = g_new0(fjob_t, 1);
+	j->req = r->req;
+	j->df = df;
+	j->next = r->frame ? r->frame : 1;
+	j->matches = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+	nstime_set_zero(&j->elapsed);
+	if (df) {
+		/* Upper(F) comes from Pass 1 protocol bitmaps, but this run dissects frames as
+		 * `tshark -2` does, where a protocol can appear only after the whole file is
+		 * known (reassembly errors, out-of-order segments). Pruning is therefore opt-in
+		 * (--prune) until M3 makes it sound against visited dissection. */
+		if (g_prune && g_pass1_done && cf.count) {
+			size_t words = (cf.count + 63) / 64;
+			j->upper = g_new0(uint64_t, words);
+			j->upper_frames = cf.count;
+			packetide_upper_eval_bitmaps(dfilter_get_upper_spec(df), g_proto_bm, cf.count, j->upper);
 		}
-		filter_flush(r->req, matches);
-		filter_done(r->req, total, matched, false, "");
-		g_array_free(matches, TRUE);
-		return;
+		j->need_cols = dfilter_requires_columns(df);
+		wtap_rec_init(&j->rec, DEFAULT_INIT_BUFFER_SIZE_2048);
+		j->edt = epan_dissect_new(cf.epan, true, false);
 	}
+	g_job = j;
+}
 
-	size_t words = total ? (total + 63) / 64 : 1;
-	uint64_t *upper = g_new0(uint64_t, words);
-	const packetide_upper_spec_t *spec = dfilter_get_upper_spec(df);
-	/* Upper(F) comes from Pass 1 protocol bitmaps, but this run dissects frames as
-	 * `tshark -2` does, where a protocol can appear only after the whole file is known
-	 * (reassembly errors, out-of-order segments). Pruning is therefore opt-in (--prune)
-	 * until M3 makes it sound against visited dissection. */
-	if (total && g_prune)
-		packetide_upper_eval_bitmaps(spec, g_proto_bm, total, upper);
-	else
-		memset(upper, 0xff, words * sizeof(uint64_t));
-
-	bool need_cols = dfilter_requires_columns(df);
-	wtap_rec rec;
-	wtap_rec_init(&rec, DEFAULT_INIT_BUFFER_SIZE_2048);
-	epan_dissect_t *edt = epan_dissect_new(cf.epan, true, false);
-
-	frame_data ref_frame;
-	const frame_data *ref = NULL;
-	for (uint32_t fn = 1; fn <= total; fn++) {
-		frame_data *f0 = frame_data_sequence_find(cf.provider.frames, fn);
-		if (f0 && f0->has_ts) { ref_frame = *f0; ref = &ref_frame; break; }
+/* Filters up to `budget` more dissected frames. Returns false once the run is over. */
+static bool job_step(fjob_t *j, uint32_t budget, bool more_coming)
+{
+	const uint32_t total = cf.count;
+	if (j->df == NULL) { /* empty filter: everything matches */
+		for (; j->next <= total && budget > 0; j->next++, budget--) {
+			g_array_append_val(j->matches, j->next);
+			j->matched++;
+			if (j->matches->len >= 65536) filter_flush(j->req, j->matches);
+		}
 	}
-	nstime_t elapsed = NSTIME_INIT_ZERO;
-	frame_data *prev_dis = NULL;
-	uint32_t cum = 0;
-	bool cancelled = false;
+	if (!j->ref) {
+		for (; j->ref_scan < total; j->ref_scan++) {
+			frame_data *f0 = frame_data_sequence_find(cf.provider.frames, j->ref_scan + 1);
+			if (f0 && f0->has_ts) { j->ref_frame = *f0; j->ref = &j->ref_frame; break; }
+		}
+	}
+	frame_data *keep_prev_cap = cf.provider.prev_cap;
 	char *error = NULL;
-	uint32_t scanned_to = from - 1;
-
-	for (uint32_t fn = from; fn <= total; fn++) {
-		size_t idx = fn - 1;
-		if (((fn - from) & 255) == 0 && (uint32_t)g_atomic_int_get(&g_cancel_req) == r->req) {
+	bool cancelled = false;
+	uint32_t done_here = 0;
+	for (; j->df && j->next <= total && done_here < budget; j->next++, done_here++) {
+		const uint32_t fn = j->next;
+		const size_t idx = fn - 1;
+		if ((done_here & 255) == 0 && (uint32_t)g_atomic_int_get(&g_cancel_req) == j->req) {
 			cancelled = true;
 			break;
 		}
-		scanned_to = fn;
-		if (!((upper[idx >> 6] >> (idx & 63)) & 1)) continue;
+		if (j->upper && fn <= j->upper_frames && !((j->upper[idx >> 6] >> (idx & 63)) & 1)) continue;
 		if (g_skip && g_hash_table_contains(g_skip, GUINT_TO_POINTER(fn))) continue;
 		frame_data *fd = frame_data_sequence_find(cf.provider.frames, fn);
 		if (!fd) continue;
 		int err = 0;
 		char *err_info = NULL;
-		if (!wtap_seek_read(cf.provider.wth, fd->file_off, &rec, &err, &err_info)) {
-			error = g_strdup_printf("reading frame %u failed: %s", fn, wtap_strerror(err));
-			g_free(err_info);
+		breadcrumb(4, fn);
+		if (!wtap_seek_read(cf.provider.wth, fd->file_off, &j->rec, &err, &err_info)) {
+			error = read_error(fn, err, err_info);
 			break;
 		}
 		breadcrumb(3, fn);
 		cf.provider.prev_cap = fn > 1 ? frame_data_sequence_find(cf.provider.frames, fn - 1) : NULL;
-		epan_dissect_prime_with_dfilter(edt, df);
+		epan_dissect_prime_with_dfilter(j->edt, j->df);
 		/* This run sees only the frames it displays, as `tshark -2 -Y` does; the frame
 		 * list keeps the unfiltered view the packet list and trees show. */
 		const uint32_t keep_prev_dis = fd->prev_dis_num, keep_ref = fd->frame_ref_num;
 		const uint32_t keep_cum = fd->cum_bytes;
-		frame_data_set_before_dissect(fd, &elapsed, &ref, prev_dis);
-		if (ref == fd) { ref_frame = *fd; ref = &ref_frame; }
-		epan_dissect_run(edt, cf.cd_t, &rec, fd, need_cols ? &cf.cinfo : NULL);
-		if (dfilter_apply_edt(df, edt)) {
-			frame_data_set_after_dissect(fd, &cum);
-			prev_dis = fd;
-			g_array_append_val(matches, fn);
-			matched++;
-			if (matches->len >= FILTER_FLUSH_FRAMES) filter_flush(r->req, matches);
+		frame_data_set_before_dissect(fd, &j->elapsed, &j->ref, j->prev_dis);
+		if (j->ref == fd) { j->ref_frame = *fd; j->ref = &j->ref_frame; }
+		epan_dissect_run(j->edt, cf.cd_t, &j->rec, fd, j->need_cols ? &cf.cinfo : NULL);
+		if (dfilter_apply_edt(j->df, j->edt)) {
+			frame_data_set_after_dissect(fd, &j->cum);
+			j->prev_dis = fd;
+			g_array_append_val(j->matches, fn);
+			j->matched++;
+			if (j->matches->len >= FILTER_FLUSH_FRAMES) filter_flush(j->req, j->matches);
 		}
-		epan_dissect_reset(edt);
+		epan_dissect_reset(j->edt);
 		fd->prev_dis_num = keep_prev_dis;
 		fd->frame_ref_num = keep_ref;
 		fd->cum_bytes = keep_cum;
 	}
 	breadcrumb(0, 0);
-	filter_flush(r->req, matches);
-	filter_done(r->req, scanned_to, matched, cancelled, error ? error : "");
-	g_free(error);
-	epan_dissect_free(edt);
-	wtap_rec_cleanup(&rec);
-	g_free(upper);
-	g_array_free(matches, TRUE);
-	dfilter_free(df);
-	/* The selected frame's tree was built before these frames were re-run; keep it. */
+	cf.provider.prev_cap = keep_prev_cap;
+	if (cancelled || error || (j->next > cf.count && !more_coming)) {
+		job_finish(j, cancelled, error);
+		g_free(error);
+		return false;
+	}
+	filter_flush(j->req, j->matches);
+	return true;
 }
 
 /* ---------- main ---------- */
@@ -865,6 +917,31 @@ static void send_hello(void)
 	g_free(abi);
 	put_u32(b, (uint32_t)g_num_protos);
 	for (int i = 0; i < g_num_protos; i++) put_str(b, packetide_dense_to_proto_name(i));
+
+	/* What the session's results depend on besides the capture: the app fingerprints
+	 * these for the cache key. */
+	const char *env = application_configuration_environment_prefix();
+	char *profile = get_profile_dir(env, get_profile_name(), false);
+	const char *keylog = NULL;
+	module_t *tls = prefs_find_module("tls");
+	pref_t *kp = tls ? prefs_find_preference(tls, "keylog_file") : NULL;
+	if (kp) keylog = prefs_get_string_value(kp, pref_current);
+	struct { uint8_t kind; const char *path; } in[] = {
+		{ 0, profile },
+		{ 0, get_datafile_dir(env) },
+		{ 1, get_plugins_pers_dir_with_version(env) },
+		{ 1, get_plugins_dir_with_version(env) },
+		{ 2, keylog },
+	};
+	uint32_t n_in = 0;
+	for (size_t i = 0; i < G_N_ELEMENTS(in); i++) if (in[i].path && *in[i].path) n_in++;
+	put_u32(b, n_in);
+	for (size_t i = 0; i < G_N_ELEMENTS(in); i++) {
+		if (!in[i].path || !*in[i].path) continue;
+		put_u8(b, in[i].kind);
+		put_str(b, in[i].path);
+	}
+	g_free(profile);
 	msg_send(b);
 }
 
@@ -1083,7 +1160,11 @@ packetide_serve_main(int argc, char *argv[])
 		while (running && (r = g_async_queue_try_pop(g_requests)) != NULL) running = handle(r, &available);
 		if (!running) break;
 
-		if (!g_peek && !g_pass1_done && cf.count < available) {
+		const bool pass1_can_run = !g_peek && !g_pass1_done && cf.count < available;
+		if (g_job && !job_step(g_job, SLICE_FRAMES, pass1_can_run)) g_job = NULL;
+		if (g_job && g_job->next <= cf.count) continue; /* more to filter right now */
+
+		if (pass1_can_run) {
 			uint32_t want = available - cf.count;
 			if (want > SLICE_FRAMES) want = SLICE_FRAMES;
 			/* A live file grows: forget an earlier end-of-file before reading on. */
@@ -1110,6 +1191,7 @@ packetide_serve_main(int argc, char *argv[])
 		running = handle(r, &available);
 	}
 
+	if (g_job) job_free(g_job);
 	sel_clear();
 	if (g_p1_edt) epan_dissect_free(g_p1_edt);
 	wtap_rec_cleanup(&g_p1_rec);

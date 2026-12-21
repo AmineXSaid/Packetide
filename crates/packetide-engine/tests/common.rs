@@ -66,3 +66,25 @@ pub fn all_rows(e: &Engine) -> Vec<(String, String, String, String, bool, bool)>
     }
     out
 }
+
+/// Runs `apply_filter` to completion: (matches, scanned_to, error).
+pub fn run_filter(e: &Engine, expr: &str) -> (Vec<u64>, u64, Option<String>) {
+    let w = Waker::default();
+    let got = Arc::new(Mutex::new((Vec::new(), None)));
+    let g2 = got.clone();
+    let wk = w.callback();
+    e.apply_filter(expr, 0, move |ev| {
+        let mut g = g2.lock().unwrap();
+        match ev {
+            FilterEvent::Matches(f) => g.0.extend(f),
+            FilterEvent::Done {
+                scanned_to, error, ..
+            } => g.1 = Some((scanned_to, error)),
+        }
+        wk();
+    });
+    w.wait_until("filter", || got.lock().unwrap().1.is_some());
+    let (m, done) = got.lock().unwrap().clone();
+    let (scanned, err) = done.unwrap();
+    (m, scanned, err)
+}

@@ -22,6 +22,10 @@ options:
   --no-filters    skip filter comparison";
 
 fn main() -> ExitCode {
+    if std::env::args().skip(1).any(|a| a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         Some("oracle") => {

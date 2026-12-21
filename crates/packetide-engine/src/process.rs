@@ -28,6 +28,25 @@ pub fn find_worker() -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
+/// True if the worker died of a crash (a fault or an abort), as opposed to exiting or
+/// being stopped from outside (killed by the OS for memory, Task Manager, `kill`).
+pub fn is_crash(status: &std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        // SIGILL, SIGTRAP, SIGABRT, SIGBUS, SIGFPE, SIGSEGV
+        matches!(status.signal(), Some(4 | 5 | 6 | 7 | 8 | 11))
+    }
+    #[cfg(windows)]
+    {
+        // NTSTATUS errors (access violation, stack overflow, heap corruption, fail-fast),
+        // abort()'s exit code 3 and STATUS_FATAL_APP_EXIT.
+        status
+            .code()
+            .is_some_and(|c| (c as u32) >= 0xC000_0000 || c == 3 || c as u32 == 0x4000_0015)
+    }
+}
+
 pub fn spawn(
     worker: &Path,
     args: &[String],
@@ -56,7 +75,15 @@ pub fn spawn(
     }
     let mut child = cmd.spawn()?;
     #[cfg(windows)]
-    let job = Job::assign(&child)?;
+    let job = match Job::assign(&child) {
+        Ok(j) => j,
+        Err(e) => {
+            // Without the job the worker could outlive the app: don't keep it.
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(e);
+        }
+    };
     let stdin = child.stdin.take().expect("piped stdin");
     let stdout = BufReader::with_capacity(1 << 20, child.stdout.take().expect("piped stdout"));
     Ok((

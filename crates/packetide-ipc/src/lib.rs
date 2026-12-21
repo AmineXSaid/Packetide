@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 1;
+pub const IPC_VERSION: u32 = 2;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 256 << 20;
 
@@ -119,6 +119,24 @@ pub enum FieldKind {
     Field,
 }
 
+/// How the app fingerprints a settings path for the cache key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ConfigKind {
+    /// The files directly in a folder (a profile, the global data folder).
+    Dir = 0,
+    /// Every file below a folder (plugins).
+    Tree = 1,
+    /// One file (a TLS key log).
+    File = 2,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ConfigInput {
+    pub kind: ConfigKind,
+    pub path: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Field {
     pub kind: FieldKind,
@@ -133,6 +151,9 @@ pub enum Message {
         ipc_version: u32,
         abi: String,
         protos: Vec<String>,
+        /// Settings the worker read (profile, global data, plugins, key logs). Their
+        /// contents are part of the cache key.
+        config: Vec<ConfigInput>,
     },
     Slice {
         first: u32,
@@ -323,11 +344,16 @@ impl Message {
                 ipc_version,
                 abi,
                 protos,
+                config,
             } => {
                 let mut w = W::new(tag::HELLO);
                 w.u32(*ipc_version).str(abi).u32(protos.len() as u32);
                 for p in protos {
                     w.str(p);
+                }
+                w.u32(config.len() as u32);
+                for c in config {
+                    w.u8(c.kind as u8).str(&c.path);
                 }
                 w
             }
@@ -466,10 +492,25 @@ impl Message {
                 for _ in 0..n {
                     protos.push(c.str()?);
                 }
+                let n = c.count(5)?;
+                let mut config = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let kind = match c.u8()? {
+                        0 => ConfigKind::Dir,
+                        1 => ConfigKind::Tree,
+                        2 => ConfigKind::File,
+                        k => return Err(bad(format!("unknown config kind {k}"))),
+                    };
+                    config.push(ConfigInput {
+                        kind,
+                        path: c.str()?,
+                    });
+                }
                 Message::Hello {
                     ipc_version,
                     abi,
                     protos,
+                    config,
                 }
             }
             tag::SLICE => {
