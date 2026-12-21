@@ -6,7 +6,8 @@
 
 pub const TOTAL_ROWS: u64 = 60_000_000;
 pub const CHUNK_ROWS: u32 = 4096;
-pub const DEFAULT_ROW_HEIGHT_PX: f64 = 22.0;
+/// Tide default-density packet-list row height (`theme::Density::Default`).
+pub const DEFAULT_ROW_HEIGHT_PX: f64 = 20.0;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RowAddress {
