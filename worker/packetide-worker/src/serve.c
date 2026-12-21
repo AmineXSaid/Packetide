@@ -1,0 +1,1073 @@
+/*
+ * packetide-worker --serve: one long-lived libwireshark session per capture.
+ *
+ * Pass 1 runs sequentially in 4,096-frame slices (visited = 0, like tshark's
+ * single pass). Between slices the worker answers requests against the same
+ * session (visited = 1, like Wireshark's GUI and tshark -2), so reassembly and
+ * decryption state is always the full-file state.
+ *
+ * Protocol: packetide_ipc.h. stdout carries only protocol frames; anything
+ * libwireshark prints goes to stderr.
+ */
+#include "config.h"
+#define WS_LOG_DOMAIN LOG_DOMAIN_MAIN
+
+#include <errno.h>
+#include <inttypes.h>
+#include <limits.h>
+#include <locale.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <windows.h>
+#else
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#include <glib.h>
+
+#include <ws_exit_codes.h>
+#include <app/application_flavor.h>
+
+#include <epan/cfile.h>
+#include <epan/color_filters.h>
+#include <epan/column-info.h>
+#include <epan/column.h>
+#include <epan/dfilter/dfilter.h>
+#include <epan/epan.h>
+#include <epan/epan_dissect.h>
+#include <epan/expert.h>
+#include <epan/frame_data.h>
+#include <epan/frame_data_sequence.h>
+#include <epan/packet.h>
+#include <epan/prefs.h>
+#include <epan/proto.h>
+#include <epan/register.h>
+#include <epan/timestamp.h>
+
+#include <wiretap/wtap.h>
+
+#include <wsutil/bits_ctz.h>
+#include <wsutil/cmdarg_err.h>
+#include <wsutil/filesystem.h>
+#include <wsutil/privileges.h>
+#include <wsutil/socket.h>
+#include <wsutil/strtoi.h>
+#include <wsutil/time_util.h>
+#include <wsutil/version_info.h>
+#include <wsutil/wslog.h>
+
+#include "packetide_dfilter_bridge.h"
+#include "packetide_hook.h"
+#include "packetide_ipc.h"
+
+#define SLICE_FRAMES 4096u
+#define FILTER_FLUSH_FRAMES 4096u
+
+/* ---------- output ---------- */
+
+static FILE *g_out;
+
+typedef GByteArray buf_t;
+
+static void put_u8(buf_t *b, uint8_t v) { g_byte_array_append(b, &v, 1); }
+static void put_u16(buf_t *b, uint16_t v) { uint8_t x[2] = { (uint8_t)v, (uint8_t)(v >> 8) }; g_byte_array_append(b, x, 2); }
+static void put_u32(buf_t *b, uint32_t v)
+{
+	uint8_t x[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+	g_byte_array_append(b, x, 4);
+}
+static void put_bytes(buf_t *b, const void *p, uint32_t n) { put_u32(b, n); if (n) g_byte_array_append(b, p, n); }
+static void put_str(buf_t *b, const char *s) { put_bytes(b, s ? s : "", s ? (uint32_t)strlen(s) : 0); }
+
+static buf_t *msg_begin(uint8_t type)
+{
+	buf_t *b = g_byte_array_sized_new(256);
+	put_u32(b, 0); /* patched in msg_send */
+	put_u8(b, type);
+	return b;
+}
+
+static void msg_send(buf_t *b)
+{
+	uint32_t len = b->len - 4;
+	b->data[0] = (uint8_t)len;
+	b->data[1] = (uint8_t)(len >> 8);
+	b->data[2] = (uint8_t)(len >> 16);
+	b->data[3] = (uint8_t)(len >> 24);
+	if (fwrite(b->data, 1, b->len, g_out) != b->len || fflush(g_out) != 0) {
+		/* The app went away: nothing left to serve. */
+		exit(0);
+	}
+	g_byte_array_free(b, TRUE);
+}
+
+static void send_error(uint32_t req, const char *msg)
+{
+	buf_t *b = msg_begin(PI_MSG_ERROR);
+	put_u32(b, req);
+	put_str(b, msg);
+	msg_send(b);
+}
+
+/* ---------- input (reader thread) ---------- */
+
+typedef struct {
+	uint8_t type;
+	uint32_t req;
+	uint32_t frame;
+	uint64_t file_off;
+	uint32_t node;
+	char *expr;
+} request_t;
+
+static GAsyncQueue *g_requests;
+static volatile gint g_cancel_req; /* req id of a cancelled ApplyFilter, or 0 */
+
+/* Raw reads, not stdio: a thread parked in fread() holds stdin's lock and would
+ * block exit()'s flush of all streams. */
+static bool read_exact(void *p, size_t n)
+{
+	uint8_t *b = p;
+	while (n > 0) {
+#ifdef _WIN32
+		int r = _read(0, b, n > INT_MAX ? INT_MAX : (unsigned)n);
+#else
+		ssize_t r = read(0, b, n);
+		if (r < 0 && errno == EINTR) continue;
+#endif
+		if (r <= 0) return false;
+		b += r;
+		n -= (size_t)r;
+	}
+	return true;
+}
+
+static uint32_t rd_u32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+static uint64_t rd_u64(const uint8_t *p) { return (uint64_t)rd_u32(p) | ((uint64_t)rd_u32(p + 4) << 32); }
+
+static gpointer reader_thread(gpointer data _U_)
+{
+	for (;;) {
+		uint8_t hdr[4];
+		if (!read_exact(hdr, 4)) break;
+		uint32_t len = rd_u32(hdr);
+		if (len == 0 || len > (64u << 20)) break;
+		uint8_t *body = g_malloc(len);
+		if (!read_exact(body, len)) { g_free(body); break; }
+		request_t *r = g_new0(request_t, 1);
+		r->type = body[0];
+		const uint8_t *p = body + 1;
+		size_t left = len - 1;
+#define NEED(n) do { if (left < (n)) goto bad; } while (0)
+		switch (r->type) {
+		case PI_REQ_ADVANCE: NEED(4); r->frame = rd_u32(p); break;
+		case PI_REQ_TREE: NEED(20); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->file_off = rd_u64(p + 8); r->node = rd_u32(p + 16); break;
+		case PI_REQ_BYTES: NEED(16); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->file_off = rd_u64(p + 8); break;
+		case PI_REQ_FIELDS: NEED(4); r->req = rd_u32(p); break;
+		case PI_REQ_CANCEL: NEED(4); r->req = rd_u32(p); g_atomic_int_set(&g_cancel_req, (gint)r->req); break;
+		case PI_REQ_CHECK_FILTER: {
+			NEED(8); r->req = rd_u32(p); uint32_t n = rd_u32(p + 4); NEED(8 + (size_t)n);
+			r->expr = g_strndup((const char *)p + 8, n);
+			break;
+		}
+		case PI_REQ_APPLY_FILTER: {
+			NEED(12); r->req = rd_u32(p); r->frame = rd_u32(p + 4); uint32_t n = rd_u32(p + 8); NEED(12 + (size_t)n);
+			r->expr = g_strndup((const char *)p + 12, n);
+			break;
+		}
+		case PI_REQ_QUIT: break;
+		default: goto bad;
+		}
+#undef NEED
+		g_free(body);
+		g_async_queue_push(g_requests, r);
+		continue;
+bad:
+		g_free(body);
+		g_free(r->expr);
+		g_free(r);
+		break;
+	}
+	/* EOF or a malformed request: the app is gone or confused; stop. */
+	request_t *q = g_new0(request_t, 1);
+	q->type = PI_REQ_QUIT;
+	g_async_queue_push(g_requests, q);
+	return NULL;
+}
+
+static void request_free(request_t *r)
+{
+	if (r) { g_free(r->expr); g_free(r); }
+}
+
+/* ---------- breadcrumb (crash quarantine) ---------- */
+
+static volatile uint32_t *g_crumb;
+
+static void breadcrumb_open(const char *path)
+{
+#ifdef _WIN32
+	wchar_t *wpath = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+	HANDLE f = CreateFileW(wpath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			       NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	g_free(wpath);
+	if (f == INVALID_HANDLE_VALUE) return;
+	HANDLE m = CreateFileMappingW(f, NULL, PAGE_READWRITE, 0, PI_BREADCRUMB_SIZE, NULL);
+	CloseHandle(f);
+	if (m == NULL) return;
+	g_crumb = (volatile uint32_t *)MapViewOfFile(m, FILE_MAP_WRITE, 0, 0, PI_BREADCRUMB_SIZE);
+	CloseHandle(m);
+#else
+	int fd = open(path, O_RDWR | O_CREAT, 0600);
+	if (fd < 0) return;
+	if (ftruncate(fd, PI_BREADCRUMB_SIZE) != 0) { close(fd); return; }
+	void *p = mmap(NULL, PI_BREADCRUMB_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	close(fd);
+	if (p == MAP_FAILED) return;
+	g_crumb = (volatile uint32_t *)p;
+#endif
+	if (g_crumb) {
+		g_crumb[0] = PI_BREADCRUMB_MAGIC;
+#ifdef _WIN32
+		g_crumb[3] = (uint32_t)GetCurrentProcessId();
+#else
+		g_crumb[3] = (uint32_t)getpid();
+#endif
+	}
+}
+
+static uint32_t g_test_crash_frame; /* PACKETIDE_TEST_CRASH_FRAME: crash in Pass 1 on this frame */
+
+static inline void breadcrumb(uint32_t phase, uint32_t frame)
+{
+	if (g_crumb) {
+		g_crumb[2] = frame;
+		g_crumb[1] = phase;
+	}
+	if (G_UNLIKELY(g_test_crash_frame != 0 && phase == 1 && frame == g_test_crash_frame)) {
+		fprintf(stderr, "packetide-worker: test crash on frame %u\n", frame);
+		fflush(stderr);
+		abort();
+	}
+}
+
+/* ---------- session ---------- */
+
+static capture_file cf;
+static int col_src = -1, col_dst = -1, col_proto = -1, col_info = -1;
+static int hf_expert_severity = -1;
+static GHashTable *g_skip; /* quarantined frames (GUINT_TO_POINTER) */
+static uint32_t g_emit_from = 1;
+
+/* Per-protocol frame bitmaps for Upper(F) pruning. */
+static uint64_t **g_proto_bm;
+static size_t g_bm_words;
+static int g_num_protos;
+static size_t g_proto_words;
+static uint64_t *g_frame_bitset;
+
+static uint32_t g_cum_bytes;
+static frame_data g_ref_frame;
+
+static epan_t *session_epan_new(void)
+{
+	static const struct packet_provider_funcs funcs = {
+		cap_file_provider_get_frame_ts,
+		cap_file_provider_get_start_ts,
+		cap_file_provider_get_end_ts,
+		cap_file_provider_get_interface_name,
+		cap_file_provider_get_interface_description,
+		NULL,
+		cap_file_provider_get_process_id,
+		cap_file_provider_get_process_name,
+		cap_file_provider_get_process_uuid,
+		cap_file_provider_get_process_path,
+		cap_file_provider_get_process_cmdline,
+		cap_file_provider_get_process_parent_id,
+		cap_file_provider_get_process_user_id,
+		cap_file_provider_get_process_user_name,
+		cap_file_provider_get_process_start_time,
+		cap_file_provider_find_process_info,
+	};
+	return epan_new(&cf.provider, &funcs);
+}
+
+static void bm_grow(size_t frame_idx)
+{
+	if ((frame_idx >> 6) < g_bm_words) return;
+	size_t nw = g_bm_words ? g_bm_words * 2 : 1024;
+	while ((frame_idx >> 6) >= nw) nw *= 2;
+	for (int p = 0; p < g_num_protos; p++) {
+		if (g_proto_bm[p]) {
+			g_proto_bm[p] = g_renew(uint64_t, g_proto_bm[p], nw);
+			memset(g_proto_bm[p] + g_bm_words, 0, (nw - g_bm_words) * sizeof(uint64_t));
+		}
+	}
+	g_bm_words = nw;
+}
+
+static uint8_t severity_of(epan_dissect_t *edt)
+{
+	if (hf_expert_severity < 0 || edt->tree == NULL) return 0;
+	GPtrArray *a = proto_get_finfo_ptr_array(edt->tree, hf_expert_severity);
+	uint32_t best = 0;
+	if (a) {
+		for (unsigned i = 0; i < a->len; i++) {
+			field_info *fi = g_ptr_array_index(a, i);
+			uint32_t v = fvalue_get_uinteger(fi->value);
+			if (v > best) best = v;
+		}
+	}
+	return (uint8_t)((best & PI_SEVERITY_MASK) >> 20);
+}
+
+static void put_color(buf_t *b, const color_filter_t *c)
+{
+	put_u8(b, c ? 1 : 0);
+	put_u16(b, c ? c->fg_color.red : 0); put_u16(b, c ? c->fg_color.green : 0); put_u16(b, c ? c->fg_color.blue : 0);
+	put_u16(b, c ? c->bg_color.red : 0); put_u16(b, c ? c->bg_color.green : 0); put_u16(b, c ? c->bg_color.blue : 0);
+}
+
+static const char *col_text(int i)
+{
+	return i >= 0 ? cf.cinfo.columns[i].col_data : "";
+}
+
+/* Pass 1 state */
+static wtap_rec g_p1_rec;
+static epan_dissect_t *g_p1_edt;
+static bool g_pass1_done;
+
+/* Reads and dissects up to `limit` more frames. Returns false at end of file / error. */
+static bool pass1_slice(uint32_t limit)
+{
+	buf_t *b = msg_begin(PI_MSG_SLICE);
+	uint32_t first = cf.count + 1;
+	uint32_t emit_first = 0, emitted = 0;
+	size_t count_pos = 0;
+	bool more = true;
+	int err = 0;
+	char *err_info = NULL;
+	int64_t data_offset = 0;
+
+	for (uint32_t n = 0; n < limit; n++) {
+		if (!wtap_read(cf.provider.wth, &g_p1_rec, &err, &err_info, &data_offset)) {
+			more = false;
+			break;
+		}
+		uint32_t framenum = cf.count + 1;
+		size_t idx = framenum - 1;
+		bm_grow(idx);
+
+		frame_data fd;
+		frame_data_init(&fd, framenum, &g_p1_rec, data_offset, g_cum_bytes);
+		frame_data_set_before_dissect(&fd, &cf.elapsed_time, &cf.provider.ref, cf.provider.prev_dis);
+		if (cf.provider.ref == &fd) {
+			g_ref_frame = fd;
+			cf.provider.ref = &g_ref_frame;
+		}
+
+		bool quarantined = g_skip && g_hash_table_contains(g_skip, GUINT_TO_POINTER(framenum));
+		const color_filter_t *color = NULL;
+		uint8_t sev = 0;
+		memset(g_frame_bitset, 0, g_proto_words * sizeof(uint64_t));
+		if (!quarantined) {
+			breadcrumb(1, framenum);
+			color_filters_prime_edt(g_p1_edt);
+			if (hf_expert_severity >= 0) epan_dissect_prime_with_hfid(g_p1_edt, hf_expert_severity);
+			fd.need_colorize = 1;
+			packetide_dissect_run_captured(g_p1_edt, cf.cd_t, &g_p1_rec, &fd, &cf.cinfo,
+						       g_frame_bitset, g_proto_words);
+			epan_dissect_fill_in_columns(g_p1_edt, false, true);
+			color = fd.color_filter;
+			sev = severity_of(g_p1_edt);
+		}
+
+		if (framenum >= g_emit_from) {
+			if (emitted == 0) {
+				emit_first = framenum;
+				count_pos = b->len;
+				put_u32(b, emit_first);
+				put_u32(b, 0);
+			}
+			emitted++;
+			if (quarantined) {
+				put_str(b, ""); put_str(b, "");
+				put_str(b, "Quarantined");
+				char *msg = g_strdup_printf("[Worker fault quarantined on frame #%u]", framenum);
+				put_str(b, msg);
+				g_free(msg);
+			} else {
+				put_str(b, col_text(col_src));
+				put_str(b, col_text(col_dst));
+				put_str(b, col_text(col_proto));
+				put_str(b, col_text(col_info));
+			}
+			put_color(b, color);
+			put_u8(b, quarantined ? (uint8_t)(PI_ERROR >> 20) : sev);
+			put_u8(b, quarantined ? 1 : 0);
+			size_t np_pos = b->len;
+			put_u16(b, 0);
+			uint16_t np = 0;
+			for (size_t w = 0; w < g_proto_words; w++) {
+				uint64_t word = g_frame_bitset[w];
+				while (word) {
+					unsigned bit = (unsigned)ws_ctz(word);
+					int dense = (int)(w * 64 + bit);
+					if (dense < g_num_protos) {
+						put_u16(b, (uint16_t)dense);
+						np++;
+					}
+					word &= word - 1;
+				}
+			}
+			b->data[np_pos] = (uint8_t)np;
+			b->data[np_pos + 1] = (uint8_t)(np >> 8);
+		}
+
+		for (size_t w = 0; w < g_proto_words; w++) {
+			uint64_t word = g_frame_bitset[w];
+			while (word) {
+				unsigned bit = (unsigned)ws_ctz(word);
+				int dense = (int)(w * 64 + bit);
+				if (dense < g_num_protos) {
+					if (!g_proto_bm[dense]) g_proto_bm[dense] = g_new0(uint64_t, g_bm_words);
+					g_proto_bm[dense][idx >> 6] |= UINT64_C(1) << (idx & 63);
+				}
+				word &= word - 1;
+			}
+		}
+
+		frame_data_set_after_dissect(&fd, &g_cum_bytes);
+		cf.provider.prev_cap = cf.provider.prev_dis = frame_data_sequence_add(cf.provider.frames, &fd);
+		cf.count++;
+		epan_dissect_reset(g_p1_edt);
+	}
+	(void)first;
+
+	if (emitted > 0) {
+		uint8_t *p = b->data + count_pos + 4;
+		p[0] = (uint8_t)emitted; p[1] = (uint8_t)(emitted >> 8); p[2] = (uint8_t)(emitted >> 16); p[3] = (uint8_t)(emitted >> 24);
+		msg_send(b);
+	} else {
+		g_byte_array_free(b, TRUE);
+	}
+
+	if (!more && err != 0) {
+		char *m = g_strdup_printf("reading frame %u failed: %s%s%s", cf.count + 1, wtap_strerror(err),
+					  err_info ? ": " : "", err_info ? err_info : "");
+		send_error(0, m);
+		g_free(m);
+		g_free(err_info);
+	}
+	return more;
+}
+
+/* ---------- selected frame (tree + bytes) ---------- */
+
+typedef struct {
+	proto_node *node;
+	uint32_t parent;
+	bool has_children;
+} tnode_t;
+
+static struct {
+	uint32_t frame; /* 0 = none */
+	bool quarantined;
+	epan_dissect_t *edt;
+	wtap_rec rec;
+	GArray *nodes; /* tnode_t, id = index + 1 */
+} sel;
+
+static void flatten(proto_node *parent_node, uint32_t parent_id)
+{
+	for (proto_node *n = parent_node->first_child; n != NULL; n = n->next) {
+		field_info *fi = PNODE_FINFO(n);
+		if (fi == NULL) continue;
+		if (proto_item_is_hidden(n) && !prefs.display_hidden_proto_items) continue;
+		tnode_t t = { n, parent_id, false };
+		g_array_append_val(sel.nodes, t);
+		uint32_t id = sel.nodes->len;
+		if (parent_id) g_array_index(sel.nodes, tnode_t, parent_id - 1).has_children = true;
+		flatten(n, id);
+	}
+}
+
+static void sel_clear(void)
+{
+	if (sel.edt) { epan_dissect_free(sel.edt); sel.edt = NULL; }
+	if (sel.nodes) { g_array_free(sel.nodes, TRUE); sel.nodes = NULL; }
+	sel.frame = 0;
+}
+
+/* Dissects `frame` with a visible tree (visited state). Returns an error message or NULL. */
+static char *sel_load(uint32_t frame)
+{
+	if (sel.frame == frame) return NULL;
+	sel_clear();
+	frame_data *fd = frame_data_sequence_find(cf.provider.frames, frame);
+	if (fd == NULL) return g_strdup_printf("frame %u is not dissected yet", frame);
+	sel.frame = frame;
+	sel.nodes = g_array_new(FALSE, FALSE, sizeof(tnode_t));
+	sel.quarantined = g_skip && g_hash_table_contains(g_skip, GUINT_TO_POINTER(frame));
+	if (sel.quarantined) return NULL;
+	int err = 0;
+	char *err_info = NULL;
+	if (!wtap_seek_read(cf.provider.wth, fd->file_off, &sel.rec, &err, &err_info)) {
+		char *m = g_strdup_printf("reading frame %u failed: %s", frame, wtap_strerror(err));
+		g_free(err_info);
+		sel.frame = 0;
+		return m;
+	}
+	breadcrumb(2, frame);
+	sel.edt = epan_dissect_new(cf.epan, true, true);
+	epan_dissect_run(sel.edt, cf.cd_t, &sel.rec, fd, NULL);
+	breadcrumb(0, 0);
+	if (sel.edt->tree) flatten((proto_node *)sel.edt->tree, 0);
+	return NULL;
+}
+
+static void serve_tree(const request_t *r)
+{
+	char *e = sel_load(r->frame);
+	if (e) { send_error(r->req, e); g_free(e); return; }
+	buf_t *b = msg_begin(PI_MSG_TREE);
+	put_u32(b, r->req);
+	put_u32(b, r->frame);
+	put_u32(b, r->node);
+	size_t n_pos = b->len;
+	put_u32(b, 0);
+	uint32_t n = 0;
+	if (sel.quarantined) {
+		if (r->node == 0) {
+			put_u32(b, 1); put_u8(b, 0); put_u8(b, (uint8_t)((PI_ERROR >> 20) << 4));
+			char *m = g_strdup_printf("[Dissecting frame %u crashed the dissection engine; it was skipped]", r->frame);
+			put_str(b, m); g_free(m);
+			put_str(b, "_ws.quarantined");
+			put_u16(b, (uint16_t)-1); put_u32(b, 0); put_u32(b, 0);
+			n = 1;
+		}
+	} else {
+		char label[ITEM_LABEL_LENGTH];
+		for (unsigned i = 0; i < sel.nodes->len; i++) {
+			tnode_t *t = &g_array_index(sel.nodes, tnode_t, i);
+			if (t->parent != r->node) continue;
+			field_info *fi = PNODE_FINFO(t->node);
+			const char *lp;
+			if (fi->rep) {
+				lp = fi->rep->representation;
+			} else {
+				proto_item_fill_label(fi, label, NULL);
+				lp = label;
+			}
+			char *gen = NULL;
+			if (proto_item_is_generated(t->node)) lp = gen = g_strconcat("[", lp, "]", NULL);
+			uint8_t flags = (proto_item_is_generated(t->node) ? 1 : 0) | (proto_item_is_hidden(t->node) ? 2 : 0);
+			flags |= (uint8_t)(((FI_GET_FLAG(fi, PI_SEVERITY_MASK)) >> 20) << 4);
+			put_u32(b, i + 1);
+			put_u8(b, t->has_children ? 1 : 0);
+			put_u8(b, flags);
+			put_str(b, lp);
+			put_str(b, fi->hfinfo ? fi->hfinfo->abbrev : "");
+			int32_t ds = fi->ds_tvb ? get_data_source_index_by_tvb(&sel.edt->pi, fi->ds_tvb) : -1;
+			put_u16(b, (uint16_t)(int16_t)ds);
+			put_u32(b, (uint32_t)fi->start);
+			put_u32(b, (uint32_t)fi->length);
+			g_free(gen);
+			n++;
+		}
+	}
+	b->data[n_pos] = (uint8_t)n; b->data[n_pos + 1] = (uint8_t)(n >> 8);
+	b->data[n_pos + 2] = (uint8_t)(n >> 16); b->data[n_pos + 3] = (uint8_t)(n >> 24);
+	msg_send(b);
+}
+
+static void serve_bytes(const request_t *r)
+{
+	char *e = sel_load(r->frame);
+	if (e) { send_error(r->req, e); g_free(e); return; }
+	buf_t *b = msg_begin(PI_MSG_BYTES);
+	put_u32(b, r->req);
+	put_u32(b, r->frame);
+	if (sel.quarantined || sel.edt == NULL) {
+		put_u16(b, 0);
+		msg_send(b);
+		return;
+	}
+	unsigned n = g_slist_length(sel.edt->pi.data_src);
+	put_u16(b, (uint16_t)n);
+	for (GSList *it = sel.edt->pi.data_src; it; it = it->next) {
+		struct data_source *src = it->data;
+		tvbuff_t *tvb = get_data_source_tvb(src);
+		const char *name = get_data_source_name(src);
+		put_str(b, name);
+		unsigned len = tvb_captured_length(tvb);
+		put_bytes(b, len ? tvb_get_ptr(tvb, 0, len) : NULL, len);
+	}
+	msg_send(b);
+}
+
+/* ---------- filters ---------- */
+
+static void serve_check(const request_t *r)
+{
+	dfilter_t *df = NULL;
+	df_error_t *err = NULL;
+	buf_t *b = msg_begin(PI_MSG_FILTER_CHECK);
+	put_u32(b, r->req);
+	if (dfilter_compile(r->expr, &df, &err)) {
+		put_u8(b, 1);
+		put_str(b, "");
+		put_u32(b, (uint32_t)-1);
+		put_u32(b, 0);
+		const char *warn = NULL;
+		GSList *w = df ? dfilter_get_warnings(df) : NULL;
+		if (w) warn = w->data;
+		put_str(b, warn);
+	} else {
+		put_u8(b, 0);
+		put_str(b, err && err->msg ? err->msg : "invalid filter");
+		put_u32(b, err ? (uint32_t)(int32_t)err->loc.col_start : (uint32_t)-1);
+		put_u32(b, err ? (uint32_t)err->loc.col_len : 0);
+		put_str(b, "");
+	}
+	msg_send(b);
+	if (df) dfilter_free(df);
+	df_error_free(&err);
+}
+
+static void serve_fields(const request_t *r)
+{
+	buf_t *b = msg_begin(PI_MSG_FIELDS);
+	put_u32(b, r->req);
+	size_t n_pos = b->len;
+	put_u32(b, 0);
+	uint32_t n = 0;
+	void *pc = NULL;
+	for (int i = proto_get_first_protocol(&pc); i != -1; i = proto_get_next_protocol(&pc)) {
+		if (!proto_is_protocol_enabled(find_protocol_by_id(i))) continue;
+		put_u8(b, 0);
+		put_str(b, proto_get_protocol_filter_name(i));
+		put_str(b, proto_get_protocol_long_name(find_protocol_by_id(i)));
+		put_str(b, "Protocol");
+		n++;
+		void *fc = NULL;
+		for (header_field_info *hf = proto_get_first_protocol_field(i, &fc); hf; hf = proto_get_next_protocol_field(i, &fc)) {
+			if (hf->same_name_prev_id != -1) continue;
+			put_u8(b, 1);
+			put_str(b, hf->abbrev);
+			put_str(b, hf->name);
+			put_str(b, ftype_name(hf->type));
+			n++;
+		}
+	}
+	b->data[n_pos] = (uint8_t)n; b->data[n_pos + 1] = (uint8_t)(n >> 8);
+	b->data[n_pos + 2] = (uint8_t)(n >> 16); b->data[n_pos + 3] = (uint8_t)(n >> 24);
+	msg_send(b);
+}
+
+static void filter_flush(uint32_t req, GArray *matches)
+{
+	if (matches->len == 0) return;
+	buf_t *b = msg_begin(PI_MSG_FILTER_MATCHES);
+	put_u32(b, req);
+	put_u32(b, matches->len);
+	for (unsigned i = 0; i < matches->len; i++) put_u32(b, g_array_index(matches, uint32_t, i));
+	msg_send(b);
+	g_array_set_size(matches, 0);
+}
+
+static void filter_done(uint32_t req, uint32_t scanned_to, uint32_t matched, bool cancelled, const char *error)
+{
+	buf_t *b = msg_begin(PI_MSG_FILTER_DONE);
+	put_u32(b, req);
+	put_u32(b, scanned_to);
+	put_u32(b, matched);
+	put_u8(b, cancelled ? 1 : 0);
+	put_str(b, error);
+	msg_send(b);
+}
+
+/*
+ * Mirrors tshark -2 -Y: frames are visited in order; only frames that pass update
+ * prev_dis / cum_bytes. Frames outside Upper(F) cannot match and are not dissected.
+ */
+static void serve_apply(const request_t *r)
+{
+	dfilter_t *df = NULL;
+	df_error_t *derr = NULL;
+	if (!dfilter_compile(r->expr, &df, &derr)) {
+		filter_done(r->req, 0, 0, false, derr && derr->msg ? derr->msg : "invalid filter");
+		df_error_free(&derr);
+		return;
+	}
+	uint32_t total = cf.count;
+	uint32_t from = r->frame ? r->frame : 1;
+	GArray *matches = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+	uint32_t matched = 0;
+
+	if (df == NULL) { /* empty filter: everything matches */
+		for (uint32_t f = from; f <= total; f++) {
+			g_array_append_val(matches, f);
+			matched++;
+			if (matches->len >= 65536) filter_flush(r->req, matches);
+		}
+		filter_flush(r->req, matches);
+		filter_done(r->req, total, matched, false, "");
+		g_array_free(matches, TRUE);
+		return;
+	}
+
+	size_t words = total ? (total + 63) / 64 : 1;
+	uint64_t *upper = g_new0(uint64_t, words);
+	const packetide_upper_spec_t *spec = dfilter_get_upper_spec(df);
+	if (total) packetide_upper_eval_bitmaps(spec, g_proto_bm, total, upper);
+
+	bool need_cols = dfilter_requires_columns(df);
+	wtap_rec rec;
+	wtap_rec_init(&rec, DEFAULT_INIT_BUFFER_SIZE_2048);
+	epan_dissect_t *edt = epan_dissect_new(cf.epan, true, false);
+
+	frame_data ref_frame;
+	const frame_data *ref = NULL;
+	for (uint32_t fn = 1; fn <= total; fn++) {
+		frame_data *f0 = frame_data_sequence_find(cf.provider.frames, fn);
+		if (f0 && f0->has_ts) { ref_frame = *f0; ref = &ref_frame; break; }
+	}
+	nstime_t elapsed = NSTIME_INIT_ZERO;
+	frame_data *prev_dis = NULL;
+	uint32_t cum = 0;
+	bool cancelled = false;
+	char *error = NULL;
+	uint32_t scanned_to = from - 1;
+
+	for (uint32_t fn = from; fn <= total; fn++) {
+		size_t idx = fn - 1;
+		if (((fn - from) & 255) == 0 && (uint32_t)g_atomic_int_get(&g_cancel_req) == r->req) {
+			cancelled = true;
+			break;
+		}
+		scanned_to = fn;
+		if (!((upper[idx >> 6] >> (idx & 63)) & 1)) continue;
+		if (g_skip && g_hash_table_contains(g_skip, GUINT_TO_POINTER(fn))) continue;
+		frame_data *fd = frame_data_sequence_find(cf.provider.frames, fn);
+		if (!fd) continue;
+		int err = 0;
+		char *err_info = NULL;
+		if (!wtap_seek_read(cf.provider.wth, fd->file_off, &rec, &err, &err_info)) {
+			error = g_strdup_printf("reading frame %u failed: %s", fn, wtap_strerror(err));
+			g_free(err_info);
+			break;
+		}
+		breadcrumb(3, fn);
+		cf.provider.prev_cap = fn > 1 ? frame_data_sequence_find(cf.provider.frames, fn - 1) : NULL;
+		epan_dissect_prime_with_dfilter(edt, df);
+		frame_data_set_before_dissect(fd, &elapsed, &ref, prev_dis);
+		if (ref == fd) { ref_frame = *fd; ref = &ref_frame; }
+		epan_dissect_run(edt, cf.cd_t, &rec, fd, need_cols ? &cf.cinfo : NULL);
+		if (dfilter_apply_edt(df, edt)) {
+			frame_data_set_after_dissect(fd, &cum);
+			prev_dis = fd;
+			g_array_append_val(matches, fn);
+			matched++;
+			if (matches->len >= FILTER_FLUSH_FRAMES) filter_flush(r->req, matches);
+		}
+		epan_dissect_reset(edt);
+	}
+	breadcrumb(0, 0);
+	filter_flush(r->req, matches);
+	filter_done(r->req, scanned_to, matched, cancelled, error ? error : "");
+	g_free(error);
+	epan_dissect_free(edt);
+	wtap_rec_cleanup(&rec);
+	g_free(upper);
+	g_array_free(matches, TRUE);
+	dfilter_free(df);
+	/* The selected frame's tree was built before these frames were re-run; keep it. */
+}
+
+/* ---------- main ---------- */
+
+static void serve_cmdarg_err(const char *fmt, va_list ap)
+{
+	fprintf(stderr, "packetide-worker: ");
+	vfprintf(stderr, fmt, ap);
+	fprintf(stderr, "\n");
+}
+
+static void serve_cmdarg_err_cont(const char *fmt, va_list ap)
+{
+	vfprintf(stderr, fmt, ap);
+	fprintf(stderr, "\n");
+}
+
+static void send_hello(void)
+{
+	buf_t *b = msg_begin(PI_MSG_HELLO);
+	put_u32(b, PACKETIDE_IPC_VERSION);
+	char *abi = g_strdup_printf("wireshark-%s;protos=%d;ipc=%u", epan_get_version(), g_num_protos, PACKETIDE_IPC_VERSION);
+	put_str(b, abi);
+	g_free(abi);
+	put_u32(b, (uint32_t)g_num_protos);
+	for (int i = 0; i < g_num_protos; i++) put_str(b, packetide_dense_to_proto_name(i));
+	msg_send(b);
+}
+
+/* Requests for frames Pass 1 hasn't reached yet wait here. */
+static GQueue g_pending = G_QUEUE_INIT;
+
+static bool handle(request_t *r, uint32_t *available)
+{
+	switch (r->type) {
+	case PI_REQ_ADVANCE:
+		*available = r->frame;
+		break;
+	case PI_REQ_TREE:
+	case PI_REQ_BYTES:
+		if (r->frame == 0 || r->frame > cf.count) {
+			if (g_pass1_done || r->frame == 0) {
+				send_error(r->req, "no such frame");
+			} else {
+				g_queue_push_tail(&g_pending, r);
+				return true; /* keep */
+			}
+		} else if (r->type == PI_REQ_TREE) {
+			serve_tree(r);
+		} else {
+			serve_bytes(r);
+		}
+		break;
+	case PI_REQ_CHECK_FILTER: serve_check(r); break;
+	case PI_REQ_FIELDS: serve_fields(r); break;
+	case PI_REQ_APPLY_FILTER: serve_apply(r); break;
+	case PI_REQ_CANCEL: break; /* handled by the reader thread */
+	case PI_REQ_QUIT: return false;
+	}
+	request_free(r);
+	return true;
+}
+
+static void serve_pending(uint32_t *available)
+{
+	unsigned n = g_queue_get_length(&g_pending);
+	for (unsigned i = 0; i < n; i++) {
+		request_t *r = g_queue_pop_head(&g_pending);
+		if (r->frame <= cf.count || g_pass1_done) {
+			handle(r, available);
+		} else {
+			g_queue_push_tail(&g_pending, r);
+		}
+	}
+}
+
+int packetide_serve_main(int argc, char *argv[]);
+
+int
+packetide_serve_main(int argc, char *argv[])
+{
+	const char *pcap_path = NULL;
+	const char *crumb_path = NULL;
+	GSList *prefs_o = NULL;
+	g_skip = g_hash_table_new(g_direct_hash, g_direct_equal);
+
+	for (int i = 2; i < argc; i++) {
+		if (strcmp(argv[i], "--breadcrumb") == 0 && i + 1 < argc) {
+			crumb_path = argv[++i];
+		} else if (strcmp(argv[i], "--skip") == 0 && i + 1 < argc) {
+			uint32_t f;
+			if (ws_strtou32(argv[++i], NULL, &f)) g_hash_table_add(g_skip, GUINT_TO_POINTER(f));
+		} else if (strcmp(argv[i], "--emit-from") == 0 && i + 1 < argc) {
+			if (!ws_strtou32(argv[++i], NULL, &g_emit_from) || g_emit_from == 0) g_emit_from = 1;
+		} else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
+			prefs_o = g_slist_append(prefs_o, argv[++i]);
+		} else if (pcap_path == NULL && argv[i][0] != '-') {
+			pcap_path = argv[i];
+		} else {
+			fprintf(stderr, "packetide-worker --serve: unknown argument %s\n", argv[i]);
+			return WS_EXIT_INVALID_OPTION;
+		}
+	}
+	if (pcap_path == NULL) {
+		fprintf(stderr, "usage: packetide-worker --serve <capture> [--breadcrumb <file>] [--skip N]... [--emit-from N] [-o pref:value]...\n");
+		return WS_EXIT_INVALID_OPTION;
+	}
+	const char *crash = g_getenv("PACKETIDE_TEST_CRASH_FRAME");
+	if (crash) ws_strtou32(crash, NULL, &g_test_crash_frame);
+
+	/* Keep the protocol stream clean: stdout becomes a private fd, fd 1 -> stderr. */
+#ifdef _WIN32
+	_setmode(_fileno(stdin), _O_BINARY);
+	int proto_fd = _dup(_fileno(stdout));
+	_dup2(_fileno(stderr), _fileno(stdout));
+	_setmode(proto_fd, _O_BINARY);
+	g_out = _fdopen(proto_fd, "wb");
+#else
+	int proto_fd = dup(STDOUT_FILENO);
+	dup2(STDERR_FILENO, STDOUT_FILENO);
+	g_out = fdopen(proto_fd, "wb");
+	signal(SIGPIPE, SIG_IGN);
+#endif
+	if (g_out == NULL) return WS_EXIT_INIT_FAILED;
+	setvbuf(g_out, NULL, _IOFBF, 1 << 20);
+	if (crumb_path) breadcrumb_open(crumb_path);
+
+	setlocale(LC_ALL, "");
+	g_set_prgname("packetide-worker");
+	ws_tzset();
+	cmdarg_err_init(serve_cmdarg_err, serve_cmdarg_err_cont);
+	ws_log_init(vcmdarg_err, "Packetide Worker");
+	init_process_policies();
+	relinquish_special_privs_perm();
+
+	char *cfg_err = configuration_init(argv[0], "wireshark");
+	if (cfg_err) { fprintf(stderr, "configuration_init: %s\n", cfg_err); g_free(cfg_err); }
+	ws_init_version_info("PacketideWorker", application_flavor_name_proper(),
+			     application_get_vcs_version_info, NULL, NULL);
+	char *sock_err = ws_init_sockets();
+	if (sock_err) { fprintf(stderr, "ws_init_sockets: %s\n", sock_err); g_free(sock_err); return WS_EXIT_INIT_FAILED; }
+
+	timestamp_set_type(TS_RELATIVE);
+	timestamp_set_seconds_type(TS_SECONDS_DEFAULT);
+
+	const struct file_extension_info *exts = NULL;
+	unsigned n_exts = 0;
+	application_file_extensions(&exts, &n_exts);
+	wtap_init(true, application_configuration_environment_prefix(), exts, n_exts);
+
+	epan_app_data_t app_data;
+	memset(&app_data, 0, sizeof(app_data));
+	app_data.env_var_prefix = application_configuration_environment_prefix();
+	app_data.col_fmt = application_columns();
+	app_data.num_cols = application_num_columns();
+	app_data.register_func = register_all_protocols;
+	app_data.handoff_func = register_all_protocol_handoffs;
+	if (!epan_init(NULL, NULL, true, &app_data)) { fprintf(stderr, "epan_init failed\n"); return WS_EXIT_INIT_FAILED; }
+
+	e_prefs *prefs_p = epan_load_settings();
+	for (GSList *it = prefs_o; it; it = it->next) {
+		char *errmsg = NULL;
+		if (prefs_set_pref((char *)it->data, &errmsg) != PREFS_SET_OK) {
+			fprintf(stderr, "invalid -o %s%s%s\n", (char *)it->data, errmsg ? ": " : "", errmsg ? errmsg : "");
+			g_free(errmsg);
+			return WS_EXIT_INVALID_OPTION;
+		}
+	}
+	prefs_apply_all();
+
+	char *cerr = NULL;
+	if (!color_filters_init(&cerr, NULL, application_configuration_environment_prefix())) {
+		fprintf(stderr, "coloring rules: %s\n", cerr ? cerr : "unavailable");
+		g_free(cerr);
+	}
+	if (!color_filters_used()) fprintf(stderr, "packetide-worker: no coloring rules loaded\n");
+
+	packetide_hook_init();
+	g_num_protos = packetide_num_protos();
+	g_proto_words = packetide_bitset_words();
+	g_frame_bitset = g_new0(uint64_t, g_proto_words ? g_proto_words : 1);
+	g_proto_bm = g_new0(uint64_t *, g_num_protos > 0 ? g_num_protos : 1);
+	hf_expert_severity = proto_registrar_get_id_byname("_ws.expert.severity");
+
+	cap_file_init(&cf);
+	build_column_format_array(&cf.cinfo, prefs_p->num_cols, true);
+	for (unsigned i = 0; i < cf.cinfo.num_cols; i++) {
+		switch (cf.cinfo.columns[i].col_fmt) {
+		case COL_DEF_SRC: if (col_src < 0) col_src = (int)i; break;
+		case COL_DEF_DST: if (col_dst < 0) col_dst = (int)i; break;
+		case COL_PROTOCOL: if (col_proto < 0) col_proto = (int)i; break;
+		case COL_INFO: if (col_info < 0) col_info = (int)i; break;
+		default: break;
+		}
+	}
+
+	int err = 0;
+	char *err_info = NULL;
+	wtap *wth = wtap_open_offline(pcap_path, WTAP_TYPE_AUTO, &err, &err_info, true,
+				      application_configuration_environment_prefix());
+	send_hello();
+	if (wth == NULL) {
+		char *m = g_strdup_printf("can't open %s: %s%s%s", pcap_path, wtap_strerror(err),
+					  err_info ? ": " : "", err_info ? err_info : "");
+		send_error(0, m);
+		g_free(m);
+		g_free(err_info);
+		return WS_EXIT_INVALID_FILE;
+	}
+	cf.provider.wth = wth;
+	cf.filename = g_strdup(pcap_path);
+	cf.cd_t = wtap_file_type_subtype(wth);
+	cf.open_type = WTAP_TYPE_AUTO;
+	cf.snap = wtap_snapshot_length(wth);
+	cf.count = 0;
+	nstime_set_zero(&cf.elapsed_time);
+	cf.provider.frames = new_frame_data_sequence();
+	cf.epan = session_epan_new();
+
+	wtap_rec_init(&g_p1_rec, DEFAULT_INIT_BUFFER_SIZE_2048);
+	wtap_rec_init(&sel.rec, DEFAULT_INIT_BUFFER_SIZE_2048);
+	g_p1_edt = epan_dissect_new(cf.epan, true, false);
+
+	g_requests = g_async_queue_new();
+	g_thread_new("requests", reader_thread, NULL);
+
+	uint32_t available = 0;
+	bool running = true;
+	while (running) {
+		/* Answer everything that's waiting before the next slice. */
+		request_t *r;
+		while (running && (r = g_async_queue_try_pop(g_requests)) != NULL) running = handle(r, &available);
+		if (!running) break;
+
+		if (!g_pass1_done && cf.count < available) {
+			uint32_t want = available - cf.count;
+			if (want > SLICE_FRAMES) want = SLICE_FRAMES;
+			/* A live file grows: forget an earlier end-of-file before reading on. */
+			wtap_cleareof(wth);
+			bool more = pass1_slice(want);
+			if (!more && available == UINT32_MAX) {
+				g_pass1_done = true;
+				epan_dissect_free(g_p1_edt);
+				g_p1_edt = NULL;
+				postseq_cleanup_all_protocols();
+				cf.provider.prev_dis = NULL;
+				cf.provider.prev_cap = NULL;
+				buf_t *b = msg_begin(PI_MSG_PASS1_DONE);
+				put_u32(b, cf.count);
+				msg_send(b);
+			} else if (!more) {
+				/* Live: the app said more frames exist but they aren't readable yet. */
+				g_usleep(20000);
+			}
+			serve_pending(&available);
+			continue;
+		}
+		r = g_async_queue_pop(g_requests);
+		running = handle(r, &available);
+	}
+
+	sel_clear();
+	if (g_p1_edt) epan_dissect_free(g_p1_edt);
+	wtap_rec_cleanup(&g_p1_rec);
+	wtap_rec_cleanup(&sel.rec);
+	free_frame_data_sequence(cf.provider.frames);
+	wtap_close(wth);
+	epan_free(cf.epan);
+	col_cleanup(&cf.cinfo);
+	packetide_hook_cleanup();
+	epan_cleanup();
+	wtap_cleanup();
+	free_progdirs();
+	ws_cleanup_sockets();
+	fflush(g_out);
+	return 0;
+}

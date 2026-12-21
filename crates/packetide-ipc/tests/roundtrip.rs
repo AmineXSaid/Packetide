@@ -1,0 +1,159 @@
+use packetide_ipc::*;
+
+#[test]
+fn every_request_and_message_round_trips() {
+    let reqs = vec![
+        Request::Advance(u32::MAX),
+        Request::Tree {
+            req: 1,
+            frame: 7,
+            file_off: 1 << 40,
+            parent: 3,
+        },
+        Request::Bytes {
+            req: 2,
+            frame: 7,
+            file_off: 99,
+        },
+        Request::CheckFilter {
+            req: 3,
+            expr: "tcp.port == 443 && ip".into(),
+        },
+        Request::Fields { req: 4 },
+        Request::ApplyFilter {
+            req: 5,
+            from: 10,
+            expr: "dns".into(),
+        },
+        Request::Cancel { req: 5 },
+        Request::Quit,
+    ];
+    let mut wire = Vec::new();
+    for r in &reqs {
+        wire.extend(r.encode());
+    }
+    let mut cur = wire.as_slice();
+    for r in &reqs {
+        assert_eq!(Request::read_from(&mut cur).unwrap().as_ref(), Some(r));
+    }
+    assert_eq!(Request::read_from(&mut cur).unwrap(), None);
+
+    let msgs = vec![
+        Message::Hello {
+            ipc_version: IPC_VERSION,
+            abi: "x".into(),
+            protos: vec!["eth".into(), "ip".into()],
+        },
+        Message::Slice {
+            first: 4097,
+            rows: vec![
+                Row {
+                    src: "10.0.0.1".into(),
+                    dst: "10.0.0.2".into(),
+                    protocol: "DNS".into(),
+                    info: "Standard query 0x1 A example.com".into(),
+                    color: Some(Color {
+                        fg: [1, 2, 3],
+                        bg: [4, 5, 6],
+                    }),
+                    severity: 6,
+                    quarantined: false,
+                    protos: vec![0, 1, 300],
+                },
+                Row {
+                    quarantined: true,
+                    ..Default::default()
+                },
+            ],
+        },
+        Message::Pass1Done { frames: 12 },
+        Message::Tree {
+            req: 1,
+            frame: 7,
+            parent: 0,
+            nodes: vec![Node {
+                id: 1,
+                has_children: true,
+                generated: true,
+                hidden: false,
+                severity: 8,
+                label: "Frame 7".into(),
+                abbrev: "frame".into(),
+                data_source: -1,
+                start: 0,
+                len: 60,
+            }],
+        },
+        Message::Bytes {
+            req: 2,
+            frame: 7,
+            sources: vec![DataSource {
+                name: "Frame".into(),
+                data: vec![1, 2, 3],
+            }],
+        },
+        Message::FilterCheck {
+            req: 3,
+            ok: false,
+            message: "bad".into(),
+            loc: Some((4, 2)),
+            warning: String::new(),
+        },
+        Message::FilterCheck {
+            req: 3,
+            ok: true,
+            message: String::new(),
+            loc: None,
+            warning: "deprecated".into(),
+        },
+        Message::Fields {
+            req: 4,
+            fields: vec![Field {
+                kind: FieldKind::Field,
+                abbrev: "ip.src".into(),
+                name: "Source".into(),
+                type_name: "FT_IPv4".into(),
+            }],
+        },
+        Message::FilterMatches {
+            req: 5,
+            frames: vec![1, 5, 9],
+        },
+        Message::FilterDone {
+            req: 5,
+            scanned_to: 12,
+            matched: 3,
+            cancelled: false,
+            error: String::new(),
+        },
+        Message::Error {
+            req: 0,
+            message: "boom".into(),
+        },
+    ];
+    let mut wire = Vec::new();
+    for m in &msgs {
+        wire.extend(m.encode());
+    }
+    let mut cur = wire.as_slice();
+    for m in &msgs {
+        assert_eq!(Message::read_from(&mut cur).unwrap().as_ref(), Some(m));
+    }
+    assert_eq!(Message::read_from(&mut cur).unwrap(), None);
+}
+
+#[test]
+fn hostile_lengths_are_rejected_not_allocated() {
+    // A slice claiming 2^32-1 rows in a 9-byte body.
+    let mut w = vec![0u8; 0];
+    w.extend(9u32.to_le_bytes());
+    w.push(0x82);
+    w.extend(1u32.to_le_bytes());
+    w.extend(u32::MAX.to_le_bytes());
+    assert!(Message::read_from(&mut w.as_slice()).is_err());
+    // Truncated body.
+    let mut w = Vec::new();
+    w.extend(100u32.to_le_bytes());
+    w.push(0x83);
+    assert!(Message::read_from(&mut w.as_slice()).is_err());
+}

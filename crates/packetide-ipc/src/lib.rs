@@ -1,0 +1,685 @@
+//! Wire protocol between the app and `packetide-worker --serve`.
+//!
+//! Mirrors `worker/packetide-worker/src/packetide_ipc.h`; bump [`IPC_VERSION`] on both
+//! sides for any change. Framing: `u32 len` (bytes that follow), `u8 type`, body.
+//! Integers are little-endian; strings are `u32 len` + UTF-8.
+
+use std::io::{self, Read, Write};
+
+pub const IPC_VERSION: u32 = 1;
+/// Largest message either side accepts (a Fields reply is ~15 MB).
+pub const MAX_MESSAGE: u32 = 256 << 20;
+
+/// Breadcrumb shared-memory file: 64 bytes, `u32 magic, u32 phase, u32 frame, u32 pid`.
+pub const BREADCRUMB_SIZE: usize = 64;
+pub const BREADCRUMB_MAGIC: u32 = 0x5049_4243;
+
+mod tag {
+    pub const ADVANCE: u8 = 0x01;
+    pub const TREE: u8 = 0x02;
+    pub const BYTES: u8 = 0x03;
+    pub const CHECK_FILTER: u8 = 0x04;
+    pub const FIELDS: u8 = 0x05;
+    pub const APPLY_FILTER: u8 = 0x06;
+    pub const CANCEL: u8 = 0x07;
+    pub const QUIT: u8 = 0x08;
+
+    pub const HELLO: u8 = 0x81;
+    pub const SLICE: u8 = 0x82;
+    pub const PASS1_DONE: u8 = 0x83;
+    pub const TREE_REPLY: u8 = 0x84;
+    pub const BYTES_REPLY: u8 = 0x85;
+    pub const FILTER_CHECK: u8 = 0x86;
+    pub const FIELDS_REPLY: u8 = 0x87;
+    pub const FILTER_MATCHES: u8 = 0x88;
+    pub const FILTER_DONE: u8 = 0x89;
+    pub const ERROR: u8 = 0x8A;
+}
+
+/// Frame numbers are 1-based, as in Wireshark.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Request {
+    /// Pass 1 may read up to this many frames (`u32::MAX`: to the end of the file).
+    Advance(u32),
+    /// Children of `parent` (0 = the root protocols) in `frame`'s tree.
+    Tree {
+        req: u32,
+        frame: u32,
+        file_off: u64,
+        parent: u32,
+    },
+    Bytes {
+        req: u32,
+        frame: u32,
+        file_off: u64,
+    },
+    CheckFilter {
+        req: u32,
+        expr: String,
+    },
+    Fields {
+        req: u32,
+    },
+    ApplyFilter {
+        req: u32,
+        from: u32,
+        expr: String,
+    },
+    Cancel {
+        req: u32,
+    },
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Color {
+    pub fg: [u16; 3],
+    pub bg: [u16; 3],
+}
+
+/// One packet-list row from Pass 1.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Row {
+    pub src: String,
+    pub dst: String,
+    pub protocol: String,
+    pub info: String,
+    pub color: Option<Color>,
+    /// Highest expert severity, `PI_SEVERITY >> 20` (0 none, 1 comment, 2 chat, 4 note, 6 warn, 8 error).
+    pub severity: u8,
+    pub quarantined: bool,
+    /// Dense protocol ids present in the frame (index into [`Message::Hello::protos`]).
+    pub protos: Vec<u16>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Node {
+    pub id: u32,
+    pub has_children: bool,
+    pub generated: bool,
+    pub hidden: bool,
+    pub severity: u8,
+    pub label: String,
+    pub abbrev: String,
+    /// Index into the frame's data sources (see [`Message::Bytes`]); -1 if none.
+    pub data_source: i16,
+    pub start: u32,
+    pub len: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DataSource {
+    pub name: String,
+    pub data: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    Protocol,
+    Field,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Field {
+    pub kind: FieldKind,
+    pub abbrev: String,
+    pub name: String,
+    pub type_name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Message {
+    Hello {
+        ipc_version: u32,
+        abi: String,
+        protos: Vec<String>,
+    },
+    Slice {
+        first: u32,
+        rows: Vec<Row>,
+    },
+    Pass1Done {
+        frames: u32,
+    },
+    Tree {
+        req: u32,
+        frame: u32,
+        parent: u32,
+        nodes: Vec<Node>,
+    },
+    Bytes {
+        req: u32,
+        frame: u32,
+        sources: Vec<DataSource>,
+    },
+    FilterCheck {
+        req: u32,
+        ok: bool,
+        message: String,
+        loc: Option<(u32, u32)>,
+        warning: String,
+    },
+    Fields {
+        req: u32,
+        fields: Vec<Field>,
+    },
+    FilterMatches {
+        req: u32,
+        frames: Vec<u32>,
+    },
+    FilterDone {
+        req: u32,
+        scanned_to: u32,
+        matched: u32,
+        cancelled: bool,
+        error: String,
+    },
+    /// `req` 0 means the error is about Pass 1 / the session itself.
+    Error {
+        req: u32,
+        message: String,
+    },
+}
+
+// ---------- encoding ----------
+
+struct W(Vec<u8>);
+
+impl W {
+    fn new(tag: u8) -> Self {
+        let mut v = Vec::with_capacity(64);
+        v.extend_from_slice(&[0, 0, 0, 0, tag]);
+        W(v)
+    }
+    fn u8(&mut self, v: u8) -> &mut Self {
+        self.0.push(v);
+        self
+    }
+    fn u16(&mut self, v: u16) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn u64(&mut self, v: u64) -> &mut Self {
+        self.0.extend_from_slice(&v.to_le_bytes());
+        self
+    }
+    fn bytes(&mut self, b: &[u8]) -> &mut Self {
+        self.u32(b.len() as u32);
+        self.0.extend_from_slice(b);
+        self
+    }
+    fn str(&mut self, s: &str) -> &mut Self {
+        self.bytes(s.as_bytes())
+    }
+    fn finish(mut self) -> Vec<u8> {
+        let len = (self.0.len() - 4) as u32;
+        self.0[..4].copy_from_slice(&len.to_le_bytes());
+        self.0
+    }
+}
+
+impl Request {
+    pub fn encode(&self) -> Vec<u8> {
+        let w = match self {
+            Request::Advance(n) => {
+                let mut w = W::new(tag::ADVANCE);
+                w.u32(*n);
+                w
+            }
+            Request::Tree {
+                req,
+                frame,
+                file_off,
+                parent,
+            } => {
+                let mut w = W::new(tag::TREE);
+                w.u32(*req).u32(*frame).u64(*file_off).u32(*parent);
+                w
+            }
+            Request::Bytes {
+                req,
+                frame,
+                file_off,
+            } => {
+                let mut w = W::new(tag::BYTES);
+                w.u32(*req).u32(*frame).u64(*file_off);
+                w
+            }
+            Request::CheckFilter { req, expr } => {
+                let mut w = W::new(tag::CHECK_FILTER);
+                w.u32(*req).str(expr);
+                w
+            }
+            Request::Fields { req } => {
+                let mut w = W::new(tag::FIELDS);
+                w.u32(*req);
+                w
+            }
+            Request::ApplyFilter { req, from, expr } => {
+                let mut w = W::new(tag::APPLY_FILTER);
+                w.u32(*req).u32(*from).str(expr);
+                w
+            }
+            Request::Cancel { req } => {
+                let mut w = W::new(tag::CANCEL);
+                w.u32(*req);
+                w
+            }
+            Request::Quit => W::new(tag::QUIT),
+        };
+        w.finish()
+    }
+
+    pub fn write_to(&self, w: &mut impl Write) -> io::Result<()> {
+        w.write_all(&self.encode())?;
+        w.flush()
+    }
+
+    /// Reads one request (used by test doubles of the worker). `Ok(None)` at clean EOF.
+    pub fn read_from(r: &mut impl Read) -> io::Result<Option<Self>> {
+        let Some((tag, body)) = read_frame(r)? else {
+            return Ok(None);
+        };
+        let mut c = R::new(&body);
+        let req = match tag {
+            tag::ADVANCE => Request::Advance(c.u32()?),
+            tag::TREE => Request::Tree {
+                req: c.u32()?,
+                frame: c.u32()?,
+                file_off: c.u64()?,
+                parent: c.u32()?,
+            },
+            tag::BYTES => Request::Bytes {
+                req: c.u32()?,
+                frame: c.u32()?,
+                file_off: c.u64()?,
+            },
+            tag::CHECK_FILTER => Request::CheckFilter {
+                req: c.u32()?,
+                expr: c.str()?,
+            },
+            tag::FIELDS => Request::Fields { req: c.u32()? },
+            tag::APPLY_FILTER => Request::ApplyFilter {
+                req: c.u32()?,
+                from: c.u32()?,
+                expr: c.str()?,
+            },
+            tag::CANCEL => Request::Cancel { req: c.u32()? },
+            tag::QUIT => Request::Quit,
+            t => return Err(bad(format!("unknown request type {t:#x}"))),
+        };
+        Ok(Some(req))
+    }
+}
+
+impl Message {
+    pub fn encode(&self) -> Vec<u8> {
+        let w = match self {
+            Message::Hello {
+                ipc_version,
+                abi,
+                protos,
+            } => {
+                let mut w = W::new(tag::HELLO);
+                w.u32(*ipc_version).str(abi).u32(protos.len() as u32);
+                for p in protos {
+                    w.str(p);
+                }
+                w
+            }
+            Message::Slice { first, rows } => {
+                let mut w = W::new(tag::SLICE);
+                w.u32(*first).u32(rows.len() as u32);
+                for r in rows {
+                    w.str(&r.src).str(&r.dst).str(&r.protocol).str(&r.info);
+                    let c = r.color.unwrap_or_default();
+                    w.u8(r.color.is_some() as u8);
+                    for v in c.fg.iter().chain(c.bg.iter()) {
+                        w.u16(*v);
+                    }
+                    w.u8(r.severity)
+                        .u8(r.quarantined as u8)
+                        .u16(r.protos.len() as u16);
+                    for p in &r.protos {
+                        w.u16(*p);
+                    }
+                }
+                w
+            }
+            Message::Pass1Done { frames } => {
+                let mut w = W::new(tag::PASS1_DONE);
+                w.u32(*frames);
+                w
+            }
+            Message::Tree {
+                req,
+                frame,
+                parent,
+                nodes,
+            } => {
+                let mut w = W::new(tag::TREE_REPLY);
+                w.u32(*req).u32(*frame).u32(*parent).u32(nodes.len() as u32);
+                for n in nodes {
+                    let flags =
+                        n.generated as u8 | (n.hidden as u8) << 1 | (n.severity.min(15)) << 4;
+                    w.u32(n.id)
+                        .u8(n.has_children as u8)
+                        .u8(flags)
+                        .str(&n.label)
+                        .str(&n.abbrev);
+                    w.u16(n.data_source as u16).u32(n.start).u32(n.len);
+                }
+                w
+            }
+            Message::Bytes {
+                req,
+                frame,
+                sources,
+            } => {
+                let mut w = W::new(tag::BYTES_REPLY);
+                w.u32(*req).u32(*frame).u16(sources.len() as u16);
+                for s in sources {
+                    w.str(&s.name).bytes(&s.data);
+                }
+                w
+            }
+            Message::FilterCheck {
+                req,
+                ok,
+                message,
+                loc,
+                warning,
+            } => {
+                let mut w = W::new(tag::FILTER_CHECK);
+                let (start, len) = loc.map_or((u32::MAX, 0), |(s, l)| (s, l));
+                w.u32(*req)
+                    .u8(*ok as u8)
+                    .str(message)
+                    .u32(start)
+                    .u32(len)
+                    .str(warning);
+                w
+            }
+            Message::Fields { req, fields } => {
+                let mut w = W::new(tag::FIELDS_REPLY);
+                w.u32(*req).u32(fields.len() as u32);
+                for f in fields {
+                    w.u8((f.kind == FieldKind::Field) as u8)
+                        .str(&f.abbrev)
+                        .str(&f.name)
+                        .str(&f.type_name);
+                }
+                w
+            }
+            Message::FilterMatches { req, frames } => {
+                let mut w = W::new(tag::FILTER_MATCHES);
+                w.u32(*req).u32(frames.len() as u32);
+                for f in frames {
+                    w.u32(*f);
+                }
+                w
+            }
+            Message::FilterDone {
+                req,
+                scanned_to,
+                matched,
+                cancelled,
+                error,
+            } => {
+                let mut w = W::new(tag::FILTER_DONE);
+                w.u32(*req)
+                    .u32(*scanned_to)
+                    .u32(*matched)
+                    .u8(*cancelled as u8)
+                    .str(error);
+                w
+            }
+            Message::Error { req, message } => {
+                let mut w = W::new(tag::ERROR);
+                w.u32(*req).str(message);
+                w
+            }
+        };
+        w.finish()
+    }
+
+    /// Reads one message. `Ok(None)` at clean EOF (the worker exited).
+    pub fn read_from(r: &mut impl Read) -> io::Result<Option<Self>> {
+        let Some((tag, body)) = read_frame(r)? else {
+            return Ok(None);
+        };
+        Self::decode(tag, &body).map(Some)
+    }
+
+    fn decode(tag: u8, body: &[u8]) -> io::Result<Self> {
+        let mut c = R::new(body);
+        Ok(match tag {
+            tag::HELLO => {
+                let ipc_version = c.u32()?;
+                let abi = c.str()?;
+                let n = c.count(4)?;
+                let mut protos = Vec::with_capacity(n);
+                for _ in 0..n {
+                    protos.push(c.str()?);
+                }
+                Message::Hello {
+                    ipc_version,
+                    abi,
+                    protos,
+                }
+            }
+            tag::SLICE => {
+                let first = c.u32()?;
+                let n = c.count(30)?;
+                let mut rows = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let (src, dst, protocol, info) = (c.str()?, c.str()?, c.str()?, c.str()?);
+                    let has_color = c.u8()? != 0;
+                    let mut v = [0u16; 6];
+                    for x in &mut v {
+                        *x = c.u16()?;
+                    }
+                    let color = has_color.then_some(Color {
+                        fg: [v[0], v[1], v[2]],
+                        bg: [v[3], v[4], v[5]],
+                    });
+                    let severity = c.u8()?;
+                    let quarantined = c.u8()? & 1 != 0;
+                    let np = c.u16()? as usize;
+                    let mut protos = Vec::with_capacity(np);
+                    for _ in 0..np {
+                        protos.push(c.u16()?);
+                    }
+                    rows.push(Row {
+                        src,
+                        dst,
+                        protocol,
+                        info,
+                        color,
+                        severity,
+                        quarantined,
+                        protos,
+                    });
+                }
+                Message::Slice { first, rows }
+            }
+            tag::PASS1_DONE => Message::Pass1Done { frames: c.u32()? },
+            tag::TREE_REPLY => {
+                let (req, frame, parent) = (c.u32()?, c.u32()?, c.u32()?);
+                let n = c.count(24)?;
+                let mut nodes = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let id = c.u32()?;
+                    let has_children = c.u8()? != 0;
+                    let flags = c.u8()?;
+                    let label = c.str()?;
+                    let abbrev = c.str()?;
+                    let data_source = c.u16()? as i16;
+                    let (start, len) = (c.u32()?, c.u32()?);
+                    nodes.push(Node {
+                        id,
+                        has_children,
+                        generated: flags & 1 != 0,
+                        hidden: flags & 2 != 0,
+                        severity: flags >> 4,
+                        label,
+                        abbrev,
+                        data_source,
+                        start,
+                        len,
+                    });
+                }
+                Message::Tree {
+                    req,
+                    frame,
+                    parent,
+                    nodes,
+                }
+            }
+            tag::BYTES_REPLY => {
+                let (req, frame) = (c.u32()?, c.u32()?);
+                let n = c.u16()? as usize;
+                let mut sources = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let name = c.str()?;
+                    let data = c.bytes()?.to_vec();
+                    sources.push(DataSource { name, data });
+                }
+                Message::Bytes {
+                    req,
+                    frame,
+                    sources,
+                }
+            }
+            tag::FILTER_CHECK => {
+                let req = c.u32()?;
+                let ok = c.u8()? != 0;
+                let message = c.str()?;
+                let (start, len) = (c.u32()?, c.u32()?);
+                let warning = c.str()?;
+                let loc = (start != u32::MAX).then_some((start, len));
+                Message::FilterCheck {
+                    req,
+                    ok,
+                    message,
+                    loc,
+                    warning,
+                }
+            }
+            tag::FIELDS_REPLY => {
+                let req = c.u32()?;
+                let n = c.count(13)?;
+                let mut fields = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let kind = if c.u8()? == 0 {
+                        FieldKind::Protocol
+                    } else {
+                        FieldKind::Field
+                    };
+                    fields.push(Field {
+                        kind,
+                        abbrev: c.str()?,
+                        name: c.str()?,
+                        type_name: c.str()?,
+                    });
+                }
+                Message::Fields { req, fields }
+            }
+            tag::FILTER_MATCHES => {
+                let req = c.u32()?;
+                let n = c.count(4)?;
+                let mut frames = Vec::with_capacity(n);
+                for _ in 0..n {
+                    frames.push(c.u32()?);
+                }
+                Message::FilterMatches { req, frames }
+            }
+            tag::FILTER_DONE => Message::FilterDone {
+                req: c.u32()?,
+                scanned_to: c.u32()?,
+                matched: c.u32()?,
+                cancelled: c.u8()? != 0,
+                error: c.str()?,
+            },
+            tag::ERROR => Message::Error {
+                req: c.u32()?,
+                message: c.str()?,
+            },
+            t => return Err(bad(format!("unknown message type {t:#x}"))),
+        })
+    }
+}
+
+// ---------- decoding ----------
+
+fn bad(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn read_frame(r: &mut impl Read) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let mut hdr = [0u8; 4];
+    match r.read_exact(&mut hdr) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let len = u32::from_le_bytes(hdr);
+    if len == 0 || len > MAX_MESSAGE {
+        return Err(bad(format!("bad message length {len}")));
+    }
+    let mut body = vec![0u8; len as usize];
+    r.read_exact(&mut body)?;
+    let tag = body[0];
+    body.remove(0);
+    Ok(Some((tag, body)))
+}
+
+struct R<'a> {
+    b: &'a [u8],
+}
+
+impl<'a> R<'a> {
+    fn new(b: &'a [u8]) -> Self {
+        R { b }
+    }
+    fn take(&mut self, n: usize) -> io::Result<&'a [u8]> {
+        if self.b.len() < n {
+            return Err(bad("truncated message".into()));
+        }
+        let (h, t) = self.b.split_at(n);
+        self.b = t;
+        Ok(h)
+    }
+    fn u8(&mut self) -> io::Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> io::Result<u16> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> io::Result<u32> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> io::Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn bytes(&mut self) -> io::Result<&'a [u8]> {
+        let n = self.u32()? as usize;
+        self.take(n)
+    }
+    fn str(&mut self) -> io::Result<String> {
+        // Dissector text is normally UTF-8; never fail a whole slice over one bad byte.
+        Ok(String::from_utf8_lossy(self.bytes()?).into_owned())
+    }
+    /// A count of items each at least `min` bytes long, checked against what remains.
+    fn count(&mut self, min: usize) -> io::Result<usize> {
+        let n = self.u32()? as usize;
+        if n.saturating_mul(min) > self.b.len() {
+            return Err(bad("item count exceeds message".into()));
+        }
+        Ok(n)
+    }
+}

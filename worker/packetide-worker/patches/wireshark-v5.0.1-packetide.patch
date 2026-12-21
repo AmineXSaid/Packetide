@@ -1,0 +1,460 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index aff609e..9b9d2ed 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -3687,6 +3687,21 @@ if(BUILD_dftest)
+ 	)
+ endif()
+ 
++add_executable(packetide-worker
++	app/wireshark_flavor.c
++	${CMAKE_SOURCE_DIR}/../src/worker_main.c
++	${CMAKE_SOURCE_DIR}/../src/serve.c
++)
++set_extra_executable_properties(packetide-worker "Executables")
++target_include_directories(packetide-worker PRIVATE
++	${CMAKE_SOURCE_DIR}/../src
++)
++target_link_libraries(packetide-worker
++	epan
++	wiretap
++	wsutil
++)
++
+ if(BUILD_randpkt)
+ 	set(randpkt_LIBS
+ 		randpkt_core
+diff --git a/epan/CMakeLists.txt b/epan/CMakeLists.txt
+index 75c41ac..fc82db0 100644
+--- a/epan/CMakeLists.txt
++++ b/epan/CMakeLists.txt
+@@ -245,6 +245,7 @@ set(LIBWIRESHARK_NONGENERATED_FILES
+ 	protobuf-helper.c
+ 	protobuf_lang_tree.c
+ 	${CMAKE_CURRENT_BINARY_DIR}/ps.c
++	${CMAKE_SOURCE_DIR}/../src/packetide_hook.c
+ )
+ 
+ set(LIBWIRESHARK_FILES ${LIBWIRESHARK_NONGENERATED_FILES})
+@@ -347,6 +348,7 @@ target_include_directories(epan
+ 	PRIVATE
+ 		${CMAKE_CURRENT_BINARY_DIR}
+ 		${CMAKE_CURRENT_SOURCE_DIR}
++		${CMAKE_SOURCE_DIR}/../src
+ )
+ 
+ add_dependencies(epan lemon generate_ps_c)
+diff --git a/epan/dfilter/CMakeLists.txt b/epan/dfilter/CMakeLists.txt
+index e4fd6bd..8f65c5d 100644
+--- a/epan/dfilter/CMakeLists.txt
++++ b/epan/dfilter/CMakeLists.txt
+@@ -54,6 +54,7 @@ set(DFILTER_NONGENERATED_FILES
+ 	sttype-string.c
+ 	sttype-op.c
+ 	syntax-tree.c
++	${CMAKE_SOURCE_DIR}/../src/packetide_dfilter_bridge.c
+ )
+ source_group(dfilter FILES ${DFILTER_NONGENERATED_FILES})
+ 
+@@ -91,6 +92,7 @@ target_include_directories(dfilter
+ 		${CMAKE_CURRENT_SOURCE_DIR}
+ 		${CMAKE_SOURCE_DIR}/epan
+ 		${CMAKE_SOURCE_DIR}/tools/lemon
++		${CMAKE_SOURCE_DIR}/../src
+ )
+ 
+ set_target_properties(dfilter PROPERTIES
+diff --git a/epan/dfilter/dfilter-int.h b/epan/dfilter/dfilter-int.h
+index 931546d..72b2f9d 100644
+--- a/epan/dfilter/dfilter-int.h
++++ b/epan/dfilter/dfilter-int.h
+@@ -61,6 +61,7 @@ struct epan_dfilter {
+     GSList      *function_stack;         /**< Stack for function arguments. */
+     GSList      *set_stack;              /**< Stack for set operations. */
+     ftenum_t     ret_type;               /**< The return type of the display filter evaluation. */
++    struct packetide_upper_spec *upper_spec; /**< Packetide Upper(F) AST specification. */
+ };
+ 
+ /**
+diff --git a/epan/dfilter/dfilter.c b/epan/dfilter/dfilter.c
+index 1591d8d..dd97056 100644
+--- a/epan/dfilter/dfilter.c
++++ b/epan/dfilter/dfilter.c
+@@ -27,6 +27,7 @@
+ #include <wsutil/wslog.h>
+ #include <wsutil/ws_assert.h>
+ #include "grammar.h"
++#include "packetide_dfilter_bridge.h"
+ 
+ 
+ #define DFILTER_TOKEN_ID_OFFSET	1
+@@ -203,6 +204,7 @@ dfilter_free(dfilter_t *df)
+ 	g_free(df->saved_accums);
+ 	g_free(df->expanded_text);
+ 	g_free(df->syntax_tree_str);
++	packetide_upper_spec_free(df->upper_spec);
+ 	g_free(df);
+ }
+ 
+@@ -490,11 +492,15 @@ dfwork_build(dfwork_t *dfw)
+ 		tree_str = dump_syntax_tree_str(dfw->st_root);
+ 	}
+ 
++	/* Compute Upper(F) before dfw_gencode steals AST node data. */
++	packetide_upper_spec_t *upper_spec = packetide_build_upper_from_ast(dfw->st_root);
++
+ 	/* Create bytecode */
+ 	dfw_gencode(dfw);
+ 
+ 	/* Tuck away the bytecode in the dfilter_t */
+ 	dfilter = dfilter_new(dfw->deprecated);
++	dfilter->upper_spec = upper_spec;
+ 	dfilter->insns = dfw->insns;
+ 	dfw->insns = NULL;
+ 	dfilter->interesting_fields = dfw_interesting_fields(dfw,
+@@ -827,6 +833,15 @@ dfilter_get_return_type(dfilter_t *df)
+ 	return df->ret_type;
+ }
+ 
++const struct packetide_upper_spec *
++dfilter_get_upper_spec(const dfilter_t *df)
++{
++	if (df == NULL) {
++		return NULL;
++	}
++	return df->upper_spec;
++}
++
+ void
+ dfilter_log_full(const char *domain, enum ws_log_level level,
+ 			const char *file, long line, const char *func,
+diff --git a/epan/dfilter/dfilter.h b/epan/dfilter/dfilter.h
+index 2d69175..bbd2a76 100644
+--- a/epan/dfilter/dfilter.h
++++ b/epan/dfilter/dfilter.h
+@@ -23,6 +23,11 @@ extern "C" {
+ #endif /* __cplusplus */
+ 
+ struct epan_dissect;
++struct packetide_upper_spec;
++
++WS_DLL_PUBLIC
++const struct packetide_upper_spec *
++dfilter_get_upper_spec(const dfilter_t *df);
+ 
+ #define DF_ERROR_GENERIC		-1
+ #define DF_ERROR_UNEXPECTED_END		-2
+diff --git a/epan/expert.c b/epan/expert.c
+index e5a4000..7d95b8b 100644
+--- a/epan/expert.c
++++ b/epan/expert.c
+@@ -26,6 +26,7 @@
+ #include <wsutil/str_util.h>
+ #include <wsutil/wslog.h>
+ #include <wsutil/array.h>
++#include "packetide_hook.h"
+ 
+ /* proto_expert cannot be static because it's referenced in the
+  * print routines
+@@ -572,6 +573,14 @@ expert_set_info_vformat(packet_info *pinfo, proto_item *pi, int group, int sever
+ 		return NULL;
+ 	}
+ 
++	if (hf_index > 0) {
++		packetide_record_hfid(hf_index);
++	}
++	packetide_record_hfid(proto_expert);
++	if (group == PI_MALFORMED) {
++		packetide_record_hfid(proto_malformed);
++	}
++
+ 	/* severity - the severity of this item
+ 	 * highest_severity - the highest severity in the entire capture,
+ 	 *	used to set the color/tooltip in the main status bar
+diff --git a/epan/packet.c b/epan/packet.c
+index 8ac76e8..dc35898 100644
+--- a/epan/packet.c
++++ b/epan/packet.c
+@@ -44,6 +44,7 @@
+ #include <wsutil/str_util.h>
+ #include <wsutil/wslog.h>
+ #include <wsutil/ws_assert.h>
++#include "packetide_hook.h"
+ 
+ static int proto_malformed;
+ static dissector_handle_t frame_handle;
+@@ -1030,6 +1031,10 @@ call_dissector_work(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo
+ 		return 0;
+ 	}
+ 
++	if (handle->protocol != NULL) {
++		packetide_record_hfid(proto_get_id(handle->protocol));
++	}
++
+ 	saved_proto = pinfo->current_proto;
+ 	saved_proto_layer_num = pinfo->curr_proto_layer_num;
+ 	saved_can_desegment = pinfo->can_desegment;
+@@ -4275,6 +4280,25 @@ have_postdissector(void)
+ 	return false;
+ }
+ 
++bool
++packetide_is_postdissector_proto(int proto_id)
++{
++	unsigned i;
++
++	if (postdissectors == NULL || proto_id <= 0) {
++		return false;
++	}
++
++	for (i = 0; i < postdissectors->len; i++) {
++		dissector_handle_t handle = POSTDISSECTORS(i).handle;
++		if (handle != NULL && handle->protocol != NULL &&
++		    proto_get_id(handle->protocol) == proto_id) {
++			return true;
++		}
++	}
++	return false;
++}
++
+ void
+ call_all_postdissectors(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree)
+ {
+diff --git a/epan/packet.h b/epan/packet.h
+index 553231a..fd46727 100644
+--- a/epan/packet.h
++++ b/epan/packet.h
+@@ -1407,6 +1407,9 @@ void deregister_postdissector(dissector_handle_t handle);
+  */
+ extern bool have_postdissector(void);
+ 
++/** Return true if proto_id is registered as a postdissector. */
++WS_DLL_PUBLIC bool packetide_is_postdissector_proto(int proto_id);
++
+ /**
+  * @brief Invoke all registered postdissectors on the current frame.
+  *
+diff --git a/epan/proto.c b/epan/proto.c
+index 0da24e8..51a2c2c 100644
+--- a/epan/proto.c
++++ b/epan/proto.c
+@@ -56,6 +56,7 @@
+ 
+ #include <wsutil/crash_info.h>
+ #include <wsutil/epochs.h>
++#include "packetide_hook.h"
+ 
+ /* Ptvcursor limits */
+ #define SUBTREE_ONCE_ALLOCATION_NUMBER 8
+@@ -133,6 +134,7 @@ struct ptvcursor {
+ 	*/								\
+ 	PTREE_DATA(tree)->count++;					\
+ 	PROTO_REGISTRAR_GET_NTH(hfindex, hfinfo);			\
++	packetide_record_hfid(hfinfo->id);				\
+ 	if (PTREE_DATA(tree)->count > prefs.gui_max_tree_items) {	\
+ 		free_block;						\
+ 		if (wireshark_abort_on_too_many_items) \
+@@ -916,6 +918,9 @@ free_GPtrArray_value(void *key, void *value, void *user_data _U_)
+ 	g_ptr_array_free(ptrs, true);
+ }
+ 
++static void packetide_fake_pool_reset(struct packetide_fake_pool *pool);
++static void packetide_fake_pool_free(struct packetide_fake_pool *pool);
++
+ static void
+ proto_tree_free_node(proto_node *node, void *data _U_)
+ {
+@@ -956,6 +961,7 @@ proto_tree_reset(proto_tree *tree)
+ 	tree_data->idle_count_ds_tvb = NULL;
+ 	tree_data->max_start = 0;
+ 	tree_data->start_idle_count = 0;
++	packetide_fake_pool_reset(tree_data->packetide_fake_pool);
+ 
+ 	PROTO_NODE_INIT(tree);
+ }
+@@ -978,6 +984,9 @@ proto_tree_free(proto_tree *tree)
+ 		g_hash_table_destroy(tree_data->interesting_hfids);
+ 	}
+ 
++	packetide_fake_pool_free(tree_data->packetide_fake_pool);
++	tree_data->packetide_fake_pool = NULL;
++
+ 	g_slice_free(tree_data_t, tree_data);
+ 
+ 	g_slice_free(proto_tree, tree);
+@@ -6603,6 +6612,91 @@ proto_tree_add_mac48_detail(const mac_hf_list_t *list_specific,
+ 	return ret_val;
+ }
+ 
++#ifdef _MSC_VER
++#pragma warning(push)
++#pragma warning(disable: 4200)
++#endif
++struct packetide_fake_chunk {
++	struct packetide_fake_chunk *next;
++	size_t cap;
++	size_t used;
++	bool ever_reset;
++	proto_node nodes[];
++};
++#ifdef _MSC_VER
++#pragma warning(pop)
++#endif
++
++struct packetide_fake_pool {
++	struct packetide_fake_chunk *head;
++	struct packetide_fake_chunk *cur;
++};
++
++static struct packetide_fake_chunk *
++packetide_fake_pool_new_chunk(size_t cap)
++{
++	struct packetide_fake_chunk *c = (struct packetide_fake_chunk *)g_malloc(
++		sizeof(struct packetide_fake_chunk) + cap * sizeof(proto_node));
++	c->next = NULL;
++	c->cap = cap;
++	c->used = 0;
++	c->ever_reset = false;
++	return c;
++}
++
++static proto_node *
++packetide_fake_pool_alloc(tree_data_t *td)
++{
++	struct packetide_fake_pool *pool = td->packetide_fake_pool;
++	if (pool == NULL) {
++		pool = (struct packetide_fake_pool *)g_malloc(sizeof(*pool));
++		pool->head = packetide_fake_pool_new_chunk(512);
++		pool->cur = pool->head;
++		td->packetide_fake_pool = pool;
++	}
++	if (pool->cur->used == pool->cur->cap) {
++		if (pool->cur->next != NULL) {
++			pool->cur = pool->cur->next;
++		} else {
++			size_t next_cap = MIN(pool->cur->cap * 2U, (size_t)4096);
++			pool->cur->next = packetide_fake_pool_new_chunk(next_cap);
++			pool->cur = pool->cur->next;
++		}
++	}
++	if (pool->cur->ever_reset) {
++		packetide_record_fake_node_reused();
++	}
++	return &pool->cur->nodes[pool->cur->used++];
++}
++
++static void
++packetide_fake_pool_reset(struct packetide_fake_pool *pool)
++{
++	if (pool == NULL) {
++		return;
++	}
++	for (struct packetide_fake_chunk *c = pool->head; c != NULL; c = c->next) {
++		c->used = 0;
++		c->ever_reset = true;
++	}
++	pool->cur = pool->head;
++}
++
++static void
++packetide_fake_pool_free(struct packetide_fake_pool *pool)
++{
++	if (pool == NULL) {
++		return;
++	}
++	struct packetide_fake_chunk *c = pool->head;
++	while (c != NULL) {
++		struct packetide_fake_chunk *next = c->next;
++		g_free(c);
++		c = next;
++	}
++	g_free(pool);
++}
++
+ static proto_item *
+ proto_tree_add_fake_node(proto_tree *tree, const header_field_info *hfinfo)
+ {
+@@ -6646,7 +6740,11 @@ proto_tree_add_fake_node(proto_tree *tree, const header_field_info *hfinfo)
+ 		/* XXX - is it safe to continue here? */
+ 	}
+ 
+-	pnode = wmem_new(PNODE_POOL(tree), proto_node);
++	if (PTREE_DATA(tree)->packetide_capturing) {
++		pnode = packetide_fake_pool_alloc(PTREE_DATA(tree));
++	} else {
++		pnode = wmem_new(PNODE_POOL(tree), proto_node);
++	}
+ 	PROTO_NODE_INIT(pnode);
+ 	pnode->parent = tnode;
+ 	PNODE_HFINFO(pnode) = hfinfo;
+@@ -8337,6 +8435,8 @@ proto_tree_create_root(packet_info *pinfo)
+ 	pnode->tree_data->idle_count_ds_tvb = NULL;
+ 	pnode->tree_data->max_start = 0;
+ 	pnode->tree_data->start_idle_count = 0;
++	pnode->tree_data->packetide_capturing = false;
++	pnode->tree_data->packetide_fake_pool = NULL;
+ 
+ 	return (proto_tree *)pnode;
+ }
+@@ -11855,6 +11955,27 @@ proto_registrar_get_count(struct proto_registrar_stats *stats)
+ 	return total_count;
+ }
+ 
++int
++proto_registrar_n(void)
++{
++	return (int)gpa_hfinfo.len;
++}
++
++header_field_info *
++proto_registrar_get_nth_or_null(int n)
++{
++	if (n <= 0 || (uint32_t)n >= gpa_hfinfo.len) {
++		return NULL;
++	}
++	return gpa_hfinfo.hfi[n];
++}
++
++bool
++proto_is_hf_text_only(int id)
++{
++	return id == hf_text_only;
++}
++
+ /* Looks for a protocol or a field in a proto_tree. Returns true if
+  * it exists anywhere, or false if it exists nowhere. */
+ bool
+diff --git a/epan/proto.h b/epan/proto.h
+index 176fc57..f0b8518 100644
+--- a/epan/proto.h
++++ b/epan/proto.h
+@@ -897,6 +897,8 @@ typedef struct
+ #define FI_GET_BITS_OFFSET(fi) (FI_GET_FLAG(fi, FI_BITS_OFFSET(63)) >> 5)
+ #define FI_GET_BITS_SIZE(fi)   (FI_GET_FLAG(fi, FI_BITS_SIZE(63)) >> 12)
+ 
++struct packetide_fake_pool;
++
+ /** One of these exists for the entire protocol tree. Each proto_node
+  * in the protocol tree points to the same copy. */
+ typedef struct {
+@@ -908,6 +910,8 @@ typedef struct {
+     tvbuff_t            *idle_count_ds_tvb;
+     unsigned             max_start;
+     unsigned             start_idle_count;
++    bool                 packetide_capturing;
++    struct packetide_fake_pool *packetide_fake_pool;
+ } tree_data_t;
+ 
+ /** Each proto_tree, proto_item is one of these. */
+@@ -3056,6 +3060,11 @@ struct proto_registrar_stats {
+  @return Count of all registered fields. */
+ WS_DLL_PUBLIC size_t proto_registrar_get_count(struct proto_registrar_stats *stats);
+ 
++/** Packetide helpers: total registrar array length (including index 0), safe lookup, and hf_text_only check. */
++WS_DLL_PUBLIC int proto_registrar_n(void);
++WS_DLL_PUBLIC header_field_info* proto_registrar_get_nth_or_null(int n);
++WS_DLL_PUBLIC bool proto_is_hf_text_only(int id);
++
+ /** Routines to use to iterate over the protocols and their fields;
+  * they return the item number of the protocol in question or the
+  * appropriate hfinfo pointer, and keep state in "*cookie". */

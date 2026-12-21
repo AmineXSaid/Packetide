@@ -5124,6 +5124,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "packetide-ipc"
+version = "0.1.0"
+
+[[package]]
 name = "packetide-ui"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,8 @@
+[package]
+name = "packetide-ipc"
+description = "Wire protocol between the Packetide app and packetide-worker (mirrors worker/packetide-worker/src/packetide_ipc.h)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

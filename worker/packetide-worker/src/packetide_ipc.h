@@ -1,0 +1,59 @@
+/*
+ * Packetide worker <-> app wire protocol. Mirrors crates/packetide-ipc/src/lib.rs;
+ * bump PACKETIDE_IPC_VERSION on any change to either side.
+ *
+ * Framing (both directions, little-endian):
+ *   u32 len   -- bytes that follow (type + body)
+ *   u8  type
+ *   body
+ * Strings are u32 byte length + UTF-8 bytes (no NUL).
+ */
+#ifndef PACKETIDE_IPC_H
+#define PACKETIDE_IPC_H
+
+#define PACKETIDE_IPC_VERSION 1u
+
+/* app -> worker */
+enum {
+	PI_REQ_ADVANCE = 0x01,      /* u32 frames_available (UINT32_MAX = read to end of file) */
+	PI_REQ_TREE = 0x02,         /* u32 req, u32 frame, u64 file_off, u32 parent_node (0 = roots) */
+	PI_REQ_BYTES = 0x03,        /* u32 req, u32 frame, u64 file_off */
+	PI_REQ_CHECK_FILTER = 0x04, /* u32 req, str expr */
+	PI_REQ_FIELDS = 0x05,       /* u32 req */
+	PI_REQ_APPLY_FILTER = 0x06, /* u32 req, u32 from_frame, str expr */
+	PI_REQ_CANCEL = 0x07,       /* u32 req */
+	PI_REQ_QUIT = 0x08,
+};
+
+/* worker -> app */
+enum {
+	PI_MSG_HELLO = 0x81,        /* u32 ipc_version, str abi, u32 n_protos, n x str proto_filter_name */
+	PI_MSG_SLICE = 0x82,        /* u32 first_frame, u32 count, rows (see below) */
+	PI_MSG_PASS1_DONE = 0x83,   /* u32 frames */
+	PI_MSG_TREE = 0x84,         /* u32 req, u32 frame, u32 parent, u32 n, nodes */
+	PI_MSG_BYTES = 0x85,        /* u32 req, u32 frame, u16 n, n x (str name, u32 len, bytes) */
+	PI_MSG_FILTER_CHECK = 0x86, /* u32 req, u8 ok, str message, i32 loc_start, u32 loc_len, str warning */
+	PI_MSG_FIELDS = 0x87,       /* u32 req, u32 n, n x (u8 kind, str abbrev, str name, str type) */
+	PI_MSG_FILTER_MATCHES = 0x88, /* u32 req, u32 n, n x u32 frame */
+	PI_MSG_FILTER_DONE = 0x89,  /* u32 req, u32 scanned_to, u32 matched, u8 cancelled, str error */
+	PI_MSG_ERROR = 0x8A,        /* u32 req, str message */
+};
+
+/*
+ * SLICE row: str src, str dst, str protocol, str info,
+ *            u8 has_color, u16 fg r,g,b, u16 bg r,g,b,
+ *            u8 severity (PI_SEVERITY >> 20; 0 = none),
+ *            u8 flags (bit0 = quarantined),
+ *            u16 n_protos, n x u16 dense protocol id
+ *
+ * TREE node: u32 id, u8 has_children, u8 flags (bit0 generated, bit1 hidden-but-shown,
+ *            bits4..7 = expert severity >> 20), str label, str abbrev,
+ *            i16 data_source, u32 start, u32 length
+ */
+
+/* Breadcrumb file layout (64 bytes, shared memory). */
+#define PI_BREADCRUMB_SIZE 64
+/* u32 magic, u32 phase (1 pass1, 2 tree, 3 filter), u32 frame, u32 pid */
+#define PI_BREADCRUMB_MAGIC 0x50494243u /* "PIBC" */
+
+#endif
