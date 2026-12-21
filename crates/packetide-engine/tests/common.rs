@@ -1,0 +1,68 @@
+#![allow(dead_code)]
+use packetide_engine::*;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+pub fn setup() -> Option<(PathBuf, PathBuf)> {
+    let w: PathBuf = std::env::var_os("PACKETIDE_WORKER")?.into();
+    let c: PathBuf = std::env::var_os("PACKETIDE_CORPUS")?.into();
+    Some((w, c))
+}
+
+pub fn tmp(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("pi-engine-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Wakes waiters whenever the engine calls back.
+#[derive(Clone, Default)]
+pub struct Waker(pub Arc<(Mutex<u64>, Condvar)>);
+
+impl Waker {
+    pub fn callback(&self) -> impl Fn() + Send + Sync + 'static {
+        let w = self.0.clone();
+        move || {
+            *w.0.lock().unwrap() += 1;
+            w.1.notify_all();
+        }
+    }
+    pub fn wait_until(&self, what: &str, mut f: impl FnMut() -> bool) {
+        let t = Instant::now();
+        let mut g = self.0.0.lock().unwrap();
+        while !f() {
+            assert!(
+                t.elapsed() < Duration::from_secs(60),
+                "timed out waiting for {what}"
+            );
+            g = self
+                .0
+                .1
+                .wait_timeout(g, Duration::from_millis(50))
+                .unwrap()
+                .0;
+        }
+    }
+}
+
+pub fn all_rows(e: &Engine) -> Vec<(String, String, String, String, bool, bool)> {
+    let mut out = Vec::new();
+    let mut b = 0;
+    while let Some(block) = e.block(b).unwrap() {
+        for i in 0..block.len() {
+            let r = block.row(i).unwrap();
+            out.push((
+                r.src.into(),
+                r.dst.into(),
+                r.protocol.into(),
+                r.info.into(),
+                r.fg.is_some(),
+                r.quarantined,
+            ));
+        }
+        b += 1;
+    }
+    out
+}

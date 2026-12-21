@@ -169,7 +169,7 @@ impl ColBlock {
             return Err(bad("bad row count"));
         }
         let mut rows = Vec::with_capacity(rows_n);
-        for chunk in c.chunks_exact(ROW_BYTES) {
+        for chunk in c.as_chunks::<ROW_BYTES>().0 {
             let u = |o: usize| u32::from_le_bytes(chunk[o..o + 4].try_into().unwrap());
             let h = |o: usize| u16::from_le_bytes(chunk[o..o + 2].try_into().unwrap());
             let r = RawRow {
@@ -236,7 +236,7 @@ fn load_index(dir: &Path) -> io::Result<(Vec<IdxEntry>, u64)> {
     let raw = std::fs::read(&idx).unwrap_or_default();
     let mut entries = Vec::with_capacity(raw.len() / IDX_ENTRY);
     let mut expect = 0u64;
-    for chunk in raw.chunks_exact(IDX_ENTRY) {
+    for chunk in raw.as_chunks::<IDX_ENTRY>().0 {
         let e = IdxEntry::from_bytes(chunk);
         let full = e.rows as usize == BLOCK_ROWS;
         // Only the final block may be short; anything after a short block is garbage.
@@ -281,11 +281,7 @@ impl ColsWriter {
     pub fn open(dir: &Path) -> io::Result<(Self, u64)> {
         std::fs::create_dir_all(dir)?;
         let (mut entries, mut end) = load_index(dir)?;
-        if entries
-            .last()
-            .is_some_and(|e| (e.rows as usize) < BLOCK_ROWS)
-        {
-            let e = entries.pop().unwrap();
+        if let Some(e) = entries.pop_if(|e| (e.rows as usize) < BLOCK_ROWS) {
             end = e.off;
         }
         let (lz4p, idxp) = paths(dir);
@@ -439,14 +435,14 @@ mod tests {
         ColRow {
             src: format!("10.0.0.{}", i % 7),
             dst: "10.0.0.255".into(),
-            protocol: if i % 3 == 0 {
+            protocol: if i.is_multiple_of(3) {
                 "DNS".into()
             } else {
                 "TCP".into()
             },
             info: format!("frame {i}"),
-            fg: (i % 2 == 0).then_some([1, 2, 3]),
-            bg: (i % 2 == 0).then_some([0xffff, 0, i as u16]),
+            fg: i.is_multiple_of(2).then_some([1, 2, 3]),
+            bg: i.is_multiple_of(2).then_some([0xffff, 0, i as u16]),
             severity: (i % 9) as u8,
             quarantined: i == 5000,
         }

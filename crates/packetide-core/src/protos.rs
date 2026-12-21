@@ -82,7 +82,7 @@ fn load_index(dir: &Path) -> Vec<IdxEntry> {
     let raw = std::fs::read(idx).unwrap_or_default();
     let mut out = Vec::new();
     let mut expect = 0u64;
-    for e in raw.chunks_exact(IDX_ENTRY) {
+    for e in raw.as_chunks::<IDX_ENTRY>().0 {
         let e = IdxEntry {
             off: u64::from_le_bytes(e[..8].try_into().unwrap()),
             len: u32::from_le_bytes(e[8..12].try_into().unwrap()),
@@ -172,7 +172,7 @@ impl ProtosWriter {
             }
         }
         self.frames += 1;
-        if self.frames % CHUNK_FRAMES == 0 {
+        if self.frames.is_multiple_of(CHUNK_FRAMES) {
             self.seal()?;
         }
         Ok(())
@@ -180,7 +180,7 @@ impl ProtosWriter {
 
     /// Seals the open (short) chunk. Call when Pass 1 ends.
     pub fn finish(&mut self) -> io::Result<()> {
-        if self.frames % CHUNK_FRAMES != 0 {
+        if !self.frames.is_multiple_of(CHUNK_FRAMES) {
             self.seal()?;
         }
         self.data.sync_data()?;
@@ -279,7 +279,7 @@ mod tests {
 
     fn protos_of(f: u64) -> Vec<&'static str> {
         let mut v = vec!["frame", "eth"];
-        if f % 3 == 0 {
+        if f.is_multiple_of(3) {
             v.push("dns");
         }
         if f % 1000 == 7 {

@@ -352,9 +352,8 @@ pub fn read_frames_idx(path: impl AsRef<Path>) -> io::Result<Vec<FrameIndexEntry
     f.read_to_end(&mut raw)?;
     let count = raw.len() / FrameIndexEntry::RECORD_SIZE;
     let mut out = Vec::with_capacity(count);
-    for chunk in raw.chunks_exact(FrameIndexEntry::RECORD_SIZE) {
-        let arr: &[u8; 32] = chunk.try_into().unwrap();
-        out.push(FrameIndexEntry::from_le_bytes(arr));
+    for chunk in raw.as_chunks::<{ FrameIndexEntry::RECORD_SIZE }>().0 {
+        out.push(FrameIndexEntry::from_le_bytes(chunk));
     }
     Ok(out)
 }

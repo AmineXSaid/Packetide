@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/packetide-core", "crates/packetide-capture", "crates/packetide-ipc", "crates/packetide-ui"]
+members = ["crates/packetide-core", "crates/packetide-capture", "crates/packetide-engine", "crates/packetide-ipc", "crates/packetide-ui"]
 exclude = ["spikes"]
 
 [workspace.package]

@@ -267,6 +267,10 @@ static capture_file cf;
 static int col_src = -1, col_dst = -1, col_proto = -1, col_info = -1;
 static int hf_expert_severity = -1;
 static GHashTable *g_skip; /* quarantined frames (GUINT_TO_POINTER) */
+/* --peek: no Pass 1; frames are dissected on their own from the offset the app sends.
+ * Results lack cross-frame state and the app badges them Provisional. */
+static bool g_peek;
+static frame_data g_peek_fd;
 static uint32_t g_emit_from = 1;
 
 /* Per-protocol frame bitmaps for Upper(F) pruning. */
@@ -451,7 +455,8 @@ static bool pass1_slice(uint32_t limit)
 		frame_data_set_after_dissect(&fd, &g_cum_bytes);
 		cf.provider.prev_cap = cf.provider.prev_dis = frame_data_sequence_add(cf.provider.frames, &fd);
 		cf.count++;
-		epan_dissect_reset(g_p1_edt);
+		/* A quarantined frame was never dissected: nothing to reset. */
+		if (!quarantined) epan_dissect_reset(g_p1_edt);
 	}
 	(void)first;
 
@@ -511,10 +516,33 @@ static void sel_clear(void)
 }
 
 /* Dissects `frame` with a visible tree (visited state). Returns an error message or NULL. */
-static char *sel_load(uint32_t frame)
+static char *sel_load(uint32_t frame, uint64_t file_off)
 {
 	if (sel.frame == frame) return NULL;
 	sel_clear();
+	if (g_peek) {
+		int err = 0;
+		char *err_info = NULL;
+		if (!wtap_seek_read(cf.provider.wth, (int64_t)file_off, &sel.rec, &err, &err_info)) {
+			char *m = g_strdup_printf("reading frame %u failed: %s", frame, wtap_strerror(err));
+			g_free(err_info);
+			return m;
+		}
+		frame_data_destroy(&g_peek_fd);
+		frame_data_init(&g_peek_fd, frame, &sel.rec, (int64_t)file_off, 0);
+		nstime_t elapsed = NSTIME_INIT_ZERO;
+		const frame_data *ref = NULL;
+		frame_data_set_before_dissect(&g_peek_fd, &elapsed, &ref, NULL);
+		sel.frame = frame;
+		sel.quarantined = false;
+		sel.nodes = g_array_new(FALSE, FALSE, sizeof(tnode_t));
+		breadcrumb(2, frame);
+		sel.edt = epan_dissect_new(cf.epan, true, true);
+		epan_dissect_run(sel.edt, cf.cd_t, &sel.rec, &g_peek_fd, NULL);
+		breadcrumb(0, 0);
+		if (sel.edt->tree) flatten((proto_node *)sel.edt->tree, 0);
+		return NULL;
+	}
 	frame_data *fd = frame_data_sequence_find(cf.provider.frames, frame);
 	if (fd == NULL) return g_strdup_printf("frame %u is not dissected yet", frame);
 	sel.frame = frame;
@@ -539,7 +567,7 @@ static char *sel_load(uint32_t frame)
 
 static void serve_tree(const request_t *r)
 {
-	char *e = sel_load(r->frame);
+	char *e = sel_load(r->frame, r->file_off);
 	if (e) { send_error(r->req, e); g_free(e); return; }
 	buf_t *b = msg_begin(PI_MSG_TREE);
 	put_u32(b, r->req);
@@ -594,7 +622,7 @@ static void serve_tree(const request_t *r)
 
 static void serve_bytes(const request_t *r)
 {
-	char *e = sel_load(r->frame);
+	char *e = sel_load(r->frame, r->file_off);
 	if (e) { send_error(r->req, e); g_free(e); return; }
 	buf_t *b = msg_begin(PI_MSG_BYTES);
 	put_u32(b, r->req);
@@ -834,7 +862,7 @@ static bool handle(request_t *r, uint32_t *available)
 		break;
 	case PI_REQ_TREE:
 	case PI_REQ_BYTES:
-		if (r->frame == 0 || r->frame > cf.count) {
+		if (!g_peek && (r->frame == 0 || r->frame > cf.count)) {
 			if (g_pass1_done || r->frame == 0) {
 				send_error(r->req, "no such frame");
 			} else {
@@ -886,6 +914,8 @@ packetide_serve_main(int argc, char *argv[])
 		} else if (strcmp(argv[i], "--skip") == 0 && i + 1 < argc) {
 			uint32_t f;
 			if (ws_strtou32(argv[++i], NULL, &f)) g_hash_table_add(g_skip, GUINT_TO_POINTER(f));
+		} else if (strcmp(argv[i], "--peek") == 0) {
+			g_peek = true;
 		} else if (strcmp(argv[i], "--emit-from") == 0 && i + 1 < argc) {
 			if (!ws_strtou32(argv[++i], NULL, &g_emit_from) || g_emit_from == 0) g_emit_from = 1;
 		} else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
@@ -1028,7 +1058,7 @@ packetide_serve_main(int argc, char *argv[])
 		while (running && (r = g_async_queue_try_pop(g_requests)) != NULL) running = handle(r, &available);
 		if (!running) break;
 
-		if (!g_pass1_done && cf.count < available) {
+		if (!g_peek && !g_pass1_done && cf.count < available) {
 			uint32_t want = available - cf.count;
 			if (want > SLICE_FRAMES) want = SLICE_FRAMES;
 			/* A live file grows: forget an earlier end-of-file before reading on. */

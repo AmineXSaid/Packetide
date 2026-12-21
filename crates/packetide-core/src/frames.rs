@@ -47,8 +47,10 @@ impl FrameIndex {
         let n = self.reader.read_at(start * REC as u64, &mut raw)? / REC;
         out.extend(
             raw[..n * REC]
-                .chunks_exact(REC)
-                .map(|c| FrameIndexEntry::from_le_bytes(c.try_into().unwrap())),
+                .as_chunks::<REC>()
+                .0
+                .iter()
+                .map(FrameIndexEntry::from_le_bytes),
         );
         Ok(n)
     }

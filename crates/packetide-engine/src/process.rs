@@ -1,0 +1,116 @@
+//! Starting a worker process that can't outlive the app.
+
+use std::fs::File;
+use std::io::{self, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+
+pub struct WorkerProc {
+    pub child: Child,
+    pub stdin: ChildStdin,
+    #[cfg(windows)]
+    _job: Job,
+}
+
+/// Finds the worker: `PACKETIDE_WORKER`, else `worker/packetide-worker[.exe]` next to the app.
+pub fn find_worker() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("PACKETIDE_WORKER") {
+        let p = PathBuf::from(p);
+        return p.is_file().then_some(p);
+    }
+    let exe = std::env::current_exe().ok()?;
+    let name = if cfg!(windows) {
+        "packetide-worker.exe"
+    } else {
+        "packetide-worker"
+    };
+    let p = exe.parent()?.join("worker").join(name);
+    p.is_file().then_some(p)
+}
+
+pub fn spawn(
+    worker: &Path,
+    args: &[String],
+    log: &Path,
+) -> io::Result<(WorkerProc, BufReader<ChildStdout>)> {
+    let mut cmd = Command::new(worker);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(
+            File::create(log)
+                .map(Stdio::from)
+                .unwrap_or_else(|_| Stdio::null()),
+        );
+    if let Some(dir) = worker.parent() {
+        cmd.current_dir(dir);
+    }
+    // No PR_SET_PDEATHSIG on Linux: it fires when the spawning *thread* exits, and
+    // workers are respawned from reader threads. The worker stops on stdin EOF instead,
+    // which also happens when the app is killed.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn()?;
+    #[cfg(windows)]
+    let job = Job::assign(&child)?;
+    let stdin = child.stdin.take().expect("piped stdin");
+    let stdout = BufReader::with_capacity(1 << 20, child.stdout.take().expect("piped stdout"));
+    Ok((
+        WorkerProc {
+            child,
+            stdin,
+            #[cfg(windows)]
+            _job: job,
+        },
+        stdout,
+    ))
+}
+
+/// A kill-on-close Job Object: closing it (app exit, crash) kills the worker.
+#[cfg(windows)]
+struct Job(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for Job {}
+
+#[cfg(windows)]
+impl Job {
+    fn assign(child: &Child) -> io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::JobObjects::*;
+        // SAFETY: plain Win32 calls on handles we own; the struct is zero-initialised.
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const _,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) == 0
+                || AssignProcessToJobObject(job, child.as_raw_handle() as _) == 0
+            {
+                let e = io::Error::last_os_error();
+                windows_sys::Win32::Foundation::CloseHandle(job);
+                return Err(e);
+            }
+            Ok(Job(job))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        // SAFETY: we own the handle.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}

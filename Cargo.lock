@@ -5132,6 +5132,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "packetide-engine"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "packetide-core",
+ "packetide-ipc",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "packetide-ipc"
 version = "0.1.0"
 
