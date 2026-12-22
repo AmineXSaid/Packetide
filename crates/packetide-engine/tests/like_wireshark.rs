@@ -245,3 +245,48 @@ fn a_filter_follows_a_live_capture() {
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_packet_knows_its_conversation_and_related_packets() {
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let dir = tmp("about");
+    let e = dissect(&worker, &corpus.join("dhcp.pcap"), &dir.join("a"));
+    let a = e.about(1, None, T).unwrap();
+    assert_eq!((a.first, a.last), (2, 4), "{a:?}");
+    assert_ne!(a.conversation, 0);
+    assert_eq!(a.columns[0], "ip.src == 192.168.0.1");
+    assert_eq!(a.columns[2], "_ws.col.protocol == \"DHCP\"");
+    // Every filter it offers finds the packet.
+    let offered = a.conversations.iter().map(|(_, f)| f);
+    for f in offered.chain(&a.columns).filter(|f| !f.is_empty()) {
+        assert!(run_filter(&e, f).0.contains(&1), "{f}");
+    }
+    assert!(a.conversations.iter().any(|(n, _)| n == "UDP"), "{a:?}");
+    let rows = e.final_rows(0, 4, T).unwrap().unwrap();
+    let in_it = rows
+        .iter()
+        .flatten()
+        .map(|r| r.conversation == a.conversation);
+    assert_eq!(in_it.collect::<Vec<_>>(), [false, true, false, true]);
+    // A field gives the filter that selects it.
+    let roots = e.tree(1, None, 0, T).unwrap().nodes;
+    let ip = roots.iter().find(|n| n.abbrev == "ip").unwrap();
+    let kids = e.tree(1, None, ip.id, T).unwrap().nodes;
+    let ttl = kids.iter().find(|n| n.abbrev == "ip.ttl").unwrap();
+    let v = e.value(1, None, ttl.id, T).unwrap();
+    assert_eq!(v.filter, format!("ip.ttl == {}", v.value));
+    drop(e);
+    // A request and its response name each other.
+    let e = dissect(&worker, &corpus.join("dns+icmp.pcapng.gz"), &dir.join("b"));
+    let about = |f| e.about(f, None, T).unwrap();
+    assert_eq!(about(1).related, [(3, Relation::Response)]);
+    assert_eq!(about(2).related, [(2, Relation::Request)]);
+    assert_eq!(about(3).related, [(5, Relation::Response)]);
+    for f in 0..3 {
+        assert_eq!((about(f).first, about(f).last), (1, 3));
+    }
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}

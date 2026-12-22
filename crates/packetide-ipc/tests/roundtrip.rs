@@ -73,6 +73,7 @@ fn every_request_and_message_round_trips() {
                         bg: [4, 5, 0xffff],
                     }),
                     severity: 6,
+                    conversation: 70_000,
                     ..Default::default()
                 }),
                 None,
@@ -102,6 +103,23 @@ fn every_request_and_message_round_trips() {
             ],
         },
         Message::Pass1Done { frames: 12 },
+        Message::Value {
+            req: 8,
+            value: "GET".into(),
+            filter: "http.request.method == \"GET\"".into(),
+        },
+        Message::About {
+            req: 9,
+            frame: 4,
+            about: About {
+                conversation: 1,
+                first: 1,
+                last: 90,
+                related: vec![(5, Relation::Response), (3, Relation::RetransNext)],
+                columns: ["ip.src == 10.0.0.1".into(), "".into(), "".into(), "".into()],
+                conversations: vec![("IPv4".into(), "ip.addr eq 10.0.0.1".into())],
+            },
+        },
         Message::Tree {
             req: 1,
             frame: 7,

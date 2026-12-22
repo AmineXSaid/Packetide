@@ -19,6 +19,12 @@ impl RelTime {
             digits,
         }
     }
+
+    /// `e`'s time since `before`, the packet shown before it. None if either has no time.
+    pub fn since(before: &FrameIndexEntry, e: &FrameIndexEntry, digits: usize) -> Option<Self> {
+        (before.has_ts() && e.has_ts())
+            .then(|| Self::between((before.ts_secs, before.nsecs()), e, digits))
+    }
 }
 
 impl std::fmt::Display for RelTime {

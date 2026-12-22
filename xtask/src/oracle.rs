@@ -677,7 +677,12 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             ),
         ));
     }
-    if let Some(d) = check_timing(ctx, &engine, file, &dir, &timing, &mut out) {
+    // The Delta column, which `-e` can't name: printed alone, a line for each packet.
+    let mut delta = prefs.clone();
+    delta.push("gui.column.format:\"Delta\",\"%Gt\"".into());
+    let (_, deltas, _) = tshark(ctx, &delta, &["-r", &path])?;
+    let deltas: Vec<&str> = deltas.lines().map(str::trim).collect();
+    if let Some(d) = check_timing(ctx, &engine, file, &dir, &timing, &deltas, &mut out) {
         out.failures.push(("no/time/length".into(), d));
     }
     // Both refuse the file: nothing more to ask.
@@ -1661,13 +1666,14 @@ fn damaged_captures() -> Vec<(&'static str, Vec<u8>)> {
     ]
 }
 
-/// No., Time and Length come from Pass 0's index: compare them with tshark's.
+/// No., Time, Delta and Length come from Pass 0's index: compare them with tshark's.
 fn check_timing(
     ctx: &Ctx,
     engine: &Engine,
     file: &Path,
     dir: &Path,
     theirs: &[[String; 3]],
+    deltas: &[&str],
     out: &mut Outcome,
 ) -> Option<String> {
     use packetide_core::{cache, frames::FrameIndex, pass0, reltime::RelTime};
@@ -1713,7 +1719,15 @@ fn check_timing(
         Ok(b) => b,
         Err(e) => return Some(format!("packet bytes: {e}")),
     };
+    if deltas.len() != theirs.len() {
+        return Some(format!(
+            "tshark printed {} deltas for {} packets",
+            deltas.len(),
+            theirs.len()
+        ));
+    }
     let mut first = None;
+    let mut before = None;
     for (i, [len, time, shown]) in theirs.iter().enumerate() {
         let e = match idx.get(i as u64) {
             Ok(e) => e,
@@ -1743,6 +1757,18 @@ fn check_timing(
         if ours_time != *time && !time.contains('(') {
             return Some(format!("frame {} time {ours_time}, tshark {time}", i + 1));
         }
+        let digits = e.time_digits(&r.sections).unwrap_or(6);
+        let ours_delta = before
+            .replace(e)
+            .and_then(|b| RelTime::since(&b, &e, digits))
+            .map_or(String::new(), |t| t.to_string());
+        if ours_delta != deltas[i] && !deltas[i].contains('(') {
+            return Some(format!(
+                "frame {} Delta column {ours_delta:?}, tshark {:?}",
+                i + 1,
+                deltas[i]
+            ));
+        }
         // The Time column as the app shows it. For a record without a time (the app shows
         // "-") tshark prints what its buffer held before.
         if !e.has_ts() {
@@ -1750,7 +1776,6 @@ fn check_timing(
         }
         let ours_shown = {
             let first = *first.get_or_insert((e.ts_secs, e.nsecs()));
-            let digits = e.time_digits(&r.sections).unwrap_or(6);
             RelTime::between(first, &e, digits).to_string()
         };
         if ours_shown != *shown && !shown.contains('(') {

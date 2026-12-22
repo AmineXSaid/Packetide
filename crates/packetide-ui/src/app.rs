@@ -2,6 +2,7 @@
 //! page, the analyzer and the menus are drawn by the submodules.
 
 mod analyzer;
+mod context;
 mod menus;
 mod welcome;
 
@@ -24,9 +25,10 @@ use crate::dissect::Dissection;
 use crate::filter::{self, Check};
 use crate::model::{Capture, OpenState};
 use crate::motion::{self, Motion};
-use crate::panes::detail_tree::{DetailEvent, DetailTree, Selected};
-use crate::panes::hex_view::{HexView, Source as HexSource};
+use crate::panes::detail_tree::{DetailEvent, DetailTree, FieldMenu, Selected};
+use crate::panes::hex_view::{HexEvent, HexView, Source as HexSource};
 use crate::panes::packet_table::{PacketTable, TableEvent};
+use crate::panes::related::Related;
 use crate::recents::{self, Recent, thousands};
 use crate::settings::{self, Density, Layout, Settings, ThemeChoice};
 use crate::theme::{self, BODY, CAPTION, LABEL, TITLE, palette};
@@ -284,6 +286,8 @@ pub struct Shell {
     /// The worker and its progress (see [`Shell::details_state`]) that couldn't give the
     /// selected packet's details.
     details_failed: Option<(u64, bool)>,
+    /// The packet whose conversation was last asked for, and what the worker knew then.
+    about_state: Option<(u64, u64, bool, bool)>,
     ac: Option<Autocomplete>,
     /// libwireshark's verdict on the filter text it was asked about.
     wcheck: Option<(String, FilterCheck)>,
@@ -303,6 +307,7 @@ pub struct Shell {
     /// The packet to select again once a reloaded file has got to it.
     reselect: Option<u64>,
     menu: Option<menus::OpenMenu>,
+    context: Option<context::ContextMenu>,
     /// Alt went down and nothing else has happened since.
     alt_alone: bool,
     /// Traffic on each interface, by dumpcap's name; collected while the start page is open.
@@ -375,17 +380,34 @@ impl Shell {
 
         let subs = vec![
             cx.observe_window_appearance(window, |_, _, cx| theme::apply(cx)),
-            cx.subscribe(&details, |this, _, ev: &DetailEvent, cx| match ev {
-                DetailEvent::Marks { picked, hovered } => {
-                    let (picked, hovered) = (*picked, *hovered);
-                    this.hex
-                        .update(cx, |x, cx| x.set_marks(picked, hovered, cx));
-                    cx.notify();
-                }
+            cx.subscribe_in(
+                &details,
+                window,
+                |this, _, ev: &DetailEvent, window, cx| match ev {
+                    DetailEvent::Menu(m) => this.open_field_menu(m.clone(), window, cx),
+                    DetailEvent::Marks { picked, hovered } => {
+                        let (picked, hovered) = (*picked, *hovered);
+                        this.hex
+                            .update(cx, |x, cx| x.set_marks(picked, hovered, cx));
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(&hex, window, |this, _, ev: &HexEvent, window, cx| {
+                let HexEvent::Menu(at) = ev;
+                this.open_bytes_menu(*at, window, cx)
             }),
-            cx.subscribe(&table, |this, _, ev: &TableEvent, cx| match ev {
-                TableEvent::Selected(f) => this.on_select(*f, cx),
-            }),
+            cx.subscribe_in(
+                &table,
+                window,
+                |this, _, ev: &TableEvent, window, cx| match ev {
+                    TableEvent::Selected(f) => this.on_select(*f, cx),
+                    TableEvent::Menu { col, at } => this.open_cell_menu(*col, *at, window, cx),
+                    TableEvent::CantSort(why) => {
+                        window.push_notification(Notification::warning(why.clone()), cx)
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &filter,
                 window,
@@ -428,6 +450,7 @@ impl Shell {
             queued: None,
             applied: None,
             details_failed: None,
+            about_state: None,
             ac: None,
             wcheck: None,
             explained: None,
@@ -445,6 +468,7 @@ impl Shell {
             open_error: None,
             reselect: None,
             menu: None,
+            context: None,
             alt_alone: false,
             rates: HashMap::new(),
             stats: None,
@@ -539,6 +563,8 @@ impl Shell {
         self.ac = None;
         self.reselect = None;
         self.details_failed = None;
+        self.about_state = None;
+        self.context = None;
         self.wcheck = None;
         self._wcheck_task = None;
         self.note = None;
@@ -550,6 +576,7 @@ impl Shell {
             s.capture = None;
             s.rows = None;
             s.selected = None;
+            s.related = None;
             s.scroll_y = 0.0;
             s.live = false;
             s.follow_tail = false;
@@ -709,6 +736,7 @@ impl Shell {
             self.check_loaded(c);
             self.restore_selection(c, cx);
             self.keep_filter_current(c, cx);
+            self.keep_related(cx);
             cx.notify();
         }
     }
@@ -819,6 +847,7 @@ impl Shell {
             self.on_select(sel, cx);
         }
         self.keep_filter_current(&c, cx);
+        self.keep_related(cx);
         cx.notify();
     }
 
@@ -898,8 +927,44 @@ impl Shell {
         }
     }
 
+    /// Asks what the selected packet belongs to, for the marks in the packet list: once it is
+    /// dissected, and again when the whole file is known (a reply may come later).
+    fn keep_related(&mut self, cx: &mut Context<Self>) {
+        let sel = self.table.read(cx).state.borrow().selected;
+        let now = sel.zip(self.dissection()).map(|(f, d)| {
+            let e = &d.engine;
+            (f, e.incarnation(), e.reached(f), e.session_done())
+        });
+        if now == self.about_state {
+            return;
+        }
+        self.about_state = now;
+        let (Some((f, _, reached, _)), Some(d)) = (now, self.dissection()) else {
+            self.table.read(cx).state.borrow_mut().related = None;
+            return;
+        };
+        if !reached {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_spawn(async move { d.engine.about(f, None, Duration::from_secs(60)) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.about_state == now {
+                    this.table.update(cx, |t, cx| {
+                        t.state.borrow_mut().related = r.ok().map(|a| Related::new(f, a));
+                        cx.notify();
+                    });
+                }
+            });
+        })
+        .detach();
+    }
+
     fn on_select(&mut self, frame: Option<u64>, cx: &mut Context<Self>) {
         self.details_failed = None;
+        self.keep_related(cx);
         let Some(c) = self.capture.clone() else {
             return;
         };
@@ -2287,6 +2352,7 @@ impl Render for Shell {
         .child(title)
         .child(self.render_menu_bar(cx))
         .child(body)
+        .children(self.render_context())
     }
 }
 
@@ -2532,6 +2598,9 @@ impl Shell {
                             }
                         }
                         "columns" => this.resize_columns(cx),
+                        "sort" => this
+                            .table
+                            .update(cx, |t, cx| t.sort_by(arg.parse().unwrap_or(0), cx)),
                         "pane" => this.focus_pane(1, window, cx),
                         "back" => this.act_history(-1, cx),
                         "about" => this.act_about(&About, window, cx),

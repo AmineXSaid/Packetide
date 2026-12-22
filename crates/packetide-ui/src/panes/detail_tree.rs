@@ -9,7 +9,7 @@ use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
+use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use packetide_core::pcapng::{FrameIndexEntry, InterfaceRecord};
@@ -22,6 +22,7 @@ use crate::panes::hex_view::Span;
 use crate::theme::{self, BODY, LABEL, palette};
 use crate::{assets, settings};
 use packetide_core::reltime::RelTime;
+use packetide_engine::Value;
 
 pub struct Selected {
     pub frame: u64,
@@ -173,6 +174,30 @@ pub enum DetailEvent {
         picked: Option<Span>,
         hovered: Option<Span>,
     },
+    Menu(FieldMenu),
+}
+
+/// The field a context menu was asked for.
+#[derive(Clone)]
+pub struct FieldMenu {
+    pub node: u32,
+    pub label: String,
+    /// As much of its value as the label has.
+    pub value: String,
+    pub abbrev: String,
+    pub at: Point<Pixels>,
+}
+
+impl FieldMenu {
+    fn new(it: &Item, at: Point<Pixels>) -> Self {
+        Self {
+            node: it.id,
+            label: it.label.clone(),
+            value: label_value(&it.label).to_string(),
+            abbrev: it.abbrev.clone(),
+            at,
+        }
+    }
 }
 
 /// A row on screen: `kids[parent][at]`.
@@ -417,21 +442,46 @@ impl DetailTree {
         }));
     }
 
-    /// Copies the field's whole value: the worker's, as its label may be cut short.
-    fn copy_value(&mut self, item: &Item, cx: &mut Context<Self>) {
-        let short = label_value(&item.label).to_string();
-        let (Some(d), Some(sel)) = (self.dissect.clone(), self.selected.as_ref()) else {
+    /// Asks the worker for the whole value of `node`: blocks, so in the background. None if
+    /// there is no worker.
+    pub fn ask_value(
+        &self,
+        node: u32,
+        timeout: Duration,
+    ) -> Option<impl FnOnce() -> std::io::Result<Value> + Send + use<>> {
+        let (d, sel) = (self.dissect.clone()?, self.selected.as_ref()?);
+        let (frame, off) = (sel.frame, sel.peek);
+        Some(move || d.engine.value(frame, off, node, timeout))
+    }
+
+    /// Copies the value of `node`: all of it, though its label is cut at 240 characters.
+    pub fn copy_value(&mut self, node: u32, short: String, cx: &mut Context<Self>) {
+        let Some(ask) = self.ask_value(node, TREE_TIMEOUT) else {
             return cx.write_to_clipboard(ClipboardItem::new_string(short));
         };
-        let (frame, off, node) = (sel.frame, sel.peek, item.id);
         cx.spawn(async move |_, cx| {
-            let v = cx
-                .background_spawn(async move { d.engine.value(frame, off, node, TREE_TIMEOUT) })
-                .await
-                .unwrap_or(short);
+            let v = cx.background_spawn(async move { ask() }).await;
+            let v = v.map_or(short, |v| v.value);
             cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(v)));
         })
         .detach();
+    }
+
+    /// The context menu of the picked field, from the keyboard.
+    fn on_menu_key(&mut self, cx: &mut Context<Self>) {
+        let rows = self.rows();
+        let row = rows
+            .iter()
+            .position(|r| self.item(*r).is_some_and(|i| Some(i.id) == self.picked));
+        let Some((i, it)) = row.and_then(|i| Some((i, self.item(rows[i])?))) else {
+            return;
+        };
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let b = handle.bounds();
+        let y = px((i + 1) as f32 * settings::get().row_h()) + handle.offset().y;
+        let y = y.clamp(px(0.0), b.size.height);
+        let at = b.origin + point(px(24.0), y);
+        cx.emit(DetailEvent::Menu(FieldMenu::new(it, at)));
     }
 
     pub fn set_all(&mut self, open: bool, cx: &mut Context<Self>) {
@@ -535,6 +585,10 @@ impl DetailTree {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if ev.keystroke.key == "menu" {
+            cx.stop_propagation();
+            return self.on_menu_key(cx);
+        }
         if ev.keystroke.modifiers.modified() {
             return;
         }
@@ -669,7 +723,6 @@ impl DetailTree {
         };
         let picked = self.picked == Some(id);
         let (it_click, it_hover, it_menu) = (n.clone(), n.clone(), n.clone());
-        let tree = cx.weak_entity();
         let row = div()
             .id(("node", id))
             .relative()
@@ -759,27 +812,15 @@ impl DetailTree {
         div()
             .id(("menu", id))
             .w_full()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.pick(&it_menu, cx);
+                    cx.emit(DetailEvent::Menu(FieldMenu::new(&it_menu, ev.position)));
+                }),
+            )
             .child(row)
-            .context_menu(move |m, _, _| {
-                let copy = |label: &'static str, text: String| {
-                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-                    })
-                };
-                let (tree, it) = (tree.clone(), it_menu.clone());
-                let m = m
-                    .item(
-                        PopupMenuItem::new("Copy full value").on_click(move |_, _, cx| {
-                            let _ = tree.update(cx, |t, cx| t.copy_value(&it, cx));
-                        }),
-                    )
-                    .item(copy("Copy description", it_menu.label.clone()));
-                if it_menu.abbrev.is_empty() {
-                    m
-                } else {
-                    m.item(copy("Copy field name", it_menu.abbrev.clone()))
-                }
-            })
             .into_any_element()
     }
 }
@@ -837,6 +878,7 @@ impl Render for DetailTree {
             .key_context("PacketDetails")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_action(cx.listener(|this, _: &ShowContextMenu, _, cx| this.on_menu_key(cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),

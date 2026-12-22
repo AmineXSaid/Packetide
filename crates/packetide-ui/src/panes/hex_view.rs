@@ -3,9 +3,11 @@
 //! details is highlighted, and so, more quietly, is the one under the pointer. Bytes are read
 //! off the UI thread.
 
+use std::fmt::Write as _;
 use std::ops::Range;
 use std::sync::Arc;
 
+use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -18,6 +20,124 @@ pub const BYTES_PER_ROW: usize = 16;
 pub struct Source {
     pub name: String,
     pub data: Arc<Vec<u8>>,
+}
+
+pub enum HexEvent {
+    /// The context menu was asked for, at this point.
+    Menu(Point<Pixels>),
+}
+
+impl EventEmitter<HexEvent> for HexView {}
+
+/// The ways Wireshark copies bytes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CopyAs {
+    HexAscii,
+    Hex,
+    Utf8,
+    Ascii,
+    Stream,
+    Base64,
+    CString,
+    CArray,
+}
+
+impl CopyAs {
+    pub const ALL: [(&str, Self); 8] = [
+        ("Copy Bytes as Hex + ASCII Dump", Self::HexAscii),
+        ("…as Hex Dump", Self::Hex),
+        ("…as UTF-8 Text", Self::Utf8),
+        ("…as ASCII Text", Self::Ascii),
+        ("…as a Hex Stream", Self::Stream),
+        ("…as a Base64 String", Self::Base64),
+        ("…as C String", Self::CString),
+        ("…as C Array", Self::CArray),
+    ];
+}
+
+/// `data` as text, laid out as Wireshark's copies are.
+pub fn copy_text(data: &[u8], how: CopyAs) -> String {
+    let printable = |b: u8| (0x20..0x7f).contains(&b);
+    let mut out = String::new();
+    match how {
+        CopyAs::HexAscii | CopyAs::Hex => {
+            for (i, row) in data.chunks(BYTES_PER_ROW).enumerate() {
+                let _ = write!(out, "{:04x}  ", i * BYTES_PER_ROW);
+                for b in row {
+                    let _ = write!(out, " {b:02x}");
+                }
+                if how == CopyAs::HexAscii {
+                    let gap = 3 + 3 * (BYTES_PER_ROW - row.len());
+                    out.extend(std::iter::repeat_n(' ', gap));
+                    out.extend(
+                        row.iter()
+                            .map(|b| if printable(*b) { *b as char } else { '.' }),
+                    );
+                }
+                out.push('\n');
+            }
+        }
+        CopyAs::Utf8 => out.push_str(&String::from_utf8_lossy(data)),
+        CopyAs::Ascii => {
+            let text = |b: &&u8| printable(**b) || matches!(**b, b'\t'..=b'\r');
+            out.extend(data.iter().filter(text).map(|b| *b as char));
+        }
+        CopyAs::Stream => {
+            for b in data {
+                let _ = write!(out, "{b:02x}");
+            }
+        }
+        CopyAs::Base64 => {
+            const DIGITS: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            for c in data.chunks(3) {
+                let at = |i: usize| u32::from(c.get(i).copied().unwrap_or(0));
+                let n = at(0) << 16 | at(1) << 8 | at(2);
+                for i in 0..4 {
+                    out.push(if i <= c.len() {
+                        DIGITS[(n >> (18 - 6 * i) & 63) as usize] as char
+                    } else {
+                        '='
+                    });
+                }
+            }
+        }
+        CopyAs::CString => {
+            out.push('"');
+            for b in data {
+                let short = match b {
+                    b'"' => "\\\"",
+                    b'\\' => "\\\\",
+                    0x07 => "\\a",
+                    0x08 => "\\b",
+                    0x0c => "\\f",
+                    b'\n' => "\\n",
+                    b'\r' => "\\r",
+                    b'\t' => "\\t",
+                    0x0b => "\\v",
+                    b if printable(*b) => {
+                        out.push(*b as char);
+                        continue;
+                    }
+                    b => {
+                        let _ = write!(out, "\\{b:03o}");
+                        continue;
+                    }
+                };
+                out.push_str(short);
+            }
+            out.push('"');
+        }
+        CopyAs::CArray => {
+            out.push_str("unsigned char bytes[] = {");
+            for (i, b) in data.iter().enumerate() {
+                let sep = if i > 0 { ", " } else { "" };
+                let _ = write!(out, "{sep}0x{b:02x}");
+            }
+            out.push_str("};");
+        }
+    }
+    out
 }
 
 /// Bytes a field covers: (data source, start, length).
@@ -133,7 +253,30 @@ impl HexView {
         }
     }
 
+    /// What the context menu copies: the data source, the part of it, and whether that is the
+    /// selected field's.
+    pub fn to_copy(&self) -> Option<(Arc<Vec<u8>>, Range<usize>, bool)> {
+        let data = self.sources.get(self.active)?.data.clone();
+        let field = self
+            .picked
+            .as_ref()
+            .filter(|(ds, _)| *ds == self.active)
+            .map(|(_, r)| r.start.min(data.len())..r.end.min(data.len()))
+            .filter(|r| !r.is_empty());
+        let all = 0..data.len();
+        (!data.is_empty()).then(|| (data, field.clone().unwrap_or(all), field.is_some()))
+    }
+
+    fn on_menu_key(&mut self, cx: &mut Context<Self>) {
+        let b = self.scroll.0.borrow().base_handle.bounds();
+        cx.emit(HexEvent::Menu(b.origin + point(px(24.0), px(24.0))));
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if ev.keystroke.key == "menu" {
+            cx.stop_propagation();
+            return self.on_menu_key(cx);
+        }
         let Some(src) = self.sources.get(self.active) else {
             return;
         };
@@ -291,6 +434,14 @@ impl Render for HexView {
             .key_context("PacketBytes")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_action(cx.listener(|this, _: &ShowContextMenu, _, cx| this.on_menu_key(cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    cx.emit(HexEvent::Menu(ev.position));
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
@@ -346,7 +497,36 @@ impl Render for HexView {
 
 #[cfg(test)]
 mod tests {
-    use super::format_row;
+    use super::{CopyAs, copy_text, format_row};
+
+    #[test]
+    fn bytes_copy_as_wireshark_copies_them() {
+        let to = |how, b: &[u8]| copy_text(b, how);
+        let b = b"GET /\"\r\n\x00\xff0123456789";
+        assert_eq!(
+            to(CopyAs::HexAscii, b),
+            "0000   47 45 54 20 2f 22 0d 0a 00 ff 30 31 32 33 34 35   GET /\"....012345\n\
+             0010   36 37 38 39                                       6789\n"
+        );
+        assert_eq!(to(CopyAs::Hex, b"AB"), "0000   41 42\n");
+        assert_eq!(to(CopyAs::Ascii, b), "GET /\"\r\n0123456789");
+        assert_eq!(to(CopyAs::Utf8, "é".as_bytes()), "é");
+        assert_eq!(to(CopyAs::Stream, b"\x00\xff"), "00ff");
+        assert_eq!(to(CopyAs::CString, b"a\"\n\x00\xff"), r#""a\"\n\000\377""#);
+        assert_eq!(
+            to(CopyAs::CArray, b"\x05\xff"),
+            "unsigned char bytes[] = {0x05, 0xff};"
+        );
+        for (s, coded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+        ] {
+            assert_eq!(to(CopyAs::Base64, s.as_bytes()), coded);
+        }
+    }
 
     #[test]
     fn rows_line_up() {

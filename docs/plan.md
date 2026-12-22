@@ -114,6 +114,8 @@ Instead of keeping two heavy `libwireshark` sessions permanently resident with d
 
 *As built (M2):* a worker of another IPC version, or one whose messages can't be read, is given up on at once with a message. After 32 crashing packets the dissection ends before the next one; the rows so far stay. Fields marked as wanted by one filter are cleared before the next runs, so results don't depend on what ran before.
 
+*As built (M2), packet list:* a click on a column title sorts by it, in the background; by text columns only once the file is fully dissected and with up to 200,000 packets shown, by the others with up to 20 million. The `About` request gives a packet's conversation, the packets it refers to, and the filters its context menu offers (IPC version 9). Colorize Conversation, Follow and Decode As are in the menus, disabled until their milestones.
+
 ---
 
 ## 4. Lock-Free Append-Only Sidecars & Session Epochs

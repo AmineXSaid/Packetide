@@ -44,6 +44,8 @@
 #include <epan/color_filters.h>
 #include <epan/column-info.h>
 #include <epan/column.h>
+#include <epan/conversation.h>
+#include <epan/conversation_filter.h>
 #include <epan/dfilter/dfilter.h>
 #include <epan/epan.h>
 #include <epan/epan_dissect.h>
@@ -67,6 +69,7 @@
 #include <wsutil/filesystem.h>
 #include <wsutil/privileges.h>
 #include <wsutil/socket.h>
+#include <wsutil/str_util.h>
 #include <wsutil/strtoi.h>
 #include <wsutil/time_util.h>
 #include <wsutil/version_info.h>
@@ -184,6 +187,7 @@ static gpointer reader_thread(gpointer data _U_)
 			r->expr = g_strndup((const char *)p + 24, n); /* the parent's field name */
 			break;
 		}
+		case PI_REQ_ABOUT:
 		case PI_REQ_BYTES: NEED(16); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->file_off = rd_u64(p + 8); break;
 		case PI_REQ_FIELDS: NEED(4); r->req = rd_u32(p); break;
 		case PI_REQ_CANCEL: NEED(4); r->req = rd_u32(p); g_atomic_int_set(&g_cancel_req, (gint)r->req); break;
@@ -730,8 +734,103 @@ static void serve_value(const request_t *r)
 	buf_t *b = msg_begin(PI_MSG_VALUE);
 	put_u32(b, r->req);
 	put_str(b, v);
+	char *filter = proto_construct_match_selected_string(fi, sel.edt);
+	put_str(b, filter);
+	wmem_free(NULL, filter);
 	msg_send(b);
 	g_free(v);
+}
+
+static uint32_t conversation_of(epan_dissect_t *edt, const conversation_t **c)
+{
+	*c = find_conversation_pinfo_ro(&edt->pi, 0);
+	return *c ? (*c)->conv_index + 1 : 0;
+}
+
+/* The packets the tree refers to ("Response in", "ACK to"), hidden items included, as the
+ * packet list of Wireshark marks them (ProtoTree's foreachTreeNode). */
+static uint32_t put_related(buf_t *b, const proto_node *parent)
+{
+	uint32_t n = 0;
+	for (const proto_node *c = parent->first_child; c != NULL; c = c->next) {
+		const field_info *fi = PNODE_FINFO(c);
+		if (fi && fi->hfinfo->type == FT_FRAMENUM) {
+			put_u32(b, fvalue_get_uinteger(fi->value));
+			put_u8(b, (uint8_t)GPOINTER_TO_INT(fi->hfinfo->strings));
+			n++;
+		}
+		n += put_related(b, c);
+	}
+	return n;
+}
+
+/* The filter for a column's value: Wireshark's Apply as Filter on a cell. */
+static void put_col_filter(buf_t *b, int col)
+{
+	const char *field = col >= 0 ? cf.cinfo.col_expr.col_expr[col] : NULL;
+	const char *value = field && field[0] ? cf.cinfo.col_expr.col_expr_val[col] : NULL;
+	if (value == NULL && (col == col_proto || col == col_info)) {
+		field = col == col_proto ? "_ws.col.protocol" : "_ws.col.info";
+		value = col_text(col);
+	}
+	if (value == NULL || value[0] == '\0') { put_str(b, ""); return; }
+	const header_field_info *hf = proto_registrar_get_byname(field);
+	char *v = !hf || FT_IS_STRING(hf->type) ? ws_escape_string(NULL, value, true) : wmem_strdup(NULL, value);
+	char *f = g_strdup_printf("%s == %s", field, v);
+	put_str(b, f);
+	g_free(f);
+	wmem_free(NULL, v);
+}
+
+static void put_u32_at(buf_t *b, size_t pos, uint32_t v)
+{
+	for (int i = 0; i < 4; i++) b->data[pos + i] = (uint8_t)(v >> (8 * i));
+}
+
+static void serve_about(const request_t *r)
+{
+	char *e = sel_load(r->frame, r->file_off);
+	if (e) { send_error(r->req, e); g_free(e); return; }
+	if (sel.quarantined) { send_error(r->req, "the packet was skipped"); return; }
+	buf_t *b = msg_begin(PI_MSG_ABOUT);
+	put_u32(b, r->req);
+	put_u32(b, r->frame);
+	const conversation_t *c;
+	put_u32(b, conversation_of(sel.edt, &c));
+	put_u32(b, c ? c->setup_frame : 0);
+	put_u32(b, c ? c->last_frame : 0);
+	size_t n_pos = b->len;
+	put_u32(b, 0);
+	uint32_t n = sel.edt->tree ? put_related(b, (const proto_node *)sel.edt->tree) : 0;
+	put_u32_at(b, n_pos, n);
+	/* Columns need a dissection of their own: the tree's has none. */
+	frame_data *fd = g_peek ? &g_peek_fd : frame_data_sequence_find(cf.provider.frames, r->frame);
+	breadcrumb(2, r->frame);
+	want_afresh(WANTS_ROWS);
+	epan_dissect_t *edt = epan_dissect_new(cf.epan, false, false);
+	epan_dissect_run(edt, cf.cd_t, &sel.rec, fd, &cf.cinfo);
+	col_fill_in(&edt->pi, true, true);
+	breadcrumb(0, 0);
+	put_col_filter(b, col_src);
+	put_col_filter(b, col_dst);
+	put_col_filter(b, col_proto);
+	put_col_filter(b, col_info);
+	epan_dissect_free(edt);
+	n_pos = b->len;
+	put_u32(b, 0);
+	n = 0;
+	for (GList *l = packet_conv_filter_list; l != NULL; l = l->next) {
+		const conversation_filter_t *f = l->data;
+		if (!f->is_filter_valid(&sel.edt->pi, f->user_data)) continue;
+		char *s = f->build_filter_string(&sel.edt->pi, f->user_data);
+		if (s == NULL) continue;
+		put_str(b, f->display_name);
+		put_str(b, s);
+		g_free(s);
+		n++;
+	}
+	put_u32_at(b, n_pos, n);
+	msg_send(b);
 }
 
 static void serve_tree(const request_t *r)
@@ -870,6 +969,8 @@ static void serve_rows(const request_t *r)
 		put_str(b, col_text(col_info));
 		put_color(b, fd->color_filter);
 		put_u8(b, severity_of(edt));
+		const conversation_t *conv;
+		put_u32(b, conversation_of(edt, &conv));
 		epan_dissect_reset(edt);
 	}
 	breadcrumb(0, 0);
@@ -1322,6 +1423,7 @@ static bool handle(request_t *r, uint32_t *available)
 	case PI_REQ_TREE:
 	case PI_REQ_BYTES:
 	case PI_REQ_VALUE:
+	case PI_REQ_ABOUT:
 		if (!g_peek && (r->frame == 0 || r->frame > cf.count)) {
 			if (g_pass1_done || r->frame == 0) {
 				send_error(r->req, "no such frame");
@@ -1333,6 +1435,8 @@ static bool handle(request_t *r, uint32_t *available)
 			serve_tree(r);
 		} else if (r->type == PI_REQ_VALUE) {
 			serve_value(r);
+		} else if (r->type == PI_REQ_ABOUT) {
+			serve_about(r);
 		} else {
 			serve_bytes(r);
 		}

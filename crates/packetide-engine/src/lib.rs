@@ -23,7 +23,7 @@ mod process;
 
 pub use packetide_core::cols::{BLOCK_ROWS, ColBlock, ColRow, RowRef};
 pub use packetide_ipc::{
-    Color, ConfigInput, ConfigKind, DataSource, Field, FieldKind, FinalRow, Node,
+    About, Color, ConfigInput, ConfigKind, DataSource, Field, FieldKind, FinalRow, Node, Relation,
 };
 pub use process::find_worker;
 
@@ -103,6 +103,13 @@ pub struct Tree {
     pub nodes: Vec<Node>,
     /// Answered by the peek worker: no cross-frame state (reassembly, decryption, stream ids).
     pub provisional: bool,
+}
+
+/// A field's whole value, and the filter that selects it (empty for none).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Value {
+    pub value: String,
+    pub filter: String,
 }
 
 #[derive(Clone, Debug)]
@@ -540,7 +547,7 @@ impl Engine {
         at: Option<u64>,
         node: u32,
         timeout: Duration,
-    ) -> io::Result<String> {
+    ) -> io::Result<Value> {
         let peek = match *self.s.tree_src.lock().unwrap() {
             Some((f, peek)) if f == frame => peek,
             _ => return Err(io::Error::other("the packet's tree isn't open")),
@@ -558,7 +565,28 @@ impl Engine {
             abbrev,
         })?;
         match m {
-            Message::Value { value, .. } => Ok(value),
+            Message::Value { value, filter, .. } => Ok(Value { value, filter }),
+            other => Err(self.request_error(other, peek)),
+        }
+    }
+
+    /// What `frame` belongs to. The preview worker sees the packet alone, so from it only
+    /// the filters are any good: no conversation and no related packets then.
+    pub fn about(&self, frame: u64, at: Option<u64>, timeout: Duration) -> io::Result<About> {
+        let peek = self.use_peek(frame);
+        let file_off = self.peek_offset(peek, at)?;
+        let m = self.s.call(peek, timeout, |req| Request::About {
+            req,
+            frame: frame as u32 + 1,
+            file_off,
+        })?;
+        match m {
+            Message::About { about, .. } if peek => Ok(About {
+                columns: about.columns,
+                conversations: about.conversations,
+                ..Default::default()
+            }),
+            Message::About { about, .. } => Ok(about),
             other => Err(self.request_error(other, peek)),
         }
     }
@@ -1309,6 +1337,7 @@ impl Shared {
                 | Message::FilterDone { req, .. }
                 | Message::Rows { req, .. }
                 | Message::Value { req, .. }
+                | Message::About { req, .. }
                 | Message::Error { req, .. } => {
                     self.route(req, m);
                     Ok(())
@@ -1528,6 +1557,7 @@ impl Shared {
                 Message::Tree { req, .. }
                 | Message::Bytes { req, .. }
                 | Message::Value { req, .. }
+                | Message::About { req, .. }
                 | Message::Error { req, .. } => {
                     self.peek.lock().unwrap().reqs.retain(|&r| r != req);
                     self.route(req, m)

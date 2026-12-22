@@ -1,6 +1,8 @@
 pub mod detail_tree;
 pub mod hex_view;
+pub mod order;
 pub mod packet_table;
+pub mod related;
 
 use gpui_kit::*;
 

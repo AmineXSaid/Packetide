@@ -837,6 +837,11 @@ impl Capture {
         Some(RelTime::between((s0, n0), e, self.time_digits(e)))
     }
 
+    /// Time from `a` to `b`: the Delta column. None if either has no time.
+    pub fn time_between(&self, a: &FrameIndexEntry, b: &FrameIndexEntry) -> Option<RelTime> {
+        RelTime::since(a, b, self.time_digits(b))
+    }
+
     /// Digits after the point in `e`'s time: as many as its clock had, as in Wireshark.
     fn time_digits(&self, e: &FrameIndexEntry) -> usize {
         // While Pass 0 runs its interfaces aren't here yet; most clocks count microseconds.

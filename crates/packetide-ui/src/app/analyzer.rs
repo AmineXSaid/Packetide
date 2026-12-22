@@ -505,11 +505,11 @@ impl Shell {
                     .children(popover),
             )
             .children(note)
-            .child(self.render_progress())
+            .child(self.render_progress(cx))
     }
 
     /// What is being worked on: its name and how far it is.
-    fn progress(&self) -> Option<(&'static str, f32)> {
+    fn progress(&self, cx: &App) -> Option<(&'static str, f32)> {
         let c = self.capture.as_ref()?;
         let part = |n: u64, all: u64| (n as f64 / all.max(1) as f64).clamp(0.0, 1.0) as f32;
         let d = c.dissection();
@@ -521,6 +521,9 @@ impl Shell {
         {
             let done = job.scanned.load(Ordering::Relaxed);
             return Some(("Filtering", part(done, c.frame_count())));
+        }
+        if let Some(done) = self.table.read(cx).state.borrow().sorting() {
+            return Some(("Sorting", done));
         }
         // Instant reopens are done before this shows.
         if live || self.opened_at.elapsed() < LOADING_GRACE {
@@ -537,10 +540,10 @@ impl Shell {
             .then(|| ("Analyzing", part(d.rows(), c.frame_count())))
     }
 
-    fn render_progress(&self) -> impl IntoElement + use<> {
+    fn render_progress(&self, cx: &App) -> impl IntoElement + use<> {
         let p = palette();
         div().h(px(2.0)).w_full().children(
-            self.progress()
+            self.progress(cx)
                 .map(|(_, f)| div().h_full().w(relative(f.max(0.01))).bg(p.accent)),
         )
     }
@@ -918,7 +921,7 @@ impl Shell {
                 percent(n, all)
             ));
         }
-        if let Some((what, f)) = self.progress() {
+        if let Some((what, f)) = self.progress(cx) {
             counts.push_str(&format!(" · {what}: {:.0}%", (f * 100.0).floor()));
         } else if let Some(t) = self.load_time.filter(|_| c.live.is_none()) {
             counts.push_str(&format!(" · Load time: {}", duration_text(t)));

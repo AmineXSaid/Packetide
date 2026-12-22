@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 8;
+pub const IPC_VERSION: u32 = 9;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -25,6 +25,7 @@ mod tag {
     pub const QUIT: u8 = 0x08;
     pub const ROWS: u8 = 0x09;
     pub const VALUE: u8 = 0x0A;
+    pub const ABOUT: u8 = 0x0B;
 
     pub const HELLO: u8 = 0x81;
     pub const SLICE: u8 = 0x82;
@@ -38,6 +39,7 @@ mod tag {
     pub const ERROR: u8 = 0x8A;
     pub const ROWS_REPLY: u8 = 0x8B;
     pub const VALUE_REPLY: u8 = 0x8C;
+    pub const ABOUT_REPLY: u8 = 0x8D;
 }
 
 /// Frame numbers are 1-based, as in Wireshark.
@@ -92,6 +94,12 @@ pub enum Request {
         node: u32,
         abbrev: String,
     },
+    /// What `frame` belongs to: see [`About`].
+    About {
+        req: u32,
+        frame: u32,
+        file_off: u64,
+    },
     Quit,
 }
 
@@ -110,6 +118,49 @@ pub struct FinalRow {
     pub info: String,
     pub color: Option<Color>,
     pub severity: u8,
+    /// Its conversation; 0 for none.
+    pub conversation: u32,
+}
+
+/// What a packet belongs to, for the packet list's marks and its context menu.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct About {
+    /// Its conversation (0 for none), and that one's first and last frame.
+    pub conversation: u32,
+    pub first: u32,
+    pub last: u32,
+    /// Frames its fields refer to, in the tree's order.
+    pub related: Vec<(u32, Relation)>,
+    /// Filters for its source, destination, protocol and info columns; empty for none.
+    pub columns: [String; 4],
+    /// Filters for the conversations it is in: (name, filter).
+    pub conversations: Vec<(String, String)>,
+}
+
+/// How a frame is related to the one that refers to it (`ft_framenum_type`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Relation {
+    Other,
+    Request,
+    Response,
+    Ack,
+    DupAck,
+    RetransPrev,
+    RetransNext,
+}
+
+impl Relation {
+    fn from_wire(k: u8) -> Self {
+        match k {
+            1 => Relation::Request,
+            2 => Relation::Response,
+            3 => Relation::Ack,
+            4 => Relation::DupAck,
+            5 => Relation::RetransPrev,
+            6 => Relation::RetransNext,
+            _ => Relation::Other,
+        }
+    }
 }
 
 /// One packet-list row from Pass 1.
@@ -246,6 +297,13 @@ pub enum Message {
     Value {
         req: u32,
         value: String,
+        /// The filter that selects it; empty for none.
+        filter: String,
+    },
+    About {
+        req: u32,
+        frame: u32,
+        about: About,
     },
     /// `req` 0 means the error is about Pass 1 / the session itself.
     Error {
@@ -380,6 +438,15 @@ impl Request {
                     .str(abbrev);
                 w
             }
+            Request::About {
+                req,
+                frame,
+                file_off,
+            } => {
+                let mut w = W::new(tag::ABOUT);
+                w.u32(*req).u32(*frame).u64(*file_off);
+                w
+            }
             Request::Quit => W::new(tag::QUIT),
         };
         w.finish()
@@ -433,6 +500,11 @@ impl Request {
                 file_off: c.u64()?,
                 node: c.u32()?,
                 abbrev: c.str()?,
+            },
+            tag::ABOUT => Request::About {
+                req: c.u32()?,
+                frame: c.u32()?,
+                file_off: c.u64()?,
             },
             tag::QUIT => Request::Quit,
             t => return Err(bad(format!("unknown request type {t:#x}"))),
@@ -580,14 +652,31 @@ impl Message {
                     w.u8(r.is_some() as u8);
                     if let Some(r) = r {
                         w.str(&r.src).str(&r.dst).str(&r.protocol).str(&r.info);
-                        w.color(r.color).u8(r.severity);
+                        w.color(r.color).u8(r.severity).u32(r.conversation);
                     }
                 }
                 w
             }
-            Message::Value { req, value } => {
+            Message::Value { req, value, filter } => {
                 let mut w = W::new(tag::VALUE_REPLY);
-                w.u32(*req).str(value);
+                w.u32(*req).str(value).str(filter);
+                w
+            }
+            Message::About { req, frame, about } => {
+                let mut w = W::new(tag::ABOUT_REPLY);
+                w.u32(*req).u32(*frame);
+                w.u32(about.conversation).u32(about.first).u32(about.last);
+                w.u32(about.related.len() as u32);
+                for (f, k) in &about.related {
+                    w.u32(*f).u8(*k as u8);
+                }
+                for f in &about.columns {
+                    w.str(f);
+                }
+                w.u32(about.conversations.len() as u32);
+                for (name, filter) in &about.conversations {
+                    w.str(name).str(filter);
+                }
                 w
             }
             Message::Error { req, message } => {
@@ -797,6 +886,7 @@ impl Message {
                             info: c.str()?,
                             color: c.color()?,
                             severity: c.u8()?,
+                            conversation: c.u32()?,
                         })
                     });
                 }
@@ -805,7 +895,32 @@ impl Message {
             tag::VALUE_REPLY => Message::Value {
                 req: c.u32()?,
                 value: c.str()?,
+                filter: c.str()?,
             },
+            tag::ABOUT_REPLY => {
+                let (req, frame) = (c.u32()?, c.u32()?);
+                let (conversation, first, last) = (c.u32()?, c.u32()?, c.u32()?);
+                let n = c.count(5)?;
+                let mut related = Vec::with_capacity(n);
+                for _ in 0..n {
+                    related.push((c.u32()?, Relation::from_wire(c.u8()?)));
+                }
+                let columns = [c.str()?, c.str()?, c.str()?, c.str()?];
+                let n = c.count(8)?;
+                let mut conversations = Vec::with_capacity(n);
+                for _ in 0..n {
+                    conversations.push((c.str()?, c.str()?));
+                }
+                let about = About {
+                    conversation,
+                    first,
+                    last,
+                    related,
+                    columns,
+                    conversations,
+                };
+                Message::About { req, frame, about }
+            }
             tag::ERROR => Message::Error {
                 req: c.u32()?,
                 message: c.str()?,

@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 8u
+#define PACKETIDE_IPC_VERSION 9u
 
 /* app -> worker */
 enum {
@@ -27,7 +27,8 @@ enum {
 	PI_REQ_QUIT = 0x08,
 	PI_REQ_ROWS = 0x09,         /* u32 req, u32 first_frame, u32 count; after PASS1_DONE only */
 	PI_REQ_VALUE = 0x0A,        /* as PI_REQ_TREE, for one node: its whole value (a label is cut at
-	                               ITEM_LABEL_LENGTH) */
+	                               ITEM_LABEL_LENGTH) and the filter that selects it */
+	PI_REQ_ABOUT = 0x0B,        /* u32 req, u32 frame, u64 file_off: what the packet belongs to */
 };
 
 /* worker -> app */
@@ -48,8 +49,13 @@ enum {
 	PI_MSG_ERROR = 0x8A,        /* u32 req, str message */
 	PI_MSG_ROWS = 0x8B,         /* u32 req, u32 first_frame, u32 n, n x (u8 ok (0: not dissected, keep
 	                               the Pass 1 row; nothing follows); str src, str dst, str protocol,
-	                               str info, u8 has_color, u16 fg r,g,b, u16 bg r,g,b, u8 severity) */
-	PI_MSG_VALUE = 0x8C,        /* u32 req, str value */
+	                               str info, u8 has_color, u16 fg r,g,b, u16 bg r,g,b, u8 severity,
+	                               u32 conversation (0 = none)) */
+	PI_MSG_VALUE = 0x8C,        /* u32 req, str value, str filter ("": none) */
+	PI_MSG_ABOUT = 0x8D,        /* u32 req, u32 frame, u32 conversation (0 = none), u32 its first
+	                               frame, u32 its last, u32 n, n x (u32 related frame, u8
+	                               ft_framenum_type), 4 x str filter (source, destination, protocol,
+	                               info; "": none), u32 n, n x (str name, str filter) */
 };
 
 /*

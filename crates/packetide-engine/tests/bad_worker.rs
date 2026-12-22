@@ -120,7 +120,7 @@ fn a_fields_whole_value_is_there_though_its_label_is_cut() {
     let kids = e.tree(6, None, rtp.id, t).unwrap().nodes;
     let payload = kids.iter().find(|n| n.abbrev == "rtp.payload").unwrap();
     assert!(payload.label.len() < 320);
-    let v = e.value(6, None, payload.id, t).unwrap();
+    let v = e.value(6, None, payload.id, t).unwrap().value;
     assert_eq!(v.len(), 320);
     assert_eq!(v.len(), payload.len as usize * 2);
     // Old names of protocols are pointed out.

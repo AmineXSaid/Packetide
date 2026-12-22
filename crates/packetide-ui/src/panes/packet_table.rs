@@ -8,10 +8,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
+use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::*;
 
 use crate::dissect::Overview;
 use crate::model::{BLOCK_ROWS, Capture, link_type_name};
+use crate::panes::order::{self, Order, Sort};
+use crate::panes::related::{self, Related};
 use crate::render::addressing::{
     effective_row_height_px_f64, map_scroll_y_dpi, max_scroll_y_dpi, sanitize_scale_factor,
 };
@@ -26,21 +29,25 @@ const SCROLLBAR_W: f32 = 10.0;
 const CHUNK: u32 = BLOCK_ROWS as u32;
 /// The scrollbar's thumb never gets shorter than this, even over 60M rows.
 const MIN_THUMB: f64 = 24.0;
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis(100);
 /// Space left and right of a cell's text.
 const CELL_PAD: f32 = 8.0;
 /// Marks on the scrollbar are placed on this many steps.
 const MARK_STEPS: usize = 2048;
 
 /// (title, numbers: right-aligned, width at the default text size). Info takes the rest.
-const COLS: [(&str, bool, f32); 7] = [
+pub const COLS: [(&str, bool, f32); 8] = [
     ("No.", true, 72.0),
     ("Time", true, 92.0),
+    ("Delta", true, 84.0),
     ("Source", false, 124.0),
     ("Destination", false, 124.0),
     ("Protocol", false, 76.0),
     ("Length", true, 64.0),
     ("Info", false, 0.0),
 ];
+/// Left of a column's title when the list is sorted by it.
+const ARROW_W: f32 = 12.0;
 /// The No. column also holds the row's markers.
 const NO_GUTTER: f32 = 16.0;
 /// Columns fitted to their text get no wider than this many characters.
@@ -64,13 +71,19 @@ fn fit_width(col: usize, chars: usize, advance: f32) -> f32 {
 
 /// Which of [`MARK_STEPS`] steps along the scrollbar have a marked frame, for a list of
 /// `count` rows showing `rows` (or every frame).
-fn mark_steps(frames: &[u64], rows: Option<&[u64]>, count: u64) -> Vec<bool> {
+fn mark_steps(
+    frames: &[u64],
+    rows: Option<&[u64]>,
+    count: u64,
+    order: Option<&Order>,
+) -> Vec<bool> {
     let mut out = vec![false; MARK_STEPS];
     if count == 0 {
         return out;
     }
     let mut set = |row: u64| {
-        if row < count {
+        let row = order.map_or(Some(row), |o| o.place(row));
+        if let Some(row) = row.filter(|r| *r < count) {
             out[(row as u128 * MARK_STEPS as u128 / count as u128) as usize] = true;
         }
     };
@@ -100,6 +113,7 @@ struct Marks {
     overview: Arc<Overview>,
     rows: Option<Arc<Vec<u64>>>,
     count: u64,
+    order: Option<Arc<Order>>,
     steps: Vec<bool>,
 }
 
@@ -117,8 +131,18 @@ pub struct TableState {
     /// Displayed frames (0-based) when a filter is applied.
     pub rows: Option<Arc<Vec<u64>>>,
     pub scroll_y: f64,
+    /// The column the list is sorted by, once that is done.
+    pub sort: Sort,
+    order: Option<Arc<Order>>,
+    sorting: Option<Arc<order::Progress>>,
+    /// `rows` is a filter's whole result: worth sorting.
+    settled: bool,
     /// Selected frame, 0-based.
     pub selected: Option<u64>,
+    /// What the selected packet belongs to, once the worker has said so.
+    pub related: Option<Related>,
+    /// The column clicked last.
+    pub col: usize,
     pub live: bool,
     pub follow_tail: bool,
     /// Row count when the user scrolled away from the live tail.
@@ -130,14 +154,18 @@ pub struct TableState {
     /// Row under the pointer.
     hovered: Option<u64>,
     /// Column widths at the current text size; Info takes the rest.
-    widths: [f32; 6],
+    widths: [f32; 7],
+    /// Each column's left edge and width, as last painted.
+    cells: [(f32, f32); 8],
+    /// Column title under the pointer.
+    over_title: Option<usize>,
     /// Text size the widths are for.
     widths_px: f32,
     fit: Fit,
     marks: Option<Marks>,
     text_cache: ShapedLineCache,
     atlas: AsciiMonoAtlas,
-    s: [String; 4],
+    s: [String; 5],
 }
 
 impl TableState {
@@ -156,7 +184,13 @@ impl TableState {
             capture: None,
             rows: None,
             scroll_y: 0.0,
+            sort: Sort::default(),
+            order: None,
+            sorting: None,
+            settled: true,
             selected: None,
+            related: None,
+            col: 0,
             live: false,
             follow_tail: false,
             unseen_from: None,
@@ -166,6 +200,8 @@ impl TableState {
             over_scrollbar: false,
             hovered: None,
             widths: std::array::from_fn(|i| COLS[i].2),
+            cells: [(0.0, 0.0); 8],
+            over_title: None,
             widths_px: theme::tide::font::DATA_DEFAULT,
             fit: Fit::No,
             marks: None,
@@ -183,7 +219,82 @@ impl TableState {
         }
     }
 
+    fn order(&self) -> Option<&Arc<Order>> {
+        self.order.as_ref().filter(|o| o.len() == self.row_count())
+    }
+
+    /// The rows are other ones: they are sorted again.
+    fn unsort(&mut self) {
+        self.order = None;
+        if let Some(p) = self.sorting.take() {
+            p.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    /// How far a running sort is.
+    pub fn sorting(&self) -> Option<f32> {
+        let p = self.sorting.as_ref()?;
+        let done = p.done.load(std::sync::atomic::Ordering::Relaxed);
+        Some(done as f32 / 1000.0)
+    }
+
+    /// The packet shown before `frame` in the order of capture, for the time between them.
+    fn shown_before(&self, frame: u64) -> Option<u64> {
+        match &self.rows {
+            Some(r) => r
+                .partition_point(|f| *f < frame)
+                .checked_sub(1)
+                .map(|i| r[i]),
+            None => frame.checked_sub(1),
+        }
+    }
+
+    /// The Delta column: the time since the packet shown before. None if there is none.
+    pub fn delta(&self, frame: u64) -> Option<String> {
+        let c = self.capture.as_ref()?;
+        let (e, b) = (c.entry(frame)?, c.entry(self.shown_before(frame)?)?);
+        c.time_between(&b, &e).map(|t| t.to_string())
+    }
+
+    /// What `frame`'s row says, column by column.
+    pub fn texts(&self, frame: u64) -> [String; 8] {
+        let mut out: [String; 8] = Default::default();
+        let Some((c, e)) = self
+            .capture
+            .as_ref()
+            .and_then(|c| Some((c, c.entry(frame)?)))
+        else {
+            return out;
+        };
+        out[order::NO] = (frame + 1).to_string();
+        out[order::TIME] = c
+            .relative_time(&e)
+            .map_or_else(|| "-".into(), |t| t.to_string());
+        out[order::DELTA] = self.delta(frame).unwrap_or_default();
+        out[order::LENGTH] = e.orig_len.to_string();
+        let Some(d) = c.dissection() else { return out };
+        let texts = match d.final_row(frame).as_ref().and_then(|l| l.row()) {
+            Some(r) => [&r.src, &r.dst, &r.protocol, &r.info].map(String::clone),
+            None => d
+                .block(frame)
+                .and_then(|b| {
+                    let r = b.row((frame % BLOCK_ROWS) as usize)?;
+                    Some([r.src, r.dst, r.protocol, r.info].map(String::from))
+                })
+                .unwrap_or_default(),
+        };
+        let cols = [order::SRC, order::DST, order::PROTOCOL, order::INFO];
+        for (col, text) in cols.into_iter().zip(texts) {
+            out[col] = text;
+        }
+        out
+    }
+
     pub fn frame_at(&self, row: u64) -> Option<u64> {
+        let row = match self.order() {
+            Some(o) => o.row(row)?,
+            None => row,
+        };
         match &self.rows {
             Some(r) => r.get(row as usize).copied(),
             None => (row < self.row_count()).then_some(row),
@@ -191,14 +302,18 @@ impl TableState {
     }
 
     pub fn row_of_frame(&self, frame: u64) -> Option<u64> {
-        match &self.rows {
+        let row = match &self.rows {
             Some(r) => r.binary_search(&frame).ok().map(|i| i as u64),
             None => (frame < self.row_count()).then_some(frame),
-        }
+        }?;
+        self.order().map_or(Some(row), |o| o.place(row))
     }
 
     /// A new capture is shown: back to the default columns, widened once its rows are here.
     pub fn reset_columns(&mut self) {
+        self.unsort();
+        self.sort = Sort::default();
+        self.settled = true;
         let k = settings::get().data_px / theme::tide::font::DATA_DEFAULT;
         self.widths = std::array::from_fn(|i| COLS[i].2 * k);
         self.widths_px = settings::get().data_px;
@@ -292,6 +407,8 @@ impl TableState {
     /// it is still displayed.
     pub fn set_rows(&mut self, rows: Option<Arc<Vec<u64>>>) {
         let keep = self.selected;
+        self.unsort();
+        self.settled = true;
         self.rows = rows;
         match keep.and_then(|f| self.row_of_frame(f)) {
             Some(row) => {
@@ -336,6 +453,8 @@ impl TableState {
     /// Shows the first matches of a filter that is still running. The selection stays, though
     /// its packet may not have come up yet.
     pub fn begin_rows(&mut self, rows: Vec<u64>) {
+        self.unsort();
+        self.settled = false;
         self.rows = Some(Arc::new(rows));
         self.scroll_y = 0.0;
         self.restart_unseen();
@@ -343,7 +462,11 @@ impl TableState {
 
     /// More matches of the filter shown: nothing on screen moves.
     pub fn extend_rows(&mut self, more: Vec<u64>) {
-        if let Some(rows) = self.rows.as_mut().filter(|_| !more.is_empty()) {
+        if more.is_empty() {
+            return;
+        }
+        self.unsort();
+        if let Some(rows) = self.rows.as_mut() {
             Arc::make_mut(rows).extend(more);
         }
     }
@@ -351,6 +474,7 @@ impl TableState {
     /// The filter has checked every packet: goes to the selected one, unless the user has
     /// moved on, or lets go of it if the filter hides it.
     pub fn settle_rows(&mut self) {
+        self.settled = true;
         let Some(f) = self.selected else {
             // Unless the user has scrolled on already.
             if self.scroll_y == 0.0 {
@@ -374,6 +498,8 @@ impl TableState {
         let top = (self.scroll_y / rh).floor();
         let anchor = self.frame_at(top as u64);
         let into = self.scroll_y - top * rh;
+        self.unsort();
+        self.settled = true;
         self.rows = Some(Arc::new(rows));
         if let (Some(a), Some(r)) = (anchor, &self.rows) {
             let at = r.partition_point(|f| *f < a);
@@ -395,6 +521,23 @@ impl TableState {
         self.selected = Some(f);
         self.ensure_visible(row);
         Some(f)
+    }
+
+    /// The column at `x` in the window.
+    fn col_at(&self, x: Pixels) -> Option<usize> {
+        let x = f32::from(x - self.bounds?.origin.x);
+        self.cells
+            .iter()
+            .position(|(at, w)| (*at..at + w).contains(&x))
+    }
+
+    /// The title at `at`.
+    fn title_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let y = at.y - self.bounds?.origin.y;
+        (px(0.0)..px(HEADER_H))
+            .contains(&y)
+            .then(|| self.col_at(at.x))
+            .flatten()
     }
 
     fn on_scrollbar(&self, at: Point<Pixels>) -> bool {
@@ -443,6 +586,13 @@ fn thumb_h(body_h: f64, rows: u64, row_h: f64) -> f64 {
 
 pub enum TableEvent {
     Selected(Option<u64>),
+    /// The context menu of a cell of the selected row was asked for, at this point.
+    Menu {
+        col: usize,
+        at: Point<Pixels>,
+    },
+    /// Why the list can't be sorted by a column.
+    CantSort(String),
 }
 
 pub struct PacketTable {
@@ -466,7 +616,133 @@ impl PacketTable {
         cx.notify();
     }
 
+    /// A click on the title of `col`.
+    pub fn sort_by(&mut self, col: usize, cx: &mut Context<Self>) {
+        let mut s = self.state.borrow_mut();
+        if s.live && s.capture.as_ref().is_some_and(|c| c.is_indexing()) {
+            cx.emit(TableEvent::CantSort(
+                "The list can be sorted once the capture is stopped.".into(),
+            ));
+            return;
+        }
+        let sort = s.sort.clicked(col);
+        s.unsort();
+        s.sort = sort;
+        if sort.is_natural()
+            && let Some(f) = s.selected
+        {
+            s.go_to_frame(f);
+        }
+        cx.notify();
+    }
+
+    /// Sorts what is shown if it isn't, once that is possible.
+    fn keep_sorted(&mut self, cx: &mut Context<Self>) {
+        let mut s = self.state.borrow_mut();
+        let by = s.sort;
+        let count = s.row_count();
+        if by.is_natural() || s.sorting.is_some() || !s.settled || s.order().is_some() {
+            return;
+        }
+        let Some(c) = s.capture.clone().filter(|c| !c.is_indexing()) else {
+            return;
+        };
+        if count > by.max_rows() {
+            s.sort = Sort::default();
+            cx.emit(TableEvent::CantSort(format!(
+                "{} can be sorted with up to {} packets shown. Filter the list first.",
+                COLS[by.col].0,
+                crate::recents::thousands(by.max_rows()),
+            )));
+            return;
+        }
+        if !order::is_ready(&c, by) {
+            return;
+        }
+        let progress = Arc::new(order::Progress::default());
+        s.sorting = Some(progress.clone());
+        // Its progress shows in the status bar.
+        let (seen, sorting) = (progress.clone(), self.state.clone());
+        cx.spawn(async move |this, cx| {
+            loop {
+                let wait = cx.background_executor().timer(PROGRESS_EVERY);
+                wait.await;
+                let on = |s: &TableState| {
+                    let now = s.sorting.as_ref();
+                    now.is_some_and(|p| Arc::ptr_eq(p, &seen))
+                };
+                if !on(&sorting.borrow()) || this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let (rows, state) = (s.rows.clone(), self.state.clone());
+        cx.spawn(async move |this, cx| {
+            let p = progress.clone();
+            let r = cx
+                .background_spawn(async move {
+                    order::sort(&c, rows.as_deref().map(|r| r.as_slice()), count, by, &p)
+                })
+                .await;
+            let _ = this.update(cx, |_, cx| {
+                let mut s = state.borrow_mut();
+                // Anything that changed the rows or the sort has taken this one off.
+                if !s
+                    .sorting
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &progress))
+                {
+                    return;
+                }
+                s.sorting = None;
+                match r {
+                    Ok(Some(o)) => {
+                        s.order = Some(Arc::new(o));
+                        match s.selected {
+                            Some(f) => {
+                                s.go_to_frame(f);
+                            }
+                            None => s.scroll_y = 0.0,
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        s.sort = Sort::default();
+                        cx.emit(TableEvent::CantSort(format!(
+                            "The list couldn't be sorted: {e}."
+                        )));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The context menu of the selected row, from the keyboard.
+    fn on_menu_key(&mut self, cx: &mut Context<Self>) {
+        let at = {
+            let s = self.state.borrow();
+            let (Some(b), Some(row)) = (s.bounds, s.selected_row()) else {
+                return;
+            };
+            let y = (row + 1) as f64 * s.row_h() - s.scroll_y;
+            let y = y.clamp(0.0, s.body_h()) as f32 + HEADER_H;
+            let x = s.cells[s.col].0 + CELL_PAD;
+            (s.col, b.origin + point(px(x), px(y)))
+        };
+        cx.emit(TableEvent::Menu {
+            col: at.0,
+            at: at.1,
+        });
+    }
+
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if ev.keystroke.key == "menu" {
+            cx.stop_propagation();
+            return self.on_menu_key(cx);
+        }
         if ev.keystroke.modifiers.modified() {
             return;
         }
@@ -498,6 +774,7 @@ impl PacketTable {
 
 impl Render for PacketTable {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keep_sorted(cx);
         let state = self.state.clone();
         let focused = self.focus.is_focused(window);
         div()
@@ -507,6 +784,34 @@ impl Render for PacketTable {
             .size_full()
             .overflow_hidden()
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_action(cx.listener(|this, _: &ShowContextMenu, _, cx| this.on_menu_key(cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    let (row, col) = {
+                        let s = this.state.borrow();
+                        if s.on_scrollbar(ev.position) {
+                            return;
+                        }
+                        (
+                            s.row_at_y(f64::from(ev.position.y)),
+                            s.col_at(ev.position.x).unwrap_or(order::INFO),
+                        )
+                    };
+                    let Some(row) = row else { return };
+                    cx.stop_propagation();
+                    this.state.borrow_mut().col = col;
+                    // Acts on the row it is over, so that one is selected.
+                    if this.state.borrow().selected_row() != Some(row) {
+                        this.select(row, cx);
+                    }
+                    cx.emit(TableEvent::Menu {
+                        col,
+                        at: ev.position,
+                    });
+                }),
+            )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 let mut s = this.state.borrow_mut();
                 let dy = match ev.delta {
@@ -520,19 +825,25 @@ impl Render for PacketTable {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
-                    let (on_bar, row) = {
+                    let (title, on_bar, row) = {
                         let s = this.state.borrow();
                         (
+                            s.title_at(ev.position),
                             s.on_scrollbar(ev.position),
                             s.row_at_y(f64::from(ev.position.y)),
                         )
                     };
-                    if on_bar {
+                    if let Some(col) = title {
+                        this.sort_by(col, cx);
+                    } else if on_bar {
                         let mut s = this.state.borrow_mut();
                         s.dragging_scrollbar = true;
                         s.scrollbar_drag(f64::from(ev.position.y));
                         cx.notify();
                     } else if let Some(r) = row {
+                        if let Some(col) = this.state.borrow().col_at(ev.position.x) {
+                            this.state.borrow_mut().col = col;
+                        }
                         this.select(r, cx);
                     }
                 }),
@@ -552,15 +863,16 @@ impl Render for PacketTable {
                 let row = (!over)
                     .then(|| s.row_at_y(f64::from(ev.position.y)))
                     .flatten();
-                if (over, row) != (s.over_scrollbar, s.hovered) {
-                    (s.over_scrollbar, s.hovered) = (over, row);
+                let title = s.title_at(ev.position);
+                if (over, row, title) != (s.over_scrollbar, s.hovered, s.over_title) {
+                    (s.over_scrollbar, s.hovered, s.over_title) = (over, row, title);
                     cx.notify();
                 }
             }))
             .on_hover(cx.listener(|this, on: &bool, _, cx| {
                 if !on {
                     let mut s = this.state.borrow_mut();
-                    (s.over_scrollbar, s.hovered) = (false, None);
+                    (s.over_scrollbar, s.hovered, s.over_title) = (false, None, None);
                     cx.notify();
                 }
             }))
@@ -682,12 +994,13 @@ impl Element for TableElement {
         s.widths[0] = s.widths[0].max(fit_width(0, digits, advance));
         let mut x = 0.0;
         // Each column's left edge and width.
-        let cells: [(f32, f32); 7] = std::array::from_fn(|i| {
+        let cells: [(f32, f32); 8] = std::array::from_fn(|i| {
             let w = s.widths.get(i).copied().unwrap_or((content_w - x).max(0.0));
             let at = x;
             x += w;
             (at, w)
         });
+        s.cells = cells;
 
         // Header
         let header = Bounds::new(bounds.origin, size(bounds.size.width, header_h));
@@ -699,7 +1012,22 @@ impl Element for TableElement {
             ),
             p.border,
         ));
-        let mut titles = [0.0f32; 7];
+        if let Some(i) = s.over_title {
+            let (x, w) = cells[i];
+            let over = Bounds::new(
+                point(bounds.origin.x + px(x), bounds.origin.y),
+                size(px(w), header_h - phys),
+            );
+            window.paint_quad(fill(over, p.hover));
+        }
+        // Dim until the rows are in that order.
+        let sort = s.sort;
+        let arrow = if sort.is_natural() || s.order().is_some() {
+            p.text
+        } else {
+            p.disabled
+        };
+        let mut titles = [0.0f32; 8];
         for (i, ((title, right, _), (x, w))) in COLS.iter().zip(cells).enumerate() {
             let cell = Bounds::new(
                 point(bounds.origin.x + px(x + CELL_PAD), bounds.origin.y),
@@ -724,6 +1052,27 @@ impl Element for TableElement {
                     px(0.0)
                 };
                 titles[i] = f32::from(line.width).ceil() + 2.0 * CELL_PAD;
+                let mut dx = dx;
+                if sort.col == i {
+                    titles[i] += ARROW_W;
+                    // After the title, or at the edge where the title ends at it.
+                    let mut x = dx + line.width + px(4.0);
+                    if *right {
+                        dx -= px(ARROW_W);
+                        x -= px(ARROW_W);
+                    }
+                    let y = cell.origin.y + px(12.0);
+                    let (base, tip) = if sort.desc { (-2.5, 2.5) } else { (2.5, -2.5) };
+                    let at = |x2: f32, y2: f32| point(cell.origin.x + x + px(x2), y + px(y2));
+                    let mut b = PathBuilder::fill();
+                    b.move_to(at(0.0, base));
+                    b.line_to(at(8.0, base));
+                    b.line_to(at(4.0, tip));
+                    b.close();
+                    if let Ok(path) = b.build() {
+                        window.paint_path(path, arrow);
+                    }
+                }
                 let _ = line.paint(
                     point(cell.origin.x + dx, cell.origin.y + px(4.0)),
                     px(16.0),
@@ -785,13 +1134,16 @@ impl Element for TableElement {
             }
         }
         let selected = s.selected;
+        let natural = s.sort.is_natural();
+        let kept = s.related.take();
+        let related = kept.as_ref().filter(|r| selected == Some(r.frame));
         let hovered = s.hovered.filter(|_| !s.dragging_scrollbar);
         let has_iface_names = capture.interface(0).is_some();
         // Longest text on screen per column, and whether every row had its columns.
-        let mut longest = [0usize; 6];
+        let mut longest = [0usize; 7];
         let mut complete = true;
         let mut scratch = std::mem::take(&mut s.s);
-        let [s_no, s_time, s_len, s_info] = &mut scratch;
+        let [s_no, s_time, s_delta, s_len, s_info] = &mut scratch;
 
         window.with_content_mask(
             Some(ContentMask {
@@ -812,7 +1164,9 @@ impl Element for TableElement {
                     let Some(e) = capture.entry(frame) else {
                         // Block still loading: quiet skeleton bars, no text.
                         complete = false;
-                        for (ci, w) in [32.0, 64.0, 96.0, 96.0, 48.0, 24.0].into_iter().enumerate()
+                        for (ci, w) in [32.0, 64.0, 56.0, 96.0, 96.0, 48.0, 24.0]
+                            .into_iter()
+                            .enumerate()
                         {
                             window.paint_quad(fill(
                                 Bounds::new(
@@ -835,6 +1189,17 @@ impl Element for TableElement {
                             let _ = write!(s_time, "{t}");
                         }
                         None => s_time.push('-'),
+                    }
+                    s_delta.clear();
+                    if let Some(before) = s.shown_before(frame) {
+                        match capture.entry(before) {
+                            Some(b) => {
+                                if let Some(t) = capture.time_between(&b, &e) {
+                                    let _ = write!(s_delta, "{t}");
+                                }
+                            }
+                            None => complete = false,
+                        }
                     }
                     s_len.clear();
                     let _ = write!(s_len, "{}", e.orig_len);
@@ -915,6 +1280,23 @@ impl Element for TableElement {
                         }
                     }
 
+                    if let Some(r) = related {
+                        // A line between two packets means something only while they are in
+                        // the order they came in.
+                        let conv = last.as_ref().and_then(|l| l.row()).map(|r| r.conversation);
+                        if natural && let Some(l) = r.line(frame, conv) {
+                            let ink = if l == related::Line::Past {
+                                p.secondary
+                            } else {
+                                p.accent
+                            };
+                            related::paint_line(l, rb, ink, window);
+                        }
+                        if let Some(k) = r.relation(frame) {
+                            related::paint_relation(k, rb, p.secondary, window);
+                        }
+                    }
+
                     let quarantined = row_cols.as_ref().is_some_and(|r| r.quarantined);
                     let fg = if is_sel {
                         p.text
@@ -940,9 +1322,10 @@ impl Element for TableElement {
                         s_info.push_str(r.info);
                     }
                     let early = if row_cols.is_some() { fg } else { p.secondary };
-                    let texts: [(&str, Hsla); 7] = [
+                    let texts: [(&str, Hsla); 8] = [
                         (s_no, no_fg),
                         (s_time, fg),
+                        (s_delta, fg),
                         (src, fg),
                         (dst, fg),
                         (proto, early),
@@ -1043,6 +1426,7 @@ impl Element for TableElement {
             window.request_animation_frame();
         }
         s.s = scratch;
+        s.related = kept;
         if let Some(b) = &mut s.bench
             && s.capture.as_ref().is_some_and(|c| !c.is_indexing())
         {
@@ -1084,12 +1468,27 @@ impl Element for TableElement {
                 (None, None) => true,
                 _ => false,
             };
+            let order = s.order().cloned();
+            let same_order = |a: &Option<Arc<Order>>| match (a, &order) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
             let fresh = s.marks.as_ref().is_some_and(|m| {
-                Arc::ptr_eq(&m.overview, &o) && same_rows(&m.rows, &s.rows) && m.count == count
+                Arc::ptr_eq(&m.overview, &o)
+                    && same_rows(&m.rows, &s.rows)
+                    && m.count == count
+                    && same_order(&m.order)
             });
             if !fresh {
                 s.marks = Some(Marks {
-                    steps: mark_steps(&o.errors, s.rows.as_deref().map(|r| r.as_slice()), count),
+                    steps: mark_steps(
+                        &o.errors,
+                        s.rows.as_deref().map(|r| r.as_slice()),
+                        count,
+                        order.as_deref(),
+                    ),
+                    order,
                     overview: o,
                     rows: s.rows.clone(),
                     count,
@@ -1140,7 +1539,7 @@ impl Element for TableElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{MARK_STEPS, MIN_THUMB, fit_width, mark_steps, thumb_h};
+    use super::{MARK_STEPS, MIN_THUMB, Order, fit_width, mark_steps, thumb_h};
 
     #[test]
     fn columns_fit_their_text() {
@@ -1160,14 +1559,23 @@ mod tests {
                 .collect()
         };
         let n = MARK_STEPS as u64;
-        assert_eq!(on(mark_steps(&[0, n], None, 2 * n)), [0, MARK_STEPS / 2]);
-        // Filtered: frame 7 is row 1 of 2, whichever list is shorter.
-        assert_eq!(on(mark_steps(&[7], Some(&[3, 7]), 2)), [MARK_STEPS / 2]);
         assert_eq!(
-            on(mark_steps(&[1, 2, 7, 9], Some(&[3, 7]), 2)),
+            on(mark_steps(&[0, n], None, 2 * n, None)),
+            [0, MARK_STEPS / 2]
+        );
+        // Filtered: frame 7 is row 1 of 2, whichever list is shorter.
+        assert_eq!(
+            on(mark_steps(&[7], Some(&[3, 7]), 2, None)),
             [MARK_STEPS / 2]
         );
-        assert!(on(mark_steps(&[1], None, 0)).is_empty());
+        assert_eq!(
+            on(mark_steps(&[1, 2, 7, 9], Some(&[3, 7]), 2, None)),
+            [MARK_STEPS / 2]
+        );
+        assert!(on(mark_steps(&[1], None, 0, None)).is_empty());
+        // Sorted the other way round, the last packet's mark is at the top.
+        let back = Order::Reversed(n);
+        assert_eq!(on(mark_steps(&[n - 1], None, n, Some(&back))), [0]);
     }
 
     #[test]
