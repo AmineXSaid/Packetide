@@ -298,6 +298,29 @@ static int deliberate_exit(int code)
 static capture_file cf;
 static int col_src = -1, col_dst = -1, col_proto = -1, col_info = -1;
 static int hf_expert_severity = -1;
+/* The fields that show the matching coloring rule, -1 when unknown. */
+static const char *const COLOR_FIELDS[] = {
+	"frame.coloring_rule.count", "frame.coloring_rule.name",
+	"frame.coloring_rule.string", "frame.coloring_rule.disabled",
+};
+static int hf_color[G_N_ELEMENTS(COLOR_FIELDS)];
+
+/* Makes the next dissection of `fd` with `edt` match the coloring rules again. A frame can
+ * match another rule once the rest of the file is known (reassembly, protocols found later),
+ * so Wireshark does this for the packet it shows (cf_select_packet). */
+static void recolor(epan_dissect_t *edt, frame_data *fd)
+{
+	if (!color_filters_used()) return;
+	color_filters_prime_edt(edt);
+	fd->need_colorize = 1;
+}
+
+static bool wants_color(const dfilter_t *df)
+{
+	for (size_t i = 0; i < G_N_ELEMENTS(COLOR_FIELDS); i++)
+		if (hf_color[i] >= 0 && packetide_dfilter_tests_field(df, hf_color[i])) return true;
+	return false;
+}
 static GHashTable *g_skip; /* quarantined frames (GUINT_TO_POINTER) */
 /* Frames whose tree or filter dissection crashed: Pass 1 still dissects them (it didn't
  * crash there), but trees and filters don't. */
@@ -601,6 +624,7 @@ static char *sel_load(uint32_t frame, uint64_t file_off)
 		sel.nodes = g_array_new(FALSE, FALSE, sizeof(tnode_t));
 		breadcrumb(2, frame);
 		sel.edt = epan_dissect_new(cf.epan, true, true);
+		recolor(sel.edt, &g_peek_fd);
 		epan_dissect_run(sel.edt, cf.cd_t, &sel.rec, &g_peek_fd, NULL);
 		breadcrumb(0, 0);
 		if (sel.edt->tree) flatten((proto_node *)sel.edt->tree, 0);
@@ -620,6 +644,7 @@ static char *sel_load(uint32_t frame, uint64_t file_off)
 	}
 	breadcrumb(2, frame);
 	sel.edt = epan_dissect_new(cf.epan, true, true);
+	recolor(sel.edt, fd);
 	epan_dissect_run(sel.edt, cf.cd_t, &sel.rec, fd, NULL);
 	breadcrumb(0, 0);
 	if (sel.edt->tree) flatten((proto_node *)sel.edt->tree, 0);
@@ -815,6 +840,7 @@ typedef struct {
 	uint64_t *upper; /* Upper(F) frame bitmap (--prune, Pass 1 done), or NULL: no pruning */
 	uint32_t upper_frames;
 	bool need_cols;
+	bool need_color; /* the filter tests the coloring rule */
 	wtap_rec rec;
 	epan_dissect_t *edt;
 	frame_data ref_frame;
@@ -878,6 +904,7 @@ static void serve_apply(const request_t *r)
 			packetide_upper_eval_bitmaps(dfilter_get_upper_spec(df), g_proto_bm, cf.count, j->upper);
 		}
 		j->need_cols = dfilter_requires_columns(df);
+		j->need_color = wants_color(df);
 		wtap_rec_init(&j->rec, DEFAULT_INIT_BUFFER_SIZE_2048);
 		j->edt = epan_dissect_new(cf.epan, true, false);
 	}
@@ -930,6 +957,7 @@ static bool job_step(fjob_t *j, uint32_t budget, bool more_coming)
 		breadcrumb(3, fn);
 		cf.provider.prev_cap = fn > 1 ? frame_data_sequence_find(cf.provider.frames, fn - 1) : NULL;
 		epan_dissect_prime_with_dfilter(j->edt, j->df);
+		if (j->need_color) recolor(j->edt, fd);
 		/* This run sees only the frames it displays, as `tshark -2 -Y` does; the frame
 		 * list keeps the unfiltered view the packet list and trees show. */
 		const uint32_t keep_prev_dis = fd->prev_dis_num, keep_ref = fd->frame_ref_num;
@@ -1266,6 +1294,8 @@ packetide_serve_main(int argc, char *argv[])
 	g_frame_bitset = g_new0(uint64_t, g_proto_words ? g_proto_words : 1);
 	g_proto_bm = g_new0(uint64_t *, g_num_protos > 0 ? g_num_protos : 1);
 	hf_expert_severity = proto_registrar_get_id_byname("_ws.expert.severity");
+	for (size_t i = 0; i < G_N_ELEMENTS(COLOR_FIELDS); i++)
+		hf_color[i] = proto_registrar_get_id_byname(COLOR_FIELDS[i]);
 
 	cap_file_init(&cf);
 	build_column_format_array(&cf.cinfo, prefs_p->num_cols, true);

@@ -81,6 +81,8 @@ const FILTERS: &[&str] = &[
     "sip || rtp",
     "frame.len - 14 > 100",
     "tcp.srcport == tcp.dstport",
+    "frame.coloring_rule.name == \"TCP\"",
+    "frame.coloring_rule.name == \"HTTP\" || frame.coloring_rule.name == \"UDP\"",
 ];
 
 /// Filter applied while Pass 1 is still running: its result must still be `tshark -2`'s.
@@ -865,23 +867,13 @@ fn diff_cols(ours: &[[String; 4]], theirs: &[[String; 4]]) -> Option<String> {
 
 /// tshark's matches for `f` after both passes; `None` if tshark rejects the filter.
 fn tshark_filter(ctx: &Ctx, prefs: &[String], path: &str, f: &str) -> io::Result<(bool, Vec<u64>)> {
-    let (code, stdout, _) = tshark_code(
-        ctx,
-        prefs,
-        &[
-            "-2",
-            "-R",
-            FIRST_PASS_TREE,
-            "-r",
-            path,
-            "-Y",
-            f,
-            "-T",
-            "fields",
-            "-e",
-            "frame.number",
-        ],
-    )?;
+    let mut args = vec!["-2", "-R", FIRST_PASS_TREE, "-r", path, "-Y", f];
+    // tshark applies the coloring rules, which these fields show, only with --color.
+    if f.contains("coloring_rule") {
+        args.push("--color");
+    }
+    args.extend(["-T", "fields", "-e", "frame.number"]);
+    let (code, stdout, _) = tshark_code(ctx, prefs, &args)?;
     // WS_EXIT_INVALID_FILTER
     let compile_error = code == 4 && stdout.trim().is_empty();
     Ok((

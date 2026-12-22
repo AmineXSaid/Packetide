@@ -473,3 +473,9 @@ packetide_upper_eval_bitmaps(const packetide_upper_spec_t *spec,
 	eval_node(spec->root, spec->bitset_words, spec->num_protos,
 		  proto_frame_bitmaps, num_frames, frame_words, out_frame_bitmap);
 }
+
+bool
+packetide_dfilter_tests_field(const struct epan_dfilter *df, int hfid)
+{
+	return dfilter_interested_in_field(df, hfid);
+}

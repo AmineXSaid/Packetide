@@ -64,6 +64,13 @@ WS_DLL_PUBLIC void packetide_upper_eval_bitmaps(const packetide_upper_spec_t *sp
 						size_t num_frames,
 						uint64_t *out_frame_bitmap);
 
+/**
+ * Return true if the compiled filter tests field `hfid`. Wireshark has this as
+ * dfilter_interested_in_field(), which libwireshark doesn't export.
+ */
+struct epan_dfilter;
+WS_DLL_PUBLIC bool packetide_dfilter_tests_field(const struct epan_dfilter *df, int hfid);
+
 #ifdef __cplusplus
 }
 #endif
