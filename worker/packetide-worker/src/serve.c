@@ -59,6 +59,7 @@
 #include <epan/timestamp.h>
 
 #include <wiretap/wtap.h>
+#include <wiretap/pcap-encap.h>
 
 #include <wsutil/bits_ctz.h>
 #include <wsutil/cmdarg_err.h>
@@ -175,7 +176,12 @@ static gpointer reader_thread(gpointer data _U_)
 #define NEED(n) do { if (left < (n)) goto bad; } while (0)
 		switch (r->type) {
 		case PI_REQ_ADVANCE: NEED(4); r->frame = rd_u32(p); break;
-		case PI_REQ_TREE: NEED(20); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->file_off = rd_u64(p + 8); r->node = rd_u32(p + 16); break;
+		case PI_REQ_TREE: {
+			NEED(24); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->file_off = rd_u64(p + 8); r->node = rd_u32(p + 16);
+			uint32_t n = rd_u32(p + 20); NEED(24 + (size_t)n);
+			r->expr = g_strndup((const char *)p + 24, n); /* the parent's field name */
+			break;
+		}
 		case PI_REQ_BYTES: NEED(16); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->file_off = rd_u64(p + 8); break;
 		case PI_REQ_FIELDS: NEED(4); r->req = rd_u32(p); break;
 		case PI_REQ_CANCEL: NEED(4); r->req = rd_u32(p); g_atomic_int_set(&g_cancel_req, (gint)r->req); break;
@@ -259,7 +265,11 @@ static void abort_exit(int sig _U_) { _exit(PI_EXIT_ABORT); }
 /* The capture is still being written: filters run on what's there (one pass). */
 static bool g_live;
 
-static uint32_t g_test_crash_frame; /* PACKETIDE_TEST_CRASH_FRAME: crash in Pass 1 on this frame */
+#ifdef PACKETIDE_TEST_HOOKS
+/* PACKETIDE_TEST_CRASH_FRAME: crash in Pass 1 on this frame. Only in packetide-worker-test,
+ * the build Packetide's tests use; the shipped worker has no such switch. */
+static uint32_t g_test_crash_frame;
+#endif
 
 static inline void breadcrumb(uint32_t phase, uint32_t frame)
 {
@@ -267,11 +277,13 @@ static inline void breadcrumb(uint32_t phase, uint32_t frame)
 		g_crumb[2] = frame;
 		g_crumb[1] = phase;
 	}
+#ifdef PACKETIDE_TEST_HOOKS
 	if (G_UNLIKELY(g_test_crash_frame != 0 && phase == 1 && frame == g_test_crash_frame)) {
 		fprintf(stderr, "packetide-worker: test crash on frame %u\n", frame);
 		fflush(stderr);
 		abort();
 	}
+#endif
 }
 
 /* A deliberate stop (bad option, unreadable file): the app shouldn't restart us. */
@@ -300,6 +312,7 @@ static bool skipped_visited(uint32_t frame)
  * Results lack cross-frame state and the app badges them Provisional. */
 static bool g_peek;
 static bool g_prune; /* --prune: skip frames Upper(F) rules out (see serve_apply) */
+static bool g_index_only; /* --index-only: list the file's records, then exit */
 static frame_data g_peek_fd;
 static uint32_t g_emit_from = 1;
 
@@ -617,6 +630,20 @@ static void serve_tree(const request_t *r)
 {
 	char *e = sel_load(r->frame, r->file_off);
 	if (e) { send_error(r->req, e); g_free(e); return; }
+	/* Child ids come from an earlier dissection of this frame. If dissecting it again
+	 * numbered the tree differently, the id names another field now: say so rather than
+	 * answer with the wrong subtree. */
+	if (r->node != 0 && !sel.quarantined && r->expr && r->expr[0]) {
+		const char *now = NULL;
+		if (r->node <= sel.nodes->len) {
+			field_info *pf = PNODE_FINFO(g_array_index(sel.nodes, tnode_t, r->node - 1).node);
+			now = pf && pf->hfinfo ? pf->hfinfo->abbrev : "";
+		}
+		if (now == NULL || strcmp(now, r->expr) != 0) {
+			send_error(r->req, "the packet's tree changed since it was shown; select the packet again");
+			return;
+		}
+	}
 	buf_t *b = msg_begin(PI_MSG_TREE);
 	put_u32(b, r->req);
 	put_u32(b, r->frame);
@@ -1034,6 +1061,81 @@ static void serve_pending(uint32_t *available)
 	}
 }
 
+static void le_u32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+static void le_u64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> (8 * i)); }
+
+/*
+ * --index-only: the frame index of a file in a format Pass 0 doesn't read, through
+ * libwiretap (packetide-core/src/wiretap_index.rs reads it). Writes "PIIDX001", then per
+ * record 40 bytes, little-endian: u64 file offset (what wtap_seek_read takes), i64 secs,
+ * u32 nsecs, u32 captured length, u32 length, u32 interface id, i32 link type (pcap
+ * LINKTYPE_, -1 if none or not a packet), u8 flags (1 has time, 2 not a packet), 3 zero.
+ * Lengths and times are frame_data_init's, so they match what tshark shows. A read error
+ * after some records ends the list with a message on stderr, as tshark keeps going.
+ */
+/* LINKTYPE_ for a wiretap encapsulation (libwiretap exports only the other direction). */
+static int
+pcap_link_type(int encap)
+{
+	static GHashTable *map;
+	if (map == NULL) {
+		map = g_hash_table_new(g_direct_hash, g_direct_equal);
+		for (int dlt = 0; dlt < 512; dlt++) {
+			int e = wtap_pcap_encap_to_wtap_encap(dlt);
+			if (e > 0 && !g_hash_table_contains(map, GINT_TO_POINTER(e)))
+				g_hash_table_insert(map, GINT_TO_POINTER(e), GINT_TO_POINTER(dlt + 1));
+		}
+	}
+	return GPOINTER_TO_INT(g_hash_table_lookup(map, GINT_TO_POINTER(encap))) - 1;
+}
+
+static int
+index_only(const char *path)
+{
+	int err = 0;
+	char *err_info = NULL;
+	wtap *wth = wtap_open_offline(path, WTAP_TYPE_AUTO, &err, &err_info, true,
+				      application_configuration_environment_prefix());
+	if (wth == NULL) {
+		fprintf(stderr, "%s%s%s\n", wtap_strerror(err), err_info ? ": " : "", err_info ? err_info : "");
+		g_free(err_info);
+		return deliberate_exit(WS_EXIT_INVALID_FILE);
+	}
+	fwrite("PIIDX001", 1, 8, g_out);
+	wtap_rec rec;
+	wtap_rec_init(&rec, DEFAULT_INIT_BUFFER_SIZE_2048);
+	int64_t off = 0;
+	uint32_t num = 0, cum = 0;
+	while (wtap_read(wth, &rec, &err, &err_info, &off)) {
+		frame_data fd;
+		frame_data_init(&fd, ++num, &rec, off, cum);
+		cum = fd.cum_bytes;
+		bool packet = rec.rec_type == REC_TYPE_PACKET;
+		int link = packet ? pcap_link_type(rec.rec_header.packet_header.pkt_encap) : -1;
+		uint32_t iface = packet && (rec.presence_flags & WTAP_HAS_INTERFACE_ID)
+			? rec.rec_header.packet_header.interface_id : 0;
+		uint8_t r[40] = {0};
+		le_u64(r, (uint64_t)off);
+		le_u64(r + 8, (uint64_t)(int64_t)fd.abs_ts.secs);
+		le_u32(r + 16, (uint32_t)fd.abs_ts.nsecs);
+		le_u32(r + 20, fd.cap_len);
+		le_u32(r + 24, fd.pkt_len);
+		le_u32(r + 28, iface);
+		le_u32(r + 32, (uint32_t)link);
+		r[36] = (uint8_t)((fd.has_ts ? 1 : 0) | (packet ? 0 : 2));
+		if (fwrite(r, 1, sizeof r, g_out) != sizeof r) return deliberate_exit(WS_EXIT_INVALID_FILE);
+		wtap_rec_reset(&rec);
+	}
+	wtap_rec_cleanup(&rec);
+	if (err != 0) {
+		fprintf(stderr, "%s%s%s\n", wtap_strerror(err), err_info ? ": " : "", err_info ? err_info : "");
+		g_free(err_info);
+	}
+	wtap_close(wth);
+	if (fflush(g_out) != 0) return deliberate_exit(WS_EXIT_INVALID_FILE);
+	return 0;
+}
+
 int packetide_serve_main(int argc, char *argv[]);
 
 int
@@ -1064,6 +1166,8 @@ packetide_serve_main(int argc, char *argv[])
 			g_peek = true;
 		} else if (strcmp(argv[i], "--prune") == 0) {
 			g_prune = true;
+		} else if (strcmp(argv[i], "--index-only") == 0) {
+			g_index_only = true;
 		} else if (strcmp(argv[i], "--emit-from") == 0 && i + 1 < argc) {
 			if (!ws_strtou32(argv[++i], NULL, &g_emit_from) || g_emit_from == 0) g_emit_from = 1;
 		} else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
@@ -1083,8 +1187,10 @@ packetide_serve_main(int argc, char *argv[])
 	signal(SIGABRT, abort_exit);
 	_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
+#ifdef PACKETIDE_TEST_HOOKS
 	const char *crash = g_getenv("PACKETIDE_TEST_CRASH_FRAME");
 	if (crash) ws_strtou32(crash, NULL, &g_test_crash_frame);
+#endif
 
 	/* Keep the protocol stream clean: stdout becomes a private fd, fd 1 -> stderr. */
 #ifdef _WIN32
@@ -1124,6 +1230,8 @@ packetide_serve_main(int argc, char *argv[])
 	unsigned n_exts = 0;
 	application_file_extensions(&exts, &n_exts);
 	wtap_init(true, application_configuration_environment_prefix(), exts, n_exts);
+	if (g_index_only)
+		return index_only(pcap_path);
 
 	epan_app_data_t app_data;
 	memset(&app_data, 0, sizeof(app_data));

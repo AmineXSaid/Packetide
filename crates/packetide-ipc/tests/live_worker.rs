@@ -75,6 +75,7 @@ fn serve_dissects_answers_and_filters() {
         frame: 1,
         file_off: 0,
         parent: 0,
+        parent_abbrev: String::new(),
     }
     .write_to(&mut tx)
     .unwrap();
@@ -96,6 +97,7 @@ fn serve_dissects_answers_and_filters() {
         frame: 1,
         file_off: 0,
         parent: ip.id,
+        parent_abbrev: "ip".into(),
     }
     .write_to(&mut tx)
     .unwrap();
@@ -111,6 +113,22 @@ fn serve_dissects_answers_and_filters() {
         kids.iter()
             .any(|n| n.abbrev == "ip.src" && n.label == "Source Address: 0.0.0.0"),
         "{kids:#?}"
+    );
+
+    // An id that names another field now (a renumbered tree) is refused, not answered.
+    Request::Tree {
+        req: 20,
+        frame: 1,
+        file_off: 0,
+        parent: ip.id,
+        parent_abbrev: "udp".into(),
+    }
+    .write_to(&mut tx)
+    .unwrap();
+    let m = Message::read_from(&mut rx).unwrap();
+    assert!(
+        matches!(&m, Some(Message::Error { req: 20, message, .. }) if message.contains("tree changed")),
+        "{m:?}"
     );
 
     Request::Bytes {

@@ -721,15 +721,29 @@ impl Shell {
             let bytes = cx
                 .background_spawn(async move { c2.read_packet(&e).ok().map(Arc::new) })
                 .await;
-            let _ = this.update(cx, |this, cx| {
-                this.hex.update(cx, |h, cx| h.set_bytes(bytes, cx))
-            });
+            // Formats only libwiretap reads have no raw bytes here: stay loading until the
+            // worker's arrive rather than flash an empty pane.
+            if bytes.is_some() || dissect.is_none() {
+                let _ = this.update(cx, |this, cx| {
+                    this.hex.update(cx, |h, cx| h.set_bytes(bytes, cx))
+                });
+            }
             let Some(d) = dissect else { return };
             let off = e.block_offset();
             let r = cx
                 .background_spawn(async move { d.engine.bytes(f, off, Duration::from_secs(60)) })
                 .await;
-            if let Ok(b) = r {
+            let Ok(b) = r else {
+                let _ = this.update(cx, |this, cx| {
+                    this.hex.update(cx, |h, cx| {
+                        if h.is_loading() {
+                            h.set_bytes(None, cx)
+                        }
+                    })
+                });
+                return;
+            };
+            {
                 let sources = b
                     .sources
                     .into_iter()

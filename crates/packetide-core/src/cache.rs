@@ -15,6 +15,96 @@ use std::time::Instant;
 pub const INDEX_FORMAT_VERSION: u32 = 1;
 const META_MAGIC: &str = "packetide-pass0";
 
+/// A compressed capture (as libwiretap reads them) is decompressed into its index folder
+/// under this name, and Pass 0 and the packet bytes read that copy.
+pub const DECOMPRESSED: &str = "capture.decompressed";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Compression {
+    Gzip,
+    Zstd,
+    Lz4,
+}
+
+/// The compression `capture` is stored with, from its first bytes.
+pub fn compression(capture: &Path) -> io::Result<Option<Compression>> {
+    use std::io::Read;
+    let mut m = [0u8; 4];
+    let mut f = std::fs::File::open(capture)?;
+    let mut n = 0;
+    while n < 4 {
+        match f.read(&mut m[n..])? {
+            0 => break,
+            k => n += k,
+        }
+    }
+    Ok(match m {
+        [0x1f, 0x8b, ..] => Some(Compression::Gzip),
+        [0x28, 0xb5, 0x2f, 0xfd] => Some(Compression::Zstd),
+        [0x04, 0x22, 0x4d, 0x18] => Some(Compression::Lz4),
+        _ => None,
+    })
+}
+
+/// Where the packet bytes of `capture` are read from: the capture itself, or its
+/// decompressed copy in the index folder.
+pub fn packet_source(capture: &Path, cache_root: &Path) -> io::Result<PathBuf> {
+    Ok(if compression(capture)?.is_some() {
+        index_dir_for(cache_root, capture)?.join(DECOMPRESSED)
+    } else {
+        capture.to_path_buf()
+    })
+}
+
+/// Streams `capture` through its decompressor into `out` (written aside, then renamed).
+/// Returns the decompressed length.
+fn decompress(
+    capture: &Path,
+    kind: Compression,
+    out: &Path,
+    progress: &Pass0Progress,
+) -> io::Result<u64> {
+    use std::io::Read;
+    use std::sync::atomic::Ordering;
+    struct Counted<'a, R>(R, &'a Pass0Progress);
+    impl<R: Read> Read for Counted<'_, R> {
+        fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+            if self.1.cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "pass 0 cancelled",
+                ));
+            }
+            let n = self.0.read(b)?;
+            self.1.indexed_bytes.fetch_add(n as u64, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    let file = std::fs::File::open(capture)?;
+    progress
+        .total_bytes
+        .store(file.metadata()?.len(), Ordering::Relaxed);
+    progress.indexed_bytes.store(0, Ordering::Relaxed);
+    let input = io::BufReader::with_capacity(1 << 20, Counted(file, progress));
+    let mut dec: Box<dyn Read> = match kind {
+        Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(input)),
+        Compression::Zstd => Box::new(
+            ruzstd::decoding::StreamingDecoder::new(input)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?,
+        ),
+        Compression::Lz4 => Box::new(lz4_flex::frame::FrameDecoder::new(input)),
+    };
+    let tmp = out.with_extension("tmp");
+    let n = {
+        let mut w = io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+        let n = io::copy(&mut dec, &mut w)?;
+        w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+        n
+    };
+    std::fs::rename(&tmp, out)?;
+    Ok(n)
+}
+
 /// Cheap file stamp. Any change to size, identity, ctime or mtime invalidates the cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStamp {
@@ -114,6 +204,7 @@ fn format_to_str(f: CaptureFormat) -> String {
 fn format_from_str(s: &str) -> Option<CaptureFormat> {
     Some(match s {
         "pcapng" => CaptureFormat::Pcapng,
+        "unknown" => CaptureFormat::Unknown,
         "pcap-us-le" => CaptureFormat::ClassicPcap {
             is_ns: false,
             endian: Endianness::Little,
@@ -147,6 +238,22 @@ fn unhex32(s: &str) -> Option<[u8; 32]> {
         *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(out)
+}
+
+/// Pass 0's error for a file that isn't pcap or pcapng.
+fn is_unknown_format(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::InvalidData
+        && e.to_string().starts_with("unrecognized capture magic")
+}
+
+fn meta_decompressed_len(meta: &str) -> Option<u64> {
+    meta.lines()
+        .find_map(|l| l.strip_prefix("decompressed="))
+        .and_then(|n| n.parse().ok())
+}
+
+fn file_len(p: &Path) -> Option<u64> {
+    std::fs::metadata(p).ok().map(|m| m.len())
 }
 
 fn render_meta(stamp: &FileStamp, r: &Pass0Result) -> String {
@@ -200,16 +307,42 @@ pub fn open_or_scan(
     cache_root: &Path,
     progress: &Pass0Progress,
 ) -> io::Result<Opened> {
+    open_or_scan_with(capture, cache_root, progress, None)
+}
+
+/// As [`open_or_scan`]; a file in a format Pass 0 doesn't parse is indexed by `worker`
+/// through libwiretap instead (see [`crate::wiretap_index`]). Its packet bytes then come
+/// from the worker: the index's offsets are libwiretap's, not byte positions.
+pub fn open_or_scan_with(
+    capture: &Path,
+    cache_root: &Path,
+    progress: &Pass0Progress,
+    worker: Option<&Path>,
+) -> io::Result<Opened> {
     let started = Instant::now();
     let dir = index_dir_for(cache_root, capture)?;
     let stamp = file_stamp(capture)?;
     let meta_path = dir.join("pass0.meta");
     let sections_idx_path = dir.join("sections.idx");
     let frames_idx_path = dir.join("frames.idx");
+    let compressed = compression(capture)?;
+    let source = if compressed.is_some() {
+        dir.join(DECOMPRESSED)
+    } else {
+        capture.to_path_buf()
+    };
 
     if let Ok(meta) = std::fs::read_to_string(&meta_path)
         && let Some((frames, format, blake3)) = parse_meta(&meta, &stamp)
+        && (compressed.is_none()
+            || format == CaptureFormat::Unknown
+            || meta_decompressed_len(&meta) == file_len(&source))
     {
+        let source = if format == CaptureFormat::Unknown {
+            capture.to_path_buf()
+        } else {
+            source.clone()
+        };
         let idx_len = std::fs::metadata(&frames_idx_path)
             .map(|m| m.len())
             .unwrap_or(u64::MAX);
@@ -230,7 +363,7 @@ pub fn open_or_scan(
                 .store(frames, std::sync::atomic::Ordering::Relaxed);
             return Ok(Opened {
                 result: Pass0Result {
-                    capture_path: capture.to_path_buf(),
+                    capture_path: source,
                     sections_idx_path,
                     frames_idx_path,
                     file_len: stamp.len,
@@ -246,7 +379,24 @@ pub fn open_or_scan(
     }
 
     let _ = std::fs::remove_file(&meta_path);
-    let result = pass0::run(capture, &dir, progress)?;
+    let decompressed = match compressed {
+        Some(kind) => {
+            std::fs::create_dir_all(&dir)?;
+            Some(decompress(capture, kind, &source, progress)?)
+        }
+        None => None,
+    };
+    let result = match (pass0::run(&source, &dir, progress), worker) {
+        (Err(e), Some(worker)) if is_unknown_format(&e) => {
+            // libwiretap reads the original (compressed or not) itself.
+            if compressed.is_some() {
+                let _ = std::fs::remove_file(&source);
+            }
+            crate::wiretap_index::run(worker, capture, &dir, progress)?
+        }
+        (r, _) => r?,
+    };
+    let decompressed = decompressed.filter(|_| result.format != CaptureFormat::Unknown);
     // The file must not have changed underneath the scan, or the stamp would lie.
     if file_stamp(capture)? != stamp {
         return Err(io::Error::other(
@@ -259,6 +409,9 @@ pub fn open_or_scan(
     {
         let mut f = std::fs::File::create(&tmp)?;
         f.write_all(render_meta(&stamp, &result).as_bytes())?;
+        if let Some(n) = decompressed {
+            writeln!(f, "decompressed={n}")?;
+        }
         f.sync_all()?;
     }
     std::fs::rename(&tmp, &meta_path)?;

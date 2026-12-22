@@ -101,6 +101,11 @@ pub struct Capture {
     tx: mpsc::Sender<LoaderMsg>,
     /// Opened on first use: a live capture file may not exist yet.
     bytes: Mutex<Option<Arc<PositionalReader>>>,
+    /// The file packet bytes are read from: `path`, or a compressed capture's
+    /// decompressed copy (which Pass 0 indexed).
+    bytes_path: PathBuf,
+    /// False for a format only libwiretap reads: its packet bytes come from the worker.
+    raw_bytes: Arc<AtomicBool>,
     pub live: Option<LiveInfo>,
     /// Timestamp of frame 1, once its block is loaded.
     first_ts: Mutex<Option<(i64, u32)>>,
@@ -143,6 +148,7 @@ impl Capture {
         let file_len = std::fs::metadata(&path)?.len();
         let root = cache::default_cache_root();
         let dir = cache::index_dir_for(&root, &path)?;
+        let bytes_path = cache::packet_source(&path, &root)?;
         let progress = Arc::new(Pass0Progress::default());
         progress.total_bytes.store(file_len, Ordering::Relaxed);
         let shared = Arc::new(Shared {
@@ -163,7 +169,9 @@ impl Capture {
         let state = Arc::new(Mutex::new(OpenState::Indexing));
         let sections = Arc::new(Mutex::new(SectionsIndexSnapshot::default()));
         let done_flag = Arc::new(AtomicBool::new(false));
+        let raw_bytes = Arc::new(AtomicBool::new(true));
         {
+            let raw_bytes = Arc::clone(&raw_bytes);
             let (path, progress, state, sections, shared, wake, done_flag) = (
                 path.clone(),
                 Arc::clone(&progress),
@@ -177,9 +185,15 @@ impl Capture {
                 .name("pass0".into())
                 .spawn(move || {
                     let t = Instant::now();
-                    let r = cache::open_or_scan(&path, &root, &progress);
+                    let worker = dissect::worker().ok();
+                    let r = cache::open_or_scan_with(&path, &root, &progress, worker.as_deref());
                     let next = match r {
                         Ok(Opened { result, reused }) => {
+                            // Before any row shows: decides where its bytes come from.
+                            raw_bytes.store(
+                                result.format != packetide_core::pcapng::CaptureFormat::Unknown,
+                                Ordering::Release,
+                            );
                             progress.frames.store(result.frames, Ordering::Release);
                             *sections.lock().unwrap() = result.sections;
                             // A fresh scan rewrote frames.idx: drop the handle and any short blocks.
@@ -216,6 +230,8 @@ impl Capture {
             shared,
             tx,
             bytes: Mutex::new(None),
+            bytes_path,
+            raw_bytes,
             live: None,
             first_ts: Mutex::new(None),
             done_flag,
@@ -415,6 +431,8 @@ impl Capture {
         }
 
         Ok(Arc::new(Self {
+            bytes_path: path.clone(),
+            raw_bytes: Arc::new(AtomicBool::new(true)),
             path,
             file_len: 0,
             progress,
@@ -557,10 +575,16 @@ impl Capture {
 
     /// Reads the captured bytes of one frame. Call from a background task.
     pub fn read_packet(&self, e: &FrameIndexEntry) -> std::io::Result<Vec<u8>> {
+        if !self.raw_bytes.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this format's packet bytes come from the dissection worker",
+            ));
+        }
         let reader = {
             let mut g = self.bytes.lock().unwrap();
             if g.is_none() {
-                *g = Some(Arc::new(PositionalReader::open(&self.path)?));
+                *g = Some(Arc::new(PositionalReader::open(&self.bytes_path)?));
             }
             Arc::clone(g.as_ref().unwrap())
         };

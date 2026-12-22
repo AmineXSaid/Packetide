@@ -36,6 +36,10 @@ impl HexView {
         }
     }
 
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
+
     pub fn set_loading(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
         cx.notify();

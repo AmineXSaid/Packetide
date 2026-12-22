@@ -195,6 +195,10 @@ struct Shared {
     config: Mutex<Vec<ConfigInput>>,
     /// The current `session_<n>/` folder: sidecars, breadcrumb and worker logs.
     sdir: Mutex<PathBuf>,
+    /// The field each tree node id handed out for one frame names: (frame, id -> abbrev).
+    tree_names: Mutex<(u64, HashMap<u32, String>)>,
+    /// Held for as long as this engine uses `sdir` (see [`lock_session`]).
+    session_lock: Mutex<Option<std::fs::File>>,
 }
 
 pub struct Engine {
@@ -213,8 +217,26 @@ impl Engine {
         std::fs::create_dir_all(&root)?;
         let mut n = current_session(&root);
         let mut dir = session_dir(&root, n);
+        // The folder is ours only while we hold its lock: another engine on the same file
+        // (a second window) gets a folder of its own rather than writing into this one.
+        let mut lock = if dir.exists() {
+            // A capture just closed may still be reaping its workers (half a second at
+            // most): wait for that rather than dissect the file again.
+            let t = std::time::Instant::now();
+            loop {
+                match lock_session(&dir)? {
+                    Some(l) => break Some(l),
+                    None if t.elapsed() < Duration::from_secs(1) => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    None => break None,
+                }
+            }
+        } else {
+            None
+        };
         let stamp = capture_stamp(&cfg.capture);
-        let mut meta = Meta::read(&dir);
+        let mut meta = lock.as_ref().and_then(|_| Meta::read(&dir));
         // Sidecars from another file, other preferences or other settings are useless,
         // complete or not: start over.
         let key_ok = meta.as_ref().is_some_and(|m| {
@@ -227,17 +249,19 @@ impl Engine {
                     _ => true,
                 }
         });
-        if !key_ok && dir.exists() {
+        if !key_ok || lock.is_none() {
             // A fresh folder rather than deleting files a reader may still hold open
             // (Windows refuses that).
-            n += 1;
+            n = next_session(&root);
             dir = session_dir(&root, n);
-            let _ = std::fs::remove_dir_all(&dir);
+            lock = Some(
+                lock_session(&dir)?
+                    .ok_or_else(|| io::Error::other("a new cache folder is already in use"))?,
+            );
             meta = None;
         }
-        std::fs::create_dir_all(&dir)?;
         set_current_session(&root, n)?;
-        remove_stale_sessions(&root, n);
+        remove_stale_sessions(&root);
         let complete = !cfg.live
             && meta.as_ref().is_some_and(|m| m.complete)
             && ColsReader::open(&dir)
@@ -279,6 +303,8 @@ impl Engine {
             pass1_error: Mutex::new(None),
             stamp,
             sdir: Mutex::new(dir.clone()),
+            session_lock: Mutex::new(lock),
+            tree_names: Mutex::new((u64::MAX, HashMap::new())),
             config: Mutex::new(Vec::new()),
             peek: Mutex::new(Peek {
                 proc: None,
@@ -436,16 +462,29 @@ impl Engine {
             _ => self.use_peek(frame),
         };
         let provisional = self.provisional(peek);
+        // What `parent` named when we handed it out, for the worker to check.
+        let parent_abbrev = match &*self.s.tree_names.lock().unwrap() {
+            (f, names) if parent != 0 && *f == frame => {
+                names.get(&parent).cloned().unwrap_or_default()
+            }
+            _ => String::new(),
+        };
         let m = self.s.call(peek, timeout, |req| Request::Tree {
             req,
             frame: frame as u32 + 1,
             file_off,
             parent,
+            parent_abbrev: parent_abbrev.clone(),
         })?;
         match m {
             Message::Tree { nodes, .. } => {
+                let mut g = self.s.tree_names.lock().unwrap();
                 if parent == 0 {
                     *self.s.tree_src.lock().unwrap() = Some((frame, peek));
+                    *g = (frame, HashMap::new());
+                }
+                if g.0 == frame {
+                    g.1.extend(nodes.iter().map(|n| (n.id, n.abbrev.clone())));
                 }
                 Ok(Tree { nodes, provisional })
             }
@@ -560,6 +599,10 @@ impl Drop for Engine {
     /// so closing a capture never stalls the UI.
     fn drop(&mut self) {
         self.s.shutting_down.store(true, Ordering::Release);
+        // No more sidecar writes; the folder's lock goes once the workers are gone too.
+        *self.s.writers.lock().unwrap() = None;
+        *self.s.reader.lock().unwrap() = None;
+        let lock = self.s.session_lock.lock().unwrap().take();
         let main = self.s.main.lock().unwrap().take();
         let peek = self.s.peek.lock().unwrap().proc.take();
         let procs: Vec<WorkerProc> = main.into_iter().chain(peek).collect();
@@ -567,6 +610,7 @@ impl Drop for Engine {
             return;
         }
         let reap = move || {
+            let _lock = lock;
             let mut procs = procs;
             for p in &mut procs {
                 let _ = Request::Quit.write_to(&mut p.stdin);
@@ -1039,12 +1083,13 @@ impl Shared {
         *self.writers.lock().unwrap() = None;
         let root = &self.cfg.cache_dir;
         let old = self.sdir();
-        let n = current_session(root) + 1;
+        let n = next_session(root);
         let dir = session_dir(root, n);
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir)?;
+        let lock = lock_session(&dir)?
+            .ok_or_else(|| io::Error::other("a new cache folder is already in use"))?;
         set_current_session(root, n)?;
         *self.sdir.lock().unwrap() = dir;
+        *self.session_lock.lock().unwrap() = Some(lock);
         let _ = std::fs::remove_dir_all(old);
         self.quarantined.lock().unwrap().clear();
         self.visited_quarantined.lock().unwrap().clear();
@@ -1268,9 +1313,42 @@ fn set_current_session(root: &Path, n: u64) -> io::Result<()> {
     std::fs::rename(&tmp, root.join(SESSION_FILE))
 }
 
-/// Removes other sessions' folders, and sidecars from before session folders existed.
-/// Best effort: a folder still open elsewhere stays until the next start.
-fn remove_stale_sessions(root: &Path, current: u64) {
+/// Creates `dir` if need be and locks it for this engine; None if another engine holds it.
+/// The lock goes with the file handle, so it is released even if the app dies.
+fn lock_session(dir: &Path) -> io::Result<Option<std::fs::File>> {
+    std::fs::create_dir_all(dir)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("lock"))?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(f)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// A session number no folder uses yet.
+fn next_session(root: &Path) -> u64 {
+    let used = std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .strip_prefix("session_")
+                .and_then(|n| n.parse::<u64>().ok())
+        })
+        .max()
+        .unwrap_or(0);
+    used.max(current_session(root)) + 1
+}
+
+/// Removes other sessions' folders no engine holds, and sidecars from before session
+/// folders existed. Best effort: a folder still open elsewhere stays until the next start.
+fn remove_stale_sessions(root: &Path) {
     for f in SIDECARS
         .iter()
         .chain(&["worker.crumb", "worker.log", "peek.log", "worker.abi"])
@@ -1283,11 +1361,11 @@ fn remove_stale_sessions(root: &Path, current: u64) {
     for e in entries.flatten() {
         let name = e.file_name();
         let name = name.to_string_lossy();
-        if let Some(n) = name
-            .strip_prefix("session_")
-            .and_then(|n| n.parse::<u64>().ok())
-            && n != current
+        if name.starts_with("session_")
+            && let Ok(Some(lock)) = lock_session(&e.path())
         {
+            // Unlocked before removal: Windows won't delete an open file.
+            drop(lock);
             let _ = std::fs::remove_dir_all(e.path());
         }
     }

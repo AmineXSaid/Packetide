@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 3;
+pub const IPC_VERSION: u32 = 4;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -47,6 +47,9 @@ pub enum Request {
         frame: u32,
         file_off: u64,
         parent: u32,
+        /// The field `parent` named when it was handed out (empty for roots); the worker
+        /// refuses the request if dissecting the frame again numbered it differently.
+        parent_abbrev: String,
     },
     Bytes {
         req: u32,
@@ -259,9 +262,14 @@ impl Request {
                 frame,
                 file_off,
                 parent,
+                parent_abbrev,
             } => {
                 let mut w = W::new(tag::TREE);
-                w.u32(*req).u32(*frame).u64(*file_off).u32(*parent);
+                w.u32(*req)
+                    .u32(*frame)
+                    .u64(*file_off)
+                    .u32(*parent)
+                    .str(parent_abbrev);
                 w
             }
             Request::Bytes {
@@ -316,6 +324,7 @@ impl Request {
                 frame: c.u32()?,
                 file_off: c.u64()?,
                 parent: c.u32()?,
+                parent_abbrev: c.str()?,
             },
             tag::BYTES => Request::Bytes {
                 req: c.u32()?,

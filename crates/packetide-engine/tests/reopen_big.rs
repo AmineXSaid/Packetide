@@ -30,8 +30,13 @@ fn reopening_a_dissected_capture_is_instant() {
     let cap = PathBuf::from(
         std::env::var_os("PACKETIDE_BIG_CAPTURE").expect("set PACKETIDE_BIG_CAPTURE"),
     );
-    let dir = std::env::temp_dir().join(format!("pi-engine-big-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let root = std::env::temp_dir().join(format!("pi-engine-big-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    // As the app opens a file: Pass 0 into the capture's index folder, Pass 1 beside it.
+    let dir = packetide_core::cache::index_dir_for(&root, &cap).unwrap();
+    let p = packetide_core::pass0::Pass0Progress::default();
+    let o = packetide_core::cache::open_or_scan(&cap, &root, &p).unwrap();
+    assert!(!o.reused);
 
     let t = Instant::now();
     let e = Engine::start(
@@ -55,8 +60,13 @@ fn reopening_a_dissected_capture_is_instant() {
     let offs = offsets(&cap, &[frames - 1, near]);
     let (last_off, near_off) = (offs[0], offs[1]);
 
-    // Reopen: rows must be available, and the first and last blocks readable, at once.
+    // Reopen, all of what the app does: the frame index reused by file stamp, the engine
+    // started from its sidecars, and the first and last blocks of rows read.
     let t = Instant::now();
+    let p = packetide_core::pass0::Pass0Progress::default();
+    let o = packetide_core::cache::open_or_scan(&cap, &root, &p).unwrap();
+    assert!(o.reused, "the frame index was scanned again");
+    assert_eq!(o.result.frames, frames);
     let e = Engine::start(EngineConfig::new(worker, cap, dir.clone()), || {}).unwrap();
     assert_eq!(e.state(), Pass1State::Done);
     assert_eq!(e.rows(), frames);
@@ -67,7 +77,7 @@ fn reopening_a_dissected_capture_is_instant() {
         .unwrap();
     let took = t.elapsed();
     println!(
-        "reopen: {} ms ({} + {} rows read)",
+        "reopen (frame index + engine + rows): {} ms ({} + {} rows read)",
         took.as_millis(),
         first.len(),
         last.len()
@@ -119,5 +129,5 @@ fn reopening_a_dissected_capture_is_instant() {
     );
     assert_eq!((scanned, matched), (frames, frames));
     drop(e);
-    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&root);
 }

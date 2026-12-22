@@ -469,6 +469,44 @@ pub struct SectionsIndexSnapshot {
     pub aux_blocks: Vec<AuxBlockRecord>,
 }
 
+/// A section record as `sections.idx` stores it.
+pub fn encode_section_record(rec: &SectionRecord) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(21);
+    buf.push(1u8);
+    buf.extend_from_slice(&rec.section_id.to_le_bytes());
+    buf.push(match rec.endianness {
+        Endianness::Little => 0,
+        Endianness::Big => 1,
+    });
+    buf.push(u8::from(rec.is_classic_pcap));
+    buf.extend_from_slice(&rec.major_version.to_le_bytes());
+    buf.extend_from_slice(&rec.minor_version.to_le_bytes());
+    buf.extend_from_slice(&rec.file_offset.to_le_bytes());
+    buf.extend_from_slice(&rec.block_len.to_le_bytes());
+    buf
+}
+
+/// An interface record as `sections.idx` stores it.
+pub fn encode_interface_record(rec: &InterfaceRecord) -> Vec<u8> {
+    let name_bytes = rec.name.as_deref().unwrap_or("").as_bytes();
+    let name_len = name_bytes.len().min(u16::MAX as usize);
+    let mut buf = Vec::with_capacity(39 + name_len);
+    buf.push(2u8);
+    buf.extend_from_slice(&rec.global_iface_id.to_le_bytes());
+    buf.extend_from_slice(&rec.section_id.to_le_bytes());
+    buf.extend_from_slice(&rec.local_iface_id.to_le_bytes());
+    buf.extend_from_slice(&rec.link_type.to_le_bytes());
+    buf.push(rec.ts_resol_raw);
+    buf.push(1u8); // ext_flags bit 0: raw_link_type_flags follows name
+    buf.extend_from_slice(&rec.snaplen.to_le_bytes());
+    buf.extend_from_slice(&rec.ts_offset.to_le_bytes());
+    buf.extend_from_slice(&rec.file_offset.to_le_bytes());
+    buf.extend_from_slice(&(name_len as u16).to_le_bytes());
+    buf.extend_from_slice(&name_bytes[..name_len]);
+    buf.extend_from_slice(&rec.raw_link_type_flags.to_le_bytes());
+    buf
+}
+
 pub fn read_sections_idx(path: impl AsRef<Path>) -> io::Result<SectionsIndexSnapshot> {
     let mut f = File::open(path)?;
     let mut data = Vec::new();
@@ -908,18 +946,7 @@ impl CaptureTailer {
     }
 
     fn append_section_record(&mut self, rec: SectionRecord) -> io::Result<()> {
-        let mut buf = Vec::with_capacity(21);
-        buf.push(1u8);
-        buf.extend_from_slice(&rec.section_id.to_le_bytes());
-        buf.push(match rec.endianness {
-            Endianness::Little => 0,
-            Endianness::Big => 1,
-        });
-        buf.push(u8::from(rec.is_classic_pcap));
-        buf.extend_from_slice(&rec.major_version.to_le_bytes());
-        buf.extend_from_slice(&rec.minor_version.to_le_bytes());
-        buf.extend_from_slice(&rec.file_offset.to_le_bytes());
-        buf.extend_from_slice(&rec.block_len.to_le_bytes());
+        let buf = encode_section_record(&rec);
         self.sections_writer.write_all(&buf)?;
         self.sections_writer.flush()?;
         self.sections.push(rec);
@@ -927,22 +954,7 @@ impl CaptureTailer {
     }
 
     fn append_interface_record(&mut self, rec: InterfaceRecord) -> io::Result<()> {
-        let name_bytes = rec.name.as_deref().unwrap_or("").as_bytes();
-        let name_len = name_bytes.len().min(u16::MAX as usize);
-        let mut buf = Vec::with_capacity(39 + name_len);
-        buf.push(2u8);
-        buf.extend_from_slice(&rec.global_iface_id.to_le_bytes());
-        buf.extend_from_slice(&rec.section_id.to_le_bytes());
-        buf.extend_from_slice(&rec.local_iface_id.to_le_bytes());
-        buf.extend_from_slice(&rec.link_type.to_le_bytes());
-        buf.push(rec.ts_resol_raw);
-        buf.push(1u8); // ext_flags bit 0: raw_link_type_flags follows name
-        buf.extend_from_slice(&rec.snaplen.to_le_bytes());
-        buf.extend_from_slice(&rec.ts_offset.to_le_bytes());
-        buf.extend_from_slice(&rec.file_offset.to_le_bytes());
-        buf.extend_from_slice(&(name_len as u16).to_le_bytes());
-        buf.extend_from_slice(&name_bytes[..name_len]);
-        buf.extend_from_slice(&rec.raw_link_type_flags.to_le_bytes());
+        let buf = encode_interface_record(&rec);
         self.sections_writer.write_all(&buf)?;
         self.sections_writer.flush()?;
         self.interfaces.push(rec);

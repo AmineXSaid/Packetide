@@ -9,6 +9,7 @@ fn every_request_and_message_round_trips() {
             frame: 7,
             file_off: 1 << 40,
             parent: 3,
+            parent_abbrev: "ip".into(),
         },
         Request::Bytes {
             req: 2,

@@ -523,7 +523,7 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     prefs.push(SHOW_HIDDEN.into());
 
     // Columns, single pass.
-    let (cols_ok, cols_json, err) = tshark(
+    let (cols_code, cols_json, err) = tshark_code(
         ctx,
         &prefs,
         &[
@@ -549,7 +549,20 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
         .lines()
         .find(|l| !l.trim().is_empty() && !l.starts_with("Running as user"))
         .map(str::to_string)
-        .filter(|_| !cols_ok || err.contains("appears") || err.contains("cut short"));
+        .filter(|_| cols_code != 0 || err.contains("appears") || err.contains("cut short"));
+    // tshark exits 0 (even with no packets), 3 for a file it can't open, or 14 for a read
+    // error after some packets; anything else (a crash, a bad option) means there is
+    // nothing to compare against.
+    if !matches!(cols_code, 0 | 3 | 14) {
+        out.failures.push((
+            "tshark".into(),
+            format!(
+                "tshark exited with {cols_code}: {}",
+                tshark_error.as_deref().unwrap_or("no message")
+            ),
+        ));
+        return Ok(out);
+    }
     let mut timing: Vec<(String, String)> = Vec::new();
     let theirs: Vec<[String; 4]> = match serde_json::from_str::<serde_json::Value>(&cols_json) {
         Ok(v) => v
@@ -573,13 +586,13 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
                 .unwrap_or("no packets")
                 .trim()
                 .to_string();
-            if why.contains("isn't a capture file")
-                || why.contains("unknown file format")
-                || why.contains("isn't in a")
-                || why.contains("format that tshark understands")
-                || why.contains("doesn't exist")
-                || why.contains("no packets")
-            {
+            let unreadable = cols_code == 3
+                && (why.contains("isn't a capture file")
+                    || why.contains("unknown file format")
+                    || why.contains("isn't in a")
+                    || why.contains("format that tshark understands")
+                    || why.contains("doesn't exist"));
+            if unreadable || (cols_code == 0 && why == "no packets") {
                 out.skipped = Some(why);
                 return Ok(out);
             }
@@ -966,27 +979,68 @@ fn check_filter(
 
 /// No., Time and Length come from Pass 0's index: compare them with tshark's.
 fn check_timing(
-    _ctx: &Ctx,
+    ctx: &Ctx,
     file: &Path,
     dir: &Path,
     theirs: &[(String, String)],
     out: &mut Outcome,
 ) -> Option<String> {
-    use packetide_core::frames::FrameIndex;
-    use packetide_core::pass0;
-    let idx_dir = dir.join("pass0");
+    use packetide_core::{cache, frames::FrameIndex, pass0};
+    // Opened exactly as the app opens it (Pass 0 through its cache, decompressing first if
+    // need be), and twice: the second open must reuse the index and agree.
+    let root = dir.join("pass0");
     let p = pass0::Pass0Progress::default();
-    // Pass 0 reads pcap and pcapng; other formats show only what the worker gives.
-    let r = pass0::run(file, &idx_dir, &p).ok()?;
-    let idx = FrameIndex::open(&r.frames_idx_path).ok()?;
+    let worker = Some(ctx.worker.as_path());
+    let r = match cache::open_or_scan_with(file, &root, &p, worker) {
+        Ok(o) => o.result,
+        // tshark read no packet either (it reported a read error): both refuse the file.
+        Err(_) if theirs.is_empty() => return None,
+        Err(e) => return Some(format!("the app can't open it: {e}")),
+    };
+    match cache::open_or_scan_with(file, &root, &pass0::Pass0Progress::default(), worker) {
+        Ok(o) if o.reused && o.result.frames == r.frames => {}
+        Ok(o) => {
+            return Some(format!(
+                "reopen: reused {}, {} frames (first open {})",
+                o.reused, o.result.frames, r.frames
+            ));
+        }
+        Err(e) => return Some(format!("reopen failed: {e}")),
+    }
+    let idx = match FrameIndex::open(&r.frames_idx_path) {
+        Ok(i) => i,
+        Err(e) => return Some(format!("frames.idx: {e}")),
+    };
     out.timing = true;
     if r.frames != theirs.len() as u64 {
         return Some(format!("{} frames, tshark {}", r.frames, theirs.len()));
     }
+    let bytes = match packetide_core::positional_io::PositionalReader::open(&r.capture_path) {
+        Ok(b) => b,
+        Err(e) => return Some(format!("packet bytes: {e}")),
+    };
     for (i, (len, time)) in theirs.iter().enumerate() {
-        let e = idx.get(i as u64).ok()?;
+        let e = match idx.get(i as u64) {
+            Ok(e) => e,
+            Err(err) => return Some(format!("frames.idx entry {}: {err}", i + 1)),
+        };
+        // The bytes the app's Bytes pane reads for a packet must be readable in full (a
+        // format only libwiretap reads gets them from the worker, checked below).
+        if !e.is_non_packet() && r.format != packetide_core::pcapng::CaptureFormat::Unknown {
+            let mut buf = vec![0u8; e.cap_len as usize];
+            match bytes.read_at(e.packet_offset(), &mut buf) {
+                Ok(n) if n == buf.len() => {}
+                Ok(n) => return Some(format!("frame {} bytes: read {n} of {}", i + 1, buf.len())),
+                Err(err) => return Some(format!("frame {} bytes: {err}", i + 1)),
+            }
+        }
         let ours_len = e.orig_len.to_string();
-        let ours_time = format!("{}.{:09}", e.ts_secs, e.nsecs());
+        // A record with no time of its own (a MIME file, say) shows none.
+        let ours_time = if e.has_ts() || !time.is_empty() {
+            format!("{}.{:09}", e.ts_secs, e.nsecs())
+        } else {
+            String::new()
+        };
         if ours_len != *len {
             return Some(format!("frame {} length {ours_len}, tshark {len}", i + 1));
         }

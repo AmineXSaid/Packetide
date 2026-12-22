@@ -1,4 +1,5 @@
-//! Own test binary: the crash switch is an environment variable the worker inherits.
+//! Own test binary: the crash switch is an environment variable the worker inherits. Only
+//! the test build of the worker has it.
 mod common;
 use common::*;
 use packetide_engine::*;
@@ -6,7 +7,7 @@ use std::time::Duration;
 
 #[test]
 fn a_crashing_frame_is_quarantined_and_pass1_completes() {
-    let Some((worker, corpus)) = setup() else {
+    let Some((worker, corpus)) = setup_test_worker() else {
         return;
     };
     let cap = corpus.join("http-ooo.pcap");

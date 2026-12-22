@@ -391,3 +391,69 @@ fn new_settings_use_a_fresh_session_folder_and_reopen_reuses_it() {
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compressed_and_wiretap_only_formats_open_like_tshark() {
+    use packetide_core::{cache, pass0::Pass0Progress, pcapng::CaptureFormat};
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let dir = tmp("formats");
+    // gzip: decompressed into the index folder, then indexed by Pass 0; reopen reuses it.
+    let gz = corpus.join("dns+icmp.pcapng.gz");
+    let o = cache::open_or_scan(&gz, &dir, &Pass0Progress::default()).unwrap();
+    assert_eq!((o.result.frames, o.reused), (33, false));
+    assert!(o.result.capture_path.ends_with(cache::DECOMPRESSED));
+    let o = cache::open_or_scan(&gz, &dir, &Pass0Progress::default()).unwrap();
+    assert_eq!((o.result.frames, o.reused), (33, true));
+
+    // A format Pass 0 doesn't parse: indexed by the worker through libwiretap.
+    let txt = corpus.join("canlogger-cl2000.txt");
+    let e = cache::open_or_scan(&txt, &dir, &Pass0Progress::default()).unwrap_err();
+    assert!(e.to_string().contains("unrecognized capture magic"), "{e}");
+    let o = cache::open_or_scan_with(&txt, &dir, &Pass0Progress::default(), Some(&worker)).unwrap();
+    assert_eq!(
+        (o.result.frames, o.result.format),
+        (8, CaptureFormat::Unknown)
+    );
+    let o = cache::open_or_scan_with(&txt, &dir, &Pass0Progress::default(), Some(&worker)).unwrap();
+    assert!(o.reused);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn two_engines_on_one_capture_never_share_or_delete_a_session_folder() {
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let dir = tmp("twowindows");
+    let cap = corpus.join("dhcp.pcap");
+    let a = run(&worker, &cap, &dir);
+    // Same settings while `a` is open: a folder of its own, not `a`'s.
+    let b = run(&worker, &cap, &dir);
+    assert_ne!(a.session_dir(), b.session_dir());
+    // Other settings: starting it must not remove the folders `a` and `b` are using.
+    let mut cfg = EngineConfig::new(worker.clone(), cap.clone(), dir.clone());
+    cfg.prefs = vec!["ip.defragment:FALSE".into()];
+    let w = Waker::default();
+    let c = Engine::start(cfg, w.callback()).unwrap();
+    w.wait_until("pass 1", || c.state() != Pass1State::Running);
+    for e in [&a, &b, &c] {
+        assert!(e.session_dir().join("cols.lz4").exists());
+        assert_eq!(e.rows(), 4);
+    }
+    let (ad, bd) = (a.session_dir(), b.session_dir());
+    drop((a, b, c));
+    std::thread::sleep(Duration::from_millis(300));
+    // Once they're closed, the next start keeps one folder and clears the rest.
+    let d = run(&worker, &cap, &dir);
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("session_"))
+        .collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(!ad.exists() || !bd.exists());
+    drop(d);
+    let _ = std::fs::remove_dir_all(&dir);
+}

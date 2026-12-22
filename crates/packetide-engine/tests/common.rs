@@ -22,6 +22,29 @@ pub fn setup() -> Option<(PathBuf, PathBuf)> {
     }
 }
 
+/// The test build of the worker (`packetide-worker-test`, built next to the worker; it
+/// alone has the crash switch), as [`setup`] finds the worker.
+pub fn setup_test_worker() -> Option<(PathBuf, PathBuf)> {
+    let (w, c) = setup()?;
+    let name = if cfg!(windows) {
+        "packetide-worker-test.exe"
+    } else {
+        "packetide-worker-test"
+    };
+    let t = w.with_file_name(name);
+    if t.is_file() {
+        return Some((t, c));
+    }
+    if std::env::var_os("PACKETIDE_REQUIRE_WORKER").is_some() {
+        panic!(
+            "PACKETIDE_REQUIRE_WORKER is set but {} doesn't exist",
+            t.display()
+        );
+    }
+    eprintln!("skipped: no {} (build.sh builds it)", t.display());
+    None
+}
+
 pub fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("pi-engine-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);

@@ -8,3 +8,4 @@ pub mod pcapng;
 pub mod positional_io;
 pub mod protos;
 pub mod sync_msg;
+pub mod wiretap_index;

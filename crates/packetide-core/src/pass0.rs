@@ -56,6 +56,11 @@ struct Pacing {
     read: Arc<AtomicU64>,
     /// Set by the indexer when it is waiting for `read` to grow.
     indexer_starved: AtomicBool,
+    /// Set when the reader stopped on an error: `read` will never grow again.
+    reader_failed: AtomicBool,
+    /// Set when the indexer failed: the reader and hasher stop. (Not `progress.cancel`,
+    /// which is the user's, and which a caller trying something else next would inherit.)
+    indexer_failed: AtomicBool,
     /// Indexer position to pace against, or `None` to read freely.
     indexed: Option<Arc<AtomicU64>>,
     max_lead: u64,
@@ -74,6 +79,20 @@ fn hash_paced(
     tx_empty.send(vec![0u8; chunk]).unwrap();
     std::thread::scope(|s| {
         let reader = s.spawn(move || -> io::Result<()> {
+            let r = read_all(path, progress, pacing, &rx_empty, &tx_full);
+            if r.is_err() {
+                // Release an indexer waiting for bytes that will never come.
+                pacing.reader_failed.store(true, Ordering::Release);
+            }
+            r
+        });
+        fn read_all(
+            path: &Path,
+            progress: &Pass0Progress,
+            pacing: &Pacing,
+            rx_empty: &std::sync::mpsc::Receiver<Vec<u8>>,
+            tx_full: &std::sync::mpsc::SyncSender<(Vec<u8>, usize)>,
+        ) -> io::Result<()> {
             // Opened on this thread so the Linux idle I/O class applies to it.
             let mut file = crate::positional_io::open_sequential_low(path)?;
             let mut total = 0u64;
@@ -82,6 +101,7 @@ fn hash_paced(
                     while total.saturating_sub(indexed.load(Ordering::Acquire)) > pacing.max_lead
                         && !pacing.indexer_starved.load(Ordering::Acquire)
                         && !progress.cancel.load(Ordering::Relaxed)
+                        && !pacing.indexer_failed.load(Ordering::Relaxed)
                     {
                         std::thread::sleep(Duration::from_micros(200));
                     }
@@ -105,10 +125,12 @@ fn hash_paced(
             // Let a waiting indexer see the true end of file.
             pacing.read.store(u64::MAX, Ordering::Release);
             Ok(())
-        });
+        }
         let mut hasher = blake3::Hasher::new();
         while let Ok((buf, n)) = rx_full.recv() {
-            if progress.cancel.load(Ordering::Relaxed) {
+            if progress.cancel.load(Ordering::Relaxed)
+                || pacing.indexer_failed.load(Ordering::Relaxed)
+            {
                 break;
             }
             hasher.update(&buf[..n]);
@@ -150,6 +172,8 @@ pub(crate) fn run_with(
     let pacing = Pacing {
         read: Arc::new(AtomicU64::new(0)),
         indexer_starved: AtomicBool::new(false),
+        reader_failed: AtomicBool::new(false),
+        indexer_failed: AtomicBool::new(false),
         indexed: Some(Arc::clone(&progress.indexed_bytes)),
         max_lead,
     };
@@ -187,6 +211,10 @@ pub(crate) fn run_with(
                     while pacing.read.load(Ordering::Acquire) == seen
                         && !progress.cancel.load(Ordering::Relaxed)
                     {
+                        if pacing.reader_failed.load(Ordering::Acquire) {
+                            // The reader's own error is what gets reported.
+                            return Err(io::Error::other("capture read failed"));
+                        }
                         std::thread::sleep(Duration::from_micros(200));
                     }
                     pacing.indexer_starved.store(false, Ordering::Release);
@@ -200,12 +228,17 @@ pub(crate) fn run_with(
             Ok((tailer, n))
         })();
         if index.is_err() {
-            progress.cancel.store(true, Ordering::Relaxed);
+            pacing.indexer_failed.store(true, Ordering::Relaxed);
         }
         (index, hasher.join().expect("hasher panicked"))
     });
+    // A read error is the cause of anything the indexer then reports.
+    let blake3 = match (&index, hash) {
+        (Err(_), Err(e)) if pacing.reader_failed.load(Ordering::Acquire) => return Err(e),
+        (_, h) => h,
+    };
     let (tailer, frames) = index?;
-    let blake3 = hash?;
+    let blake3 = blake3?;
     Ok(Pass0Result {
         capture_path: capture.to_path_buf(),
         sections_idx_path,
@@ -289,6 +322,26 @@ mod tests {
             assert_eq!(p.hashed_bytes.load(Ordering::Relaxed), bytes.len() as u64);
             assert_eq!(p.indexed_bytes.load(Ordering::Relaxed), bytes.len() as u64);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A read error (here: the path is a folder) ends Pass 0 with that error, not a hang.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_error_fails_instead_of_hanging() {
+        let dir = std::env::temp_dir().join(format!("pi-pass0-eio-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("not-a-file")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let d = dir.clone();
+        std::thread::spawn(move || {
+            let p = Pass0Progress::default();
+            let _ = tx.send(run(&d.join("not-a-file"), &d.join("idx"), &p).map(|r| r.frames));
+        });
+        let r = rx
+            .recv_timeout(Duration::from_secs(20))
+            .expect("Pass 0 hung on a read error");
+        assert!(r.is_err(), "{r:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

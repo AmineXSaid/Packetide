@@ -11,12 +11,13 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 3u
+#define PACKETIDE_IPC_VERSION 4u
 
 /* app -> worker */
 enum {
 	PI_REQ_ADVANCE = 0x01,      /* u32 frames_available (UINT32_MAX = read to end of file) */
-	PI_REQ_TREE = 0x02,         /* u32 req, u32 frame, u64 file_off, u32 parent_node (0 = roots) */
+	PI_REQ_TREE = 0x02,         /* u32 req, u32 frame, u64 file_off, u32 parent_node (0 = roots),
+	                               str parent_abbrev (the field that id named; checked) */
 	PI_REQ_BYTES = 0x03,        /* u32 req, u32 frame, u64 file_off */
 	PI_REQ_CHECK_FILTER = 0x04, /* u32 req, str expr */
 	PI_REQ_FIELDS = 0x05,       /* u32 req */

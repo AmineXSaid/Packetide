@@ -2,7 +2,7 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
 index aff609e..9b9d2ed 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -3687,6 +3687,21 @@ if(BUILD_dftest)
+@@ -3687,6 +3687,39 @@ if(BUILD_dftest)
  	)
  endif()
  
@@ -16,6 +16,24 @@ index aff609e..9b9d2ed 100644
 +	${CMAKE_SOURCE_DIR}/../src
 +)
 +target_link_libraries(packetide-worker
++	epan
++	wiretap
++	wsutil
++)
++
++# The same worker with test hooks (PACKETIDE_TEST_CRASH_FRAME), for Packetide's tests
++# only: never staged or shipped.
++add_executable(packetide-worker-test
++	app/wireshark_flavor.c
++	${CMAKE_SOURCE_DIR}/../src/worker_main.c
++	${CMAKE_SOURCE_DIR}/../src/serve.c
++)
++set_extra_executable_properties(packetide-worker-test "Executables")
++target_include_directories(packetide-worker-test PRIVATE
++	${CMAKE_SOURCE_DIR}/../src
++)
++target_compile_definitions(packetide-worker-test PRIVATE PACKETIDE_TEST_HOOKS)
++target_link_libraries(packetide-worker-test
 +	epan
 +	wiretap
 +	wsutil

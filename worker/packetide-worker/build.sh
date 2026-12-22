@@ -134,11 +134,14 @@ echo "==> configuring"
 cmake "${cmake_args[@]}" >"$work/cmake.log" 2>&1 || { tail -30 "$work/cmake.log" >&2; exit 1; }
 
 echo "==> building packetide-worker with $jobs jobs (log: $work/ninja.log)"
-ninja -C "$build" -j "$jobs" packetide-worker copy_data_files >"$work/ninja.log" 2>&1 ||
+# packetide-worker-test is the same worker with test hooks, for the test suite only (never
+# staged).
+ninja -C "$build" -j "$jobs" packetide-worker packetide-worker-test copy_data_files \
+	>"$work/ninja.log" 2>&1 ||
 	{ tail -40 "$work/ninja.log" >&2; exit 1; }
 
 run="$build/run"
-echo "==> built $run/packetide-worker"
+echo "==> built $run/packetide-worker (and packetide-worker-test, for the tests)"
 
 # 3b. The oracle's reference: tshark from the unpatched release.
 if [ "$tshark" = 1 ]; then
