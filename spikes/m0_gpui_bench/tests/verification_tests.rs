@@ -25,7 +25,14 @@ use m0_gpui_bench::ui::{SharedUiState, hex_row_highlight_char_spans, tree_row_hi
 #[test]
 fn test_60m_row_addressing_precision_and_zero_drift() {
     let landmarks = [0u64, 1_000_000, 30_000_000, 59_999_999];
-    let subpixels = [0.0_f64, 1.0, 7.0, 14.0, 21.0];
+    // Offsets inside one row, up to its last whole pixel, derived from the row height.
+    let subpixels = [
+        0.0_f64,
+        1.0,
+        (DEFAULT_ROW_HEIGHT_PX / 3.0).floor(),
+        (DEFAULT_ROW_HEIGHT_PX * 2.0 / 3.0).floor(),
+        DEFAULT_ROW_HEIGHT_PX - 1.0,
+    ];
 
     for &row in &landmarks {
         let expected_chunk = (row / CHUNK_ROWS as u64) as u32;
@@ -49,7 +56,7 @@ fn test_60m_row_addressing_precision_and_zero_drift() {
         }
     }
 
-    // Verify naive f32 loses precision at 59_999_999 * 22.0 (~1.32e9), proving why u64/f64 is required.
+    // Verify naive f32 loses precision at 59_999_999 * DEFAULT_ROW_HEIGHT_PX (~1.2e9), proving why u64/f64 is required.
     let naive_f32 = (59_999_999.0_f64 * DEFAULT_ROW_HEIGHT_PX) as f32;
     let naive_plus_half = ((59_999_999.0_f64 * DEFAULT_ROW_HEIGHT_PX) + 0.5) as f32;
     assert_eq!(
@@ -119,7 +126,7 @@ fn test_fractional_dpi_integer_physical_snapping() {
     );
     assert_eq!(addr_1000.global_first_row, 1000);
     assert_eq!(addr_1000.subpixel_y, 0.0);
-    assert_eq!(addr_1000.row_height_phys, 28);
+    assert_eq!(addr_1000.row_height_phys, (DEFAULT_ROW_HEIGHT_PX * 1.25).round() as u64);
 }
 
 #[test]

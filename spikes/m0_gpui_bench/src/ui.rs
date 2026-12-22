@@ -18,7 +18,7 @@ use std::time::Instant;
 
 use gpui::{
     App, AsyncApp, Bounds, ContentMask, Context, Element, ElementId, FocusHandle, Font,
-    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent,
+    FontFallbacks, GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, ParentElement, Pixels, Render,
     ScrollDelta, ScrollEvent, SharedString, Styled, TextAlign, WeakEntity, Window, div, fill,
     point, px, relative, rgb, size,
@@ -32,6 +32,7 @@ use crate::bench_stats::{FrameStats, Gate2bStatus, evaluate_gate2};
 use crate::hex_view::{HEX_BYTES_PER_ROW, HexDataSource, PagedHexView};
 use crate::packet_store::{DecodedChunk, PacketChunkCache, ProtocolKind};
 use crate::protocol_tree::{LazyProtocolTree, TREE_TOTAL_NODES};
+use crate::theme::{self, Theme};
 use crate::text_cache::{
     AsciiMonoAtlas, DEFAULT_SHAPED_CACHE_CAPACITY, MAX_CELL_DISPLAY_BYTES, ShapedLineCache,
     TextStyleId, truncate_utf8_boundary,
@@ -39,7 +40,7 @@ use crate::text_cache::{
 
 const TABLE_HEADER_HEIGHT_PX: f32 = 24.0;
 const TREE_ROW_HEIGHT_PX: f32 = 20.0;
-const HEX_ROW_HEIGHT_PX: f32 = 19.0;
+const HEX_ROW_HEIGHT_PX: f32 = 20.0;
 const DIVIDER_HEIGHT_PX: f32 = 6.0;
 const SIDE_SCROLLBAR_WIDTH_PX: f32 = 10.0;
 pub const BENCH_WARMUP_FRAMES: usize = 5;
@@ -180,6 +181,8 @@ pub struct SharedUiState {
     pub text_cache: ShapedLineCache,
     pub mono_font: Font,
     pub ui_font: Font,
+    /// Active Tide theme. Dark by default; `PACKETIDE_THEME=light` selects light.
+    pub theme: Theme,
     pub pane1_ratio: f32,
     pub pane2_ratio: f32,
     pub dragging_divider: Option<u8>,
@@ -210,15 +213,19 @@ impl SharedUiState {
         requested_height: f32,
         exit_code: Arc<AtomicI32>,
     ) -> Self {
-        let mono_font = if cfg!(target_os = "windows") {
-            gpui::font("Consolas")
-        } else {
-            gpui::font("DejaVu Sans Mono")
+        // Tide type: JetBrains Mono for data, Inter for UI, with platform fallbacks.
+        let with_fallbacks = |family: &'static str, fallbacks: &[&str]| {
+            let mut f = gpui::font(family);
+            f.fallbacks = Some(FontFallbacks::from_fonts(
+                fallbacks.iter().map(|s| s.to_string()).collect(),
+            ));
+            f
         };
-        let ui_font = if cfg!(target_os = "windows") {
-            gpui::font("Segoe UI")
-        } else {
-            gpui::font("DejaVu Sans")
+        let mono_font = with_fallbacks(theme::font::DATA, theme::font::DATA_FALLBACKS);
+        let ui_font = with_fallbacks(theme::font::UI, theme::font::UI_FALLBACKS);
+        let theme = match std::env::var("PACKETIDE_THEME").as_deref() {
+            Ok("light") => theme::LIGHT,
+            _ => theme::DARK,
         };
 
         Self {
@@ -239,6 +246,7 @@ impl SharedUiState {
             text_cache: ShapedLineCache::new(DEFAULT_SHAPED_CACHE_CAPACITY),
             mono_font,
             ui_font,
+            theme,
             pane1_ratio: 0.45,
             pane2_ratio: 0.29,
             dragging_divider: None,
@@ -719,18 +727,26 @@ impl PacketideApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let state = self.state.clone();
-        let bg = if active { rgb(0x285A8C) } else { rgb(0x2A2F38) };
-        let border = if active { rgb(0x4EA1F3) } else { rgb(0x3B424E) };
+        // Tide amber budget: only the primary action (Apply) is an amber fill.
+        // Active toggles use the unfocused-selection fill and a stronger border instead.
+        let t = self.state.borrow().theme.c;
+        let (bg, border, fg) = if id == "btn-filter-apply" {
+            (t.accent, t.accent, t.on_accent)
+        } else if active {
+            (t.bg_selected_unfocused, t.text_secondary, t.text_primary)
+        } else {
+            (t.bg_raised, t.border_strong, t.text_primary)
+        };
         div()
             .id(id)
             .px_2()
             .py(px(3.0))
-            .rounded(px(4.0))
-            .bg(bg)
+            .rounded(px(theme::radius::MD))
+            .bg(rgb(bg))
             .border_1()
-            .border_color(border)
+            .border_color(rgb(border))
             .text_xs()
-            .text_color(rgb(0xE8EEF7))
+            .text_color(rgb(fg))
             .cursor_pointer()
             .on_mouse_down(
                 MouseButton::Left,
@@ -853,6 +869,7 @@ impl Render for PacketideApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let render_start = Instant::now();
         let current_sf = window.scale_factor();
+        let t = self.state.borrow().theme.c;
         let (
             selected_row,
             marked_count,
@@ -987,17 +1004,17 @@ impl Render for PacketideApp {
             .flex()
             .flex_col()
             .size_full()
-            .bg(rgb(0x181B20))
-            .text_color(rgb(0xDDE4EE))
+            .bg(rgb(t.bg_app))
+            .text_color(rgb(t.text_primary))
             // 1. Header / Menu Strip
             .child(
                 div()
                     .h(px(26.0))
                     .w_full()
                     .px_3()
-                    .bg(rgb(0x1E2229))
+                    .bg(rgb(t.bg_app))
                     .border_b_1()
-                    .border_color(rgb(0x2D333D))
+                    .border_color(rgb(t.border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1007,7 +1024,7 @@ impl Render for PacketideApp {
                             .flex()
                             .items_center()
                             .gap_4()
-                            .text_color(rgb(0xBAC4D4))
+                            .text_color(rgb(t.text_primary))
                             .child("File")
                             .child("Edit")
                             .child("View")
@@ -1030,9 +1047,9 @@ impl Render for PacketideApp {
                                     .px_2()
                                     .py(px(1.0))
                                     .rounded(px(3.0))
-                                    .bg(rgb(0x1E3A5F))
-                                    .text_color(rgb(0x7CC4FF))
-                                    .child("PACKETIDE M0 • GPUI 0.3.0 • 120 FPS BENCH"),
+                                    .bg(rgb(t.bg_raised))
+                                    .text_color(rgb(t.text_secondary))
+                                    .child("Packetide M0 · GPUI 0.3.0 · 120 FPS bench"),
                             ),
                     ),
             )
@@ -1042,9 +1059,9 @@ impl Render for PacketideApp {
                     .h(px(36.0))
                     .w_full()
                     .px_3()
-                    .bg(rgb(0x22262E))
+                    .bg(rgb(t.bg_app))
                     .border_b_1()
-                    .border_color(rgb(0x303642))
+                    .border_color(rgb(t.border_subtle))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1069,10 +1086,10 @@ impl Render for PacketideApp {
                         |s| s.jump_to_row(0),
                         cx,
                     ))
-                    .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(0x383F4B)))
+                    .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(t.border_subtle)))
                     .child(self.render_toolbar_btn("btn-open", "Open", false, |_| {}, cx))
                     .child(self.render_toolbar_btn("btn-find", "Find", false, |_| {}, cx))
-                    .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(0x383F4B)))
+                    .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(t.border_subtle)))
                     .child(self.render_toolbar_btn(
                         "btn-first",
                         "|<",
@@ -1101,7 +1118,7 @@ impl Render for PacketideApp {
                         |s| s.jump_to_row(TOTAL_ROWS - 1),
                         cx,
                     ))
-                    .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(0x383F4B)))
+                    .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(t.border_subtle)))
                     .child(self.render_toolbar_btn(
                         "btn-autoscroll",
                         "Auto-scroll",
@@ -1116,7 +1133,7 @@ impl Render for PacketideApp {
                         |s| s.colorize_enabled = !s.colorize_enabled,
                         cx,
                     ))
-                    .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(0x383F4B)))
+                    .child(div().w(px(1.0)).h(px(18.0)).bg(rgb(t.border_subtle)))
                     .child(self.render_toolbar_btn(
                         "btn-warp-15m",
                         "Warp 15M",
@@ -1159,9 +1176,9 @@ impl Render for PacketideApp {
                     .h(px(34.0))
                     .w_full()
                     .px_3()
-                    .bg(rgb(0x1C2026))
+                    .bg(rgb(t.bg_app))
                     .border_b_1()
-                    .border_color(rgb(0x2E3440))
+                    .border_color(rgb(t.border_subtle))
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1170,29 +1187,30 @@ impl Render for PacketideApp {
                         div()
                             .px_2()
                             .py(px(3.0))
-                            .rounded(px(4.0))
-                            .bg(rgb(0x1F3D2B))
+                            .rounded(px(theme::radius::SM))
+                            .bg(rgb(t.filter_valid))
                             .border_1()
-                            .border_color(rgb(0x347D52))
-                            .text_color(rgb(0x88E5AA))
-                            .child("VALID"),
+                            .border_color(rgb(t.success))
+                            .text_color(rgb(t.success))
+                            .child("Valid"),
                     )
                     .child(
                         div()
                             .flex_1()
                             .h(px(24.0))
                             .px_3()
-                            .rounded(px(12.0))
-                            .bg(rgb(0x12151A))
+                            .rounded(px(theme::radius::MD))
+                            .bg(rgb(t.bg_input))
                             .border_1()
-                            .border_color(rgb(0x334155))
+                            .border_color(rgb(t.border_strong))
+                            .font(self.state.borrow().mono_font.clone())
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_color(rgb(0xE2E8F0)).child(filter_text))
+                            .child(div().text_color(rgb(t.text_primary)).child(filter_text))
                             .child(
                                 div()
-                                    .text_color(rgb(0x68D391))
+                                    .text_color(rgb(t.success))
                                     .child("60,000,000 matched"),
                             ),
                     )
@@ -1299,10 +1317,10 @@ impl Render for PacketideApp {
                             .id("divider-1")
                             .h(px(DIVIDER_HEIGHT_PX))
                             .w_full()
-                            .bg(rgb(0x282D36))
+                            .bg(rgb(t.bg_app))
                             .border_t_1()
                             .border_b_1()
-                            .border_color(rgb(0x3B4250))
+                            .border_color(rgb(t.border_subtle))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1314,7 +1332,7 @@ impl Render for PacketideApp {
                                     cx.notify();
                                 }),
                             )
-                            .child(div().w(px(36.0)).h(px(2.0)).rounded(px(1.0)).bg(rgb(0x5B6578))),
+                            .child(div().w(px(36.0)).h(px(2.0)).rounded(px(1.0)).bg(rgb(t.border_strong))),
                     )
                     // Middle Pane: 100,000-node LazyProtocolTree
                     .child(
@@ -1408,10 +1426,10 @@ impl Render for PacketideApp {
                             .id("divider-2")
                             .h(px(DIVIDER_HEIGHT_PX))
                             .w_full()
-                            .bg(rgb(0x282D36))
+                            .bg(rgb(t.bg_app))
                             .border_t_1()
                             .border_b_1()
-                            .border_color(rgb(0x3B4250))
+                            .border_color(rgb(t.border_subtle))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -1423,7 +1441,7 @@ impl Render for PacketideApp {
                                     cx.notify();
                                 }),
                             )
-                            .child(div().w(px(36.0)).h(px(2.0)).rounded(px(1.0)).bg(rgb(0x5B6578))),
+                            .child(div().w(px(36.0)).h(px(2.0)).rounded(px(1.0)).bg(rgb(t.border_strong))),
                     )
                     // Bottom Pane: Async 4 KiB PagedHexView with Frame (16 MiB) & Reassembled (64 KiB) tabs
                     .child(
@@ -1440,9 +1458,9 @@ impl Render for PacketideApp {
                                     .h(px(22.0))
                                     .w_full()
                                     .px_2()
-                                    .bg(rgb(0x181C22))
+                                    .bg(rgb(t.bg_raised))
                                     .border_b_1()
-                                    .border_color(rgb(0x2B313C))
+                                    .border_color(rgb(t.border_subtle))
                                     .flex()
                                     .items_center()
                                     .gap_2()
@@ -1451,15 +1469,26 @@ impl Render for PacketideApp {
                                         div()
                                             .id("hex-tab-frame")
                                             .px_2()
-                                            .py(px(1.0))
-                                            .rounded(px(3.0))
+                                            .h_full()
+                                            .relative()
+                                            .flex()
+                                            .items_center()
                                             .cursor_pointer()
-                                            .bg(if hex_source == HexDataSource::Frame {
-                                                rgb(0x285A8C)
+                                            // Tide: the active data-source tab carries a 2 px amber underline.
+                                            .children((hex_source == HexDataSource::Frame).then(|| {
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .bottom_0()
+                                                    .h(px(2.0))
+                                                    .bg(rgb(t.accent))
+                                            }))
+                                            .text_color(if hex_source == HexDataSource::Frame {
+                                                rgb(t.text_primary)
                                             } else {
-                                                rgb(0x232832)
+                                                rgb(t.text_secondary)
                                             })
-                                            .text_color(rgb(0xE8EEF7))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |_, _, _, cx| {
@@ -1476,15 +1505,26 @@ impl Render for PacketideApp {
                                         div()
                                             .id("hex-tab-reassembled")
                                             .px_2()
-                                            .py(px(1.0))
-                                            .rounded(px(3.0))
+                                            .h_full()
+                                            .relative()
+                                            .flex()
+                                            .items_center()
                                             .cursor_pointer()
-                                            .bg(if hex_source == HexDataSource::Reassembled {
-                                                rgb(0x285A8C)
+                                            // Tide: the active data-source tab carries a 2 px amber underline.
+                                            .children((hex_source == HexDataSource::Reassembled).then(|| {
+                                                div()
+                                                    .absolute()
+                                                    .left_0()
+                                                    .right_0()
+                                                    .bottom_0()
+                                                    .h(px(2.0))
+                                                    .bg(rgb(t.accent))
+                                            }))
+                                            .text_color(if hex_source == HexDataSource::Reassembled {
+                                                rgb(t.text_primary)
                                             } else {
-                                                rgb(0x232832)
+                                                rgb(t.text_secondary)
                                             })
-                                            .text_color(rgb(0xE8EEF7))
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(move |_, _, _, cx| {
@@ -1531,16 +1571,23 @@ impl Render for PacketideApp {
                     .h(px(26.0))
                     .w_full()
                     .px_3()
-                    .bg(rgb(0x1B1E24))
+                    .bg(rgb(t.bg_app))
                     .border_t_1()
-                    .border_color(rgb(0x2E3440))
+                    .border_color(rgb(t.border_subtle))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_4()
                     .text_xs()
-                    .text_color(rgb(0xAAB4C4))
+                    .text_color(rgb(t.text_secondary))
+                    .whitespace_nowrap()
+                    // Left group gives way first: it shrinks and clips, so it can never
+                    // run under the right-hand telemetry and profile pill.
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap_4()
@@ -1554,6 +1601,7 @@ impl Render for PacketideApp {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_3()
@@ -1570,7 +1618,7 @@ impl Render for PacketideApp {
                             ))
                             .child(
                                 div()
-                                    .text_color(rgb(0x7CC4FF))
+                                    .text_color(rgb(t.info))
                                     .child(format!(
                                         "Frame: {last_frame_ms:.2}ms (CPU: {last_cpu_ms:.2}ms)"
                                     )),
@@ -1580,20 +1628,20 @@ impl Render for PacketideApp {
                                     .id("profile-dissection-pill")
                                     .px_2()
                                     .py(px(1.0))
-                                    .rounded(px(3.0))
+                                    .rounded(px(theme::radius::SM))
                                     .cursor_pointer()
-                                    .bg(if bounded_ram_mode {
-                                        rgb(0x4A3520)
-                                    } else {
-                                        rgb(0x1E3A5F)
-                                    })
+                                    .bg(rgb(t.bg_raised))
                                     .border_1()
                                     .border_color(if bounded_ram_mode {
-                                        rgb(0xB7791F)
+                                        rgb(t.info)
                                     } else {
-                                        rgb(0x3B6EA5)
+                                        rgb(t.border_strong)
                                     })
-                                    .text_color(rgb(0xE8EEF7))
+                                    .text_color(if bounded_ram_mode {
+                                        rgb(t.info)
+                                    } else {
+                                        rgb(t.text_primary)
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |_, _, _, cx| {
@@ -1695,6 +1743,7 @@ impl Element for PacketTableElement {
     ) {
         let mut s = self.state.borrow_mut();
         let font = s.mono_font.clone();
+        let tk = s.theme;
         let ui_font = s.ui_font.clone();
         let font_size = px(12.0);
         let row_h = prepaint.effective_row_height_px;
@@ -1706,7 +1755,7 @@ impl Element for PacketTableElement {
         let scroll_dir = s.scroll_dir;
 
         // Paint full background
-        window.paint_quad(fill(bounds, rgb(0x13161B)));
+        window.paint_quad(fill(bounds, rgb(tk.c.bg_surface)));
 
         // Column layout (No., Time, Source, Destination, Protocol, Length, Info)
         let total_w = f32::from(bounds.size.width);
@@ -1723,13 +1772,13 @@ impl Element for PacketTableElement {
 
         // Sticky Table Header
         let header_bounds = Bounds::new(bounds.origin, size(bounds.size.width, header_h));
-        window.paint_quad(fill(header_bounds, rgb(0x21262F)));
+        window.paint_quad(fill(header_bounds, rgb(tk.c.bg_raised)));
         window.paint_quad(fill(
             Bounds::new(
                 point(bounds.origin.x, bounds.origin.y + header_h - phys_px),
                 size(bounds.size.width, phys_px),
             ),
-            rgb(0x363D4B),
+            rgb(tk.c.border_subtle),
         ));
 
         let content_w = (total_w - 12.0).max(0.0);
@@ -1760,8 +1809,8 @@ impl Element for PacketTableElement {
                             TextStyleId::HeaderText,
                             title,
                             &ui_font,
-                            px(11.5),
-                            rgb(0xC9D2E0).into(),
+                            px(theme::font::UI_LABEL),
+                            rgb(tk.c.text_secondary).into(),
                             window,
                         );
                         let _ = shaped.paint(
@@ -1780,7 +1829,7 @@ impl Element for PacketTableElement {
                             point(bounds.origin.x + px(col_x[ci] - 6.0), bounds.origin.y + px(3.0)),
                             size(phys_px, header_h - px(6.0)),
                         ),
-                        rgb(0x343B48),
+                        rgb(tk.c.border_subtle),
                     ));
                 }
             }
@@ -1840,21 +1889,26 @@ impl Element for PacketTableElement {
                         if is_selected && s.protocol_tree.selected_pkt_snapshot() != Some(pkt) {
                             s.protocol_tree.set_selected_pkt_snapshot(Some(*pkt));
                         }
-                        let (mut bg, mut fg, mut style_id) =
-                            row_colors(pkt.proto, is_selected, colorize, i);
-                        if is_marked && !is_selected {
-                            bg = rgb(0x3B234A).into();
-                            fg = rgb(0xF5D0FE).into();
-                            style_id = TextStyleId::RowSelectedText;
-                        }
+                        let (bg, fg, style_id) = row_colors(&tk, pkt.proto, is_selected, colorize);
                         window.paint_quad(fill(row_bounds, bg));
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(body_bounds.origin.x, y + line_height - phys_px),
-                                size(px(row_w), phys_px),
-                            ),
-                            rgb(0x1D222A),
-                        ));
+                        // Tide: the selected row carries a 2 px amber bar on its left edge.
+                        if is_selected {
+                            window.paint_quad(fill(
+                                Bounds::new(point(body_bounds.origin.x, y), size(px(2.0), line_height)),
+                                rgb(tk.c.accent),
+                            ));
+                        }
+                        // Tide: marked packets show a 6 px amber square in the No. column.
+                        if is_marked {
+                            let side = px(6.0);
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(body_bounds.origin.x + px(4.0), y + (line_height - side) / 2.0),
+                                    size(side, side),
+                                ),
+                                rgb(if is_selected { tk.c.text_primary } else { tk.c.accent }),
+                            ));
+                        }
 
                         use std::fmt::Write;
                         scratch_no.clear();
@@ -1905,9 +1959,9 @@ impl Element for PacketTableElement {
                         }
                     } else {
                         let skel_bg = if i % 2 == 0 {
-                            rgb(0x171B21)
+                            rgb(tk.c.bg_surface)
                         } else {
-                            rgb(0x1B2028)
+                            rgb(tk.c.bg_row_alt)
                         };
                         window.paint_quad(fill(row_bounds, skel_bg));
                         for &cx_off in &col_x[..6] {
@@ -1916,7 +1970,7 @@ impl Element for PacketTableElement {
                                     point(body_bounds.origin.x + px(cx_off), y + px(6.0)),
                                     size(px(58.0), px(10.0)),
                                 ),
-                                rgb(0x28303D),
+                                rgb(tk.c.bg_hover),
                             ));
                         }
                         use std::fmt::Write;
@@ -1944,7 +1998,7 @@ impl Element for PacketTableElement {
                                         line_height,
                                         &font,
                                         font_size,
-                                        rgb(0x7FA1C3).into(),
+                                        rgb(tk.c.text_secondary).into(),
                                         window,
                                         cx,
                                     );
@@ -1954,16 +2008,7 @@ impl Element for PacketTableElement {
                     }
                 }
 
-                // Subtle 1-device-pixel vertical column separators (clipped to body_content_bounds)
-                for &cx_off in &col_x[1..] {
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(body_bounds.origin.x + px(cx_off - 6.0), body_bounds.origin.y),
-                            size(phys_px, body_bounds.size.height),
-                        ),
-                        rgb(0x1E232C),
-                    ));
-                }
+                // Tide: no column rules in the body; alignment carries the grid.
             });
 
             // Scrollbar track & thumb (computed in f64, painted outside body_content_bounds)
@@ -1973,7 +2018,7 @@ impl Element for PacketTableElement {
                     point(track_x, body_bounds.origin.y),
                     size(px(10.0), body_bounds.size.height),
                 ),
-                rgb(0x161920),
+                rgb(tk.c.bg_surface),
             ));
             let body_h_f64 = f64::from(body_bounds.size.height).max(1.0);
             let max_y = max_scroll_y_dpi(
@@ -1992,9 +2037,9 @@ impl Element for PacketTableElement {
                     size(px(6.0), px(thumb_h as f32)),
                 ),
                 if s.dragging_table_scrollbar {
-                    rgb(0x7CC4FF)
+                    rgb(tk.c.text_secondary)
                 } else {
-                    rgb(0x4E5A6E)
+                    rgb(tk.c.border_strong)
                 },
             ));
         });
@@ -2009,66 +2054,43 @@ impl Element for PacketTableElement {
     }
 }
 
+/// Tide packet colouring: quiet tints with `text.primary`; malformed frames keep the loud error pair.
 #[inline]
 fn row_colors(
+    tk: &Theme,
     proto: ProtocolKind,
     is_selected: bool,
     colorize: bool,
-    vis_idx: usize,
 ) -> (Hsla, Hsla, TextStyleId) {
     if is_selected {
         return (
-            rgb(0x0B5FA5).into(),
-            rgb(0xFFFFFF).into(),
+            rgb(tk.c.bg_selected).into(),
+            rgb(tk.c.text_primary).into(),
             TextStyleId::RowSelectedText,
         );
     }
     if !colorize {
-        let bg = if vis_idx % 2 == 0 {
-            rgb(0x161920)
-        } else {
-            rgb(0x1B1F27)
-        };
-        return (bg.into(), rgb(0xD8E0EC).into(), TextStyleId::BadgeLightText);
+        return (
+            rgb(tk.c.bg_surface).into(),
+            rgb(tk.c.text_primary).into(),
+            TextStyleId::BadgeLightText,
+        );
     }
-
-    match proto {
-        ProtocolKind::Tcp => (
-            rgb(0xE7E6FF).into(),
-            rgb(0x12151C).into(),
-            TextStyleId::RowDarkText,
-        ),
-        ProtocolKind::Tls => (
-            rgb(0xE2F3E5).into(),
-            rgb(0x12151C).into(),
-            TextStyleId::RowDarkText,
-        ),
-        ProtocolKind::Http2 => (
-            rgb(0xE4FFC7).into(),
-            rgb(0x12151C).into(),
-            TextStyleId::RowDarkText,
-        ),
-        ProtocolKind::Dns => (
-            rgb(0xDAEEFF).into(),
-            rgb(0x12151C).into(),
-            TextStyleId::RowDarkText,
-        ),
-        ProtocolKind::Icmp => (
-            rgb(0xFCE0FF).into(),
-            rgb(0x12151C).into(),
-            TextStyleId::RowDarkText,
-        ),
-        ProtocolKind::Arp => (
-            rgb(0xFAF0D7).into(),
-            rgb(0x12151C).into(),
-            TextStyleId::RowDarkText,
-        ),
-        ProtocolKind::Malformed => (
-            rgb(0x2B1418).into(),
-            rgb(0xFF7B89).into(),
-            TextStyleId::RowExpertText,
-        ),
-    }
+    let tint = match proto {
+        ProtocolKind::Tcp => tk.tint.tcp,
+        ProtocolKind::Tls | ProtocolKind::Http2 => tk.tint.web,
+        ProtocolKind::Dns => tk.tint.udp,
+        ProtocolKind::Icmp => tk.tint.icmp,
+        ProtocolKind::Arp => tk.tint.arp_broadcast,
+        ProtocolKind::Malformed => {
+            return (
+                rgb(tk.tint.error_bg).into(),
+                rgb(tk.tint.error_fg).into(),
+                TextStyleId::RowExpertText,
+            );
+        }
+    };
+    (rgb(tint).into(), rgb(tk.c.text_primary).into(), TextStyleId::RowDarkText)
 }
 
 struct LazyProtocolTreeElement {
@@ -2123,7 +2145,7 @@ impl Element for LazyProtocolTreeElement {
         cx: &mut App,
     ) {
         let mut s = self.state.borrow_mut();
-        window.paint_quad(fill(bounds, rgb(0x16191F)));
+        window.paint_quad(fill(bounds, rgb(s.theme.c.bg_surface)));
 
         let total_vis = s.protocol_tree.visible_row_count();
         if total_vis == 0 {
@@ -2147,7 +2169,8 @@ impl Element for LazyProtocolTreeElement {
         let count = vis_capacity.min(total_vis.saturating_sub(first_vis));
 
         let font = s.mono_font.clone();
-        let font_size = px(12.0);
+        let tk = s.theme;
+        let font_size = px(theme::font::DATA_DEFAULT);
         let line_h = px(row_h);
         let selected_node = s.protocol_tree.selected_node();
         let mut label_buf = std::mem::take(&mut s.scratch_c);
@@ -2166,19 +2189,19 @@ impl Element for LazyProtocolTreeElement {
                     let y = bounds.origin.y + px(subpixel_y + (i as f32) * row_h);
                     let is_sel = selected_node == Some(row.node_id);
 
-                    let bg = if is_sel {
-                        rgb(0x1E4B7A)
-                    } else if vis_idx % 2 == 0 {
-                        rgb(0x16191F)
-                    } else {
-                        rgb(0x1A1E26)
-                    };
-                    window.paint_quad(fill(
-                        Bounds::new(point(bounds.origin.x, y), size(px(content_w), line_h)),
-                        bg,
-                    ));
+                    if is_sel {
+                        window.paint_quad(fill(
+                            Bounds::new(point(bounds.origin.x, y), size(px(content_w), line_h)),
+                            rgb(tk.c.bg_selected),
+                        ));
+                        window.paint_quad(fill(
+                            Bounds::new(point(bounds.origin.x, y), size(px(2.0), line_h)),
+                            rgb(tk.c.accent),
+                        ));
+                    }
 
-                    let indent_px = 12.0 + (row.depth as f32) * 18.0;
+                    // Tide: 16 px per indent level.
+                    let indent_px = 18.0 + (row.depth as f32) * 16.0;
                     if row.has_children {
                         let marker = if row.expanded { "▾" } else { "▸" };
                         let marker_line = s.text_cache.get_or_shape(
@@ -2186,7 +2209,7 @@ impl Element for LazyProtocolTreeElement {
                             marker,
                             &font,
                             font_size,
-                            rgb(0x88B4E7).into(),
+                            rgb(tk.c.text_secondary).into(),
                             window,
                         );
                         let _ = marker_line.paint(
@@ -2209,11 +2232,11 @@ impl Element for LazyProtocolTreeElement {
                     let truncated_label =
                         truncate_utf8_boundary(&label_buf, MAX_CELL_DISPLAY_BYTES);
                     let (style_id, fg) = if is_sel {
-                        (TextStyleId::TreeSelectedText, rgb(0xFFFFFF).into())
+                        (TextStyleId::TreeSelectedText, rgb(tk.c.text_primary).into())
                     } else if row.depth == 0 {
-                        (TextStyleId::TreeRootText, rgb(0x90CDF4).into())
+                        (TextStyleId::TreeRootText, rgb(tk.c.text_primary).into())
                     } else {
-                        (TextStyleId::TreeFieldText, rgb(0xD2DAE6).into())
+                        (TextStyleId::TreeFieldText, rgb(tk.c.text_primary).into())
                     };
                     let s_ref = &mut *s;
                     s_ref.ascii_atlas.paint_ascii_or_cached(
@@ -2238,7 +2261,7 @@ impl Element for LazyProtocolTreeElement {
                     point(track_x, bounds.origin.y),
                     size(px(10.0), bounds.size.height),
                 ),
-                rgb(0x13161B),
+                rgb(tk.c.bg_surface),
             ));
             let h_f64 = f64::from(bounds.size.height).max(1.0);
             let max_r = total_vis.saturating_sub(1).max(1) as f64;
@@ -2250,7 +2273,7 @@ impl Element for LazyProtocolTreeElement {
                     point(track_x + px(2.0), bounds.origin.y + px(thumb_y as f32)),
                     size(px(6.0), px(thumb_h as f32)),
                 ),
-                rgb(0x4E5A6E),
+                rgb(tk.c.border_strong),
             ));
         });
 
@@ -2312,7 +2335,7 @@ impl Element for PagedHexViewElement {
         cx: &mut App,
     ) {
         let mut s = self.state.borrow_mut();
-        window.paint_quad(fill(bounds, rgb(0x111419)));
+        window.paint_quad(fill(bounds, rgb(s.theme.c.bg_surface)));
 
         let total_rows = s.hex_view.total_rows();
         if total_rows == 0 {
@@ -2336,7 +2359,8 @@ impl Element for PagedHexViewElement {
         let count = vis_cap.min(total_rows - first_row);
 
         let font = s.mono_font.clone();
-        let font_size = px(12.0);
+        let tk = s.theme;
+        let font_size = px(theme::font::DATA_DEFAULT);
         let line_h = px(row_h);
         let hl = s.hex_view.highlight_range;
 
@@ -2359,15 +2383,6 @@ impl Element for PagedHexViewElement {
                 for i in 0..count {
                     let row_idx = first_row + i;
                     let y = bounds.origin.y + px(subpixel_y + (i as f32) * row_h);
-                    let bg = if row_idx % 2 == 0 {
-                        rgb(0x111419)
-                    } else {
-                        rgb(0x151920)
-                    };
-                    window.paint_quad(fill(
-                        Bounds::new(point(bounds.origin.x, y), size(px(content_w), line_h)),
-                        bg,
-                    ));
 
                     if let Some(bytes) = s.hex_view.read_row_nonblocking(row_idx) {
                         PagedHexView::format_row(
@@ -2407,7 +2422,7 @@ impl Element for PagedHexViewElement {
                                             &hex_str,
                                             &font,
                                             font_size,
-                                            rgb(0xD8E2F0).into(),
+                                            rgb(tk.c.text_primary).into(),
                                             window,
                                         );
                                         let hx0 = f32::from(shaped_hex.x_for_index(hex_start_idx));
@@ -2417,7 +2432,7 @@ impl Element for PagedHexViewElement {
                                             &asc_str,
                                             &font,
                                             font_size,
-                                            rgb(0x9AE6B4).into(),
+                                            rgb(tk.c.text_secondary).into(),
                                             window,
                                         );
                                         let ax0 = f32::from(shaped_asc.x_for_index(asc_start_idx));
@@ -2432,7 +2447,7 @@ impl Element for PagedHexViewElement {
                                                 line_h - px(2.0),
                                             ),
                                         ),
-                                        rgb(0x1E4B7A),
+                                        rgb(tk.c.hex_highlight),
                                     ));
                                     window.paint_quad(fill(
                                         Bounds::new(
@@ -2442,7 +2457,7 @@ impl Element for PagedHexViewElement {
                                                 line_h - px(2.0),
                                             ),
                                         ),
-                                        rgb(0x1E4B7A),
+                                        rgb(tk.c.hex_highlight),
                                     ));
                                 }
                             }
@@ -2457,7 +2472,7 @@ impl Element for PagedHexViewElement {
                             line_h,
                             &font,
                             font_size,
-                            rgb(0x6C82A0).into(),
+                            rgb(tk.c.text_secondary).into(),
                             window,
                             cx,
                         );
@@ -2469,7 +2484,7 @@ impl Element for PagedHexViewElement {
                             line_h,
                             &font,
                             font_size,
-                            rgb(0xD8E2F0).into(),
+                            rgb(tk.c.text_primary).into(),
                             window,
                             cx,
                         );
@@ -2481,7 +2496,7 @@ impl Element for PagedHexViewElement {
                             line_h,
                             &font,
                             font_size,
-                            rgb(0x9AE6B4).into(),
+                            rgb(tk.c.text_secondary).into(),
                             window,
                             cx,
                         );
@@ -2489,15 +2504,15 @@ impl Element for PagedHexViewElement {
                         // Lightweight loading placeholder quads while 4 KiB loader thread finishes
                         window.paint_quad(fill(
                             Bounds::new(point(off_x, y + px(5.0)), size(px(62.0), px(9.0))),
-                            rgb(0x1F2530),
+                            rgb(tk.c.bg_hover),
                         ));
                         window.paint_quad(fill(
                             Bounds::new(point(hex_x, y + px(5.0)), size(px(340.0), px(9.0))),
-                            rgb(0x1F2530),
+                            rgb(tk.c.bg_hover),
                         ));
                         window.paint_quad(fill(
                             Bounds::new(point(asc_x, y + px(5.0)), size(px(110.0), px(9.0))),
-                            rgb(0x1F2530),
+                            rgb(tk.c.bg_hover),
                         ));
                     }
                 }
@@ -2510,7 +2525,7 @@ impl Element for PagedHexViewElement {
                     point(track_x, bounds.origin.y),
                     size(px(10.0), bounds.size.height),
                 ),
-                rgb(0x13161B),
+                rgb(tk.c.bg_surface),
             ));
             let h_f64 = f64::from(bounds.size.height).max(1.0);
             let max_r = total_rows.saturating_sub(1).max(1) as f64;
@@ -2522,7 +2537,7 @@ impl Element for PagedHexViewElement {
                     point(track_x + px(2.0), bounds.origin.y + px(thumb_y as f32)),
                     size(px(6.0), px(thumb_h as f32)),
                 ),
-                rgb(0x4E5A6E),
+                rgb(tk.c.border_strong),
             ));
         });
 
