@@ -23,6 +23,9 @@ fn percent(part: u64, all: u64) -> String {
     if all == 0 {
         return "0.0%".into();
     }
+    if part > 0 && part * 1000 < all {
+        return "<0.1%".into();
+    }
     let tenths = (part as f64 / all as f64 * 1000.0).round() as u64;
     let tenths = match part {
         0 => 0,
@@ -123,9 +126,9 @@ impl Shell {
             .child(tool("open", "Open (Ctrl+O)", true, Box::new(OpenFile)))
             .child(tool(
                 "save",
-                "Save: not available yet",
-                false,
-                Box::new(NotYet),
+                "Save as (Ctrl+Shift+S)",
+                !recording,
+                Box::new(SaveAs),
             ))
             .child(tool("close", "Close (Ctrl+W)", true, Box::new(CloseFile)))
             .child(tool(
@@ -375,7 +378,7 @@ impl Shell {
                         .gap_4()
                         .rounded(px(theme::tide::radius::SM))
                         .hover(|d| d.bg(p.hover))
-                        .when(i == ac.sel, |d| d.bg(p.hover))
+                        .when(Some(i) == ac.sel, |d| d.bg(p.hover))
                         .child(
                             div()
                                 .flex_none()
@@ -405,7 +408,7 @@ impl Shell {
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
                                 if let Some(a) = &mut this.ac {
-                                    a.sel = i;
+                                    a.sel = Some(i);
                                 }
                                 this.accept_completion(window, cx);
                                 cx.stop_propagation();
@@ -485,7 +488,13 @@ impl Shell {
                     .relative()
                     .px_2()
                     .py(px(6.0))
-                    .when(self.ac.is_some(), |d| d.key_context("FilterMenu"))
+                    .when_some(self.ac.as_ref(), |d, ac| {
+                        d.key_context(if ac.sel.is_some() {
+                            "FilterMenu FilterPick"
+                        } else {
+                            "FilterMenu"
+                        })
+                    })
                     .on_action(cx.listener(|this, _: &AcceptSuggestion, window, cx| {
                         this.accept_completion(window, cx)
                     }))
@@ -773,10 +782,10 @@ impl Shell {
             Some(d) => {
                 if let Pass1State::Failed(why) = d.state() {
                     out.push((
-                        "Analysis stopped".into(),
+                        format!("Stopped after packet {}", thousands(d.rows())),
                         p.danger,
                         p.danger,
-                        format!("{why}. Packets analyzed so far are shown.").into(),
+                        format!("{why}. The packets before that are shown.").into(),
                     ));
                 }
                 let q = d.engine.quarantined();
@@ -902,7 +911,12 @@ impl Shell {
             .map(|l| l.drops.load(Ordering::Relaxed))
             .filter(|n| *n > 0)
         {
-            counts.push_str(&format!(" · Dropped: {}", thousands(n)));
+            let all = total.saturating_add(n);
+            counts.push_str(&format!(
+                " · Dropped: {} ({})",
+                thousands(n),
+                percent(n, all)
+            ));
         }
         if let Some((what, f)) = self.progress() {
             counts.push_str(&format!(" · {what}: {:.0}%", (f * 100.0).floor()));
@@ -961,7 +975,7 @@ mod tests {
         assert_eq!(duration_text(Duration::from_millis(3_412)), "0:03.412");
         assert_eq!(duration_text(Duration::from_millis(754_005)), "12:34.005");
         assert_eq!(percent(18_240, 12_004_331), "0.2%");
-        assert_eq!(percent(1, 12_004_331), "0.1%");
+        assert_eq!(percent(1, 12_004_331), "<0.1%");
         assert_eq!(percent(12_004_330, 12_004_331), "99.9%");
         assert_eq!(percent(5, 5), "100.0%");
         assert_eq!(percent(0, 0), "0.0%");

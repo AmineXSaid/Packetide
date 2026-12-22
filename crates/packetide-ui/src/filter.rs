@@ -156,16 +156,42 @@ pub fn eval(e: &Expr, frame_no: u64, entry: &FrameIndexEntry, iface: Option<u32>
     }
 }
 
-/// The identifier being typed at the end of `src`, for autocomplete.
-pub fn word_at_end(src: &str) -> (usize, &str) {
-    let start = src
-        .char_indices()
+/// The field name being typed at `cursor`, for autocomplete: all of it, though only what is
+/// before the cursor is what it starts with. None where a value or an operator belongs.
+pub fn field_at(src: &str, cursor: usize) -> Option<Range<usize>> {
+    let part = |c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    let (left, right) = (src.get(..cursor)?, src.get(cursor..)?);
+    let start = left.rfind(part).map_or(0, |i| {
+        i + left[i..].chars().next().map_or(1, char::len_utf8)
+    });
+    let end = cursor + right.find(part).unwrap_or(right.len());
+    // A number, or a sign.
+    if !left[start..].contains(|c: char| c.is_ascii_alphabetic()) || left[start..].starts_with('-')
+    {
+        return None;
+    }
+    let before = &src[..start];
+    let last = highlight(before)
+        .into_iter()
         .rev()
-        .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
-        .last()
-        .map(|(i, _)| i)
-        .unwrap_or(src.len());
-    (start, &src[start..])
+        .find(|(r, _)| !before[r.clone()].trim().is_empty());
+    let ok = match last {
+        None => true,
+        Some((r, Ink::Operator)) => {
+            let op = before[r].trim_end();
+            let in_set = || before.rfind('{') > before.rfind('}');
+            op.ends_with("${")
+                || op.ends_with(['(', '!', '&', '|', '@'])
+                || (op.ends_with(',') && !in_set())
+                || ["and", "or", "not", "xor"].contains(
+                    &op.rsplit(|c: char| !c.is_ascii_alphabetic())
+                        .next()
+                        .unwrap_or_default(),
+                )
+        }
+        Some(_) => false,
+    };
+    ok.then_some(start..end)
 }
 
 /// What a stretch of filter text is, for colouring it.
@@ -692,7 +718,34 @@ mod tests {
 
     #[test]
     fn autocomplete_word() {
-        assert_eq!(word_at_end("frame.len > 3 && fra"), (17, "fra"));
-        assert_eq!(word_at_end("frame.len > 3 "), (14, ""));
+        // `|` is the cursor.
+        for (s, want) in [
+            ("tc|", Some("tc")),
+            ("frame.len > 3 && fra|", Some("fra")),
+            ("not tc|p && udp", Some("tcp")),
+            ("(!ip.s|", Some("ip.s")),
+            ("len(dn|", Some("dn")),
+            ("max(tcp.srcport, tc|", Some("tc")),
+            ("ip.dst == ${ip.s|}", Some("ip.s")),
+            ("a.b-c|", Some("a.b-c")),
+            ("6lo|", Some("6lo")),
+            ("frame.len > 3 |", None),
+            ("tcp.port == 44|", None),
+            ("tcp.flags.syn == tr|", None),
+            ("tcp.port con|", None),
+            ("http.host contains ex|", None),
+            ("http.host == \"tc|", None),
+            ("tcp.port in {80, a|", None),
+            ("|", None),
+        ] {
+            let at = s.find('|').unwrap();
+            let s = if s.matches('|').count() == 1 {
+                s.replace('|', "")
+            } else {
+                s.into()
+            };
+            assert_eq!(field_at(&s, at).map(|r| &s[r]), want, "{s}");
+        }
+        assert_eq!(field_at("a || tc", 7), Some(5..7));
     }
 }

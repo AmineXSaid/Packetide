@@ -5120,6 +5120,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "packetide-core",
+ "serde_json",
  "windows-sys 0.59.0",
 ]
 
@@ -5156,6 +5157,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "gpui-base",
  "gpui-kit",
  "packetide-capture",
  "packetide-core",

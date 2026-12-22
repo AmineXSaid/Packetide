@@ -299,11 +299,31 @@ impl TableState {
                 self.scroll_y = target.clamp(0.0, self.max_scroll());
             }
             None => {
-                self.selected = None;
                 self.scroll_y = 0.0;
+                self.reselect();
             }
         }
         self.restart_unseen();
+    }
+
+    /// The filter hides the selected packet: selects the nearest one before it that is shown,
+    /// or else the first after it, as Wireshark does. With none selected, the first.
+    fn reselect(&mut self) {
+        let Some(rows) = self.rows.as_ref() else {
+            return;
+        };
+        let at = match self.selected {
+            Some(f) => rows.partition_point(|r| *r <= f).saturating_sub(1),
+            // Watching packets arrive: nothing to stop at.
+            None if self.live => return,
+            None => 0,
+        };
+        self.selected = rows.get(at).copied();
+        if let Some(f) = self.selected
+            && !(self.live && self.follow_tail)
+        {
+            self.go_to_frame(f);
+        }
     }
 
     /// The rows are other ones now: "new packets" counts from here.
@@ -331,9 +351,15 @@ impl TableState {
     /// The filter has checked every packet: goes to the selected one, unless the user has
     /// moved on, or lets go of it if the filter hides it.
     pub fn settle_rows(&mut self) {
-        let Some(f) = self.selected else { return };
+        let Some(f) = self.selected else {
+            // Unless the user has scrolled on already.
+            if self.scroll_y == 0.0 {
+                self.reselect();
+            }
+            return;
+        };
         match self.row_of_frame(f) {
-            None => self.selected = None,
+            None => self.reselect(),
             Some(_) if self.scroll_y == 0.0 && !(self.live && self.follow_tail) => {
                 self.go_to_frame(f);
             }
@@ -357,7 +383,9 @@ impl TableState {
             .selected
             .is_some_and(|f| self.row_of_frame(f).is_none())
         {
-            self.selected = None;
+            let y = self.scroll_y;
+            self.reselect();
+            self.scroll_y = y.clamp(0.0, self.max_scroll());
         }
         self.restart_unseen();
     }
@@ -671,7 +699,8 @@ impl Element for TableElement {
             ),
             p.border,
         ));
-        for ((title, right, _), (x, w)) in COLS.iter().zip(cells) {
+        let mut titles = [0.0f32; 7];
+        for (i, ((title, right, _), (x, w))) in COLS.iter().zip(cells).enumerate() {
             let cell = Bounds::new(
                 point(bounds.origin.x + px(x + CELL_PAD), bounds.origin.y),
                 size(px((w - 2.0 * CELL_PAD).max(0.0)), header_h),
@@ -694,6 +723,7 @@ impl Element for TableElement {
                 } else {
                     px(0.0)
                 };
+                titles[i] = f32::from(line.width).ceil() + 2.0 * CELL_PAD;
                 let _ = line.paint(
                     point(cell.origin.x + dx, cell.origin.y + px(4.0)),
                     px(16.0),
@@ -703,6 +733,13 @@ impl Element for TableElement {
                     cx,
                 );
             });
+        }
+        // The title is as wide at any zoom.
+        for (w, title) in s.widths.iter_mut().zip(titles) {
+            if *w < title {
+                *w = title;
+                window.request_animation_frame();
+            }
         }
         if self.focused {
             window.paint_quad(fill(
@@ -924,11 +961,24 @@ impl Element for TableElement {
                         let (x, w) = cells[ci];
                         let inner = w - 2.0 * CELL_PAD;
                         let room = (inner / advance + 0.01).floor().max(0.0) as usize;
+                        // Other scripts have their own widths: where the text must be cut
+                        // to leave room for the "…", in bytes, if it must.
+                        let mut cut_at = None;
                         let chars = if txt.is_ascii() {
                             txt.len()
                         } else {
-                            // Only whether it fits matters past the end of the cell.
-                            txt.chars().take(room.max(MAX_FIT) + 1).count()
+                            let l = s
+                                .text_cache
+                                .get_or_shape(style, txt, &data, data_px, *color, window);
+                            if f32::from(l.width) > inner + 0.5 {
+                                let end = px((inner - advance).max(0.0));
+                                let mut i = l.index_for_x(end).unwrap_or(0).min(txt.len());
+                                while !txt.is_char_boundary(i) {
+                                    i -= 1;
+                                }
+                                cut_at = Some((i, l.x_for_index(i)));
+                            }
+                            (f32::from(l.width) / advance).ceil() as usize
                         };
                         if let Some(l) = longest.get_mut(ci) {
                             *l = (*l).max(chars);
@@ -936,17 +986,16 @@ impl Element for TableElement {
                         if room == 0 {
                             continue;
                         }
-                        let (shown, cut) = if chars > room {
-                            let end = txt
-                                .char_indices()
-                                .nth(room - 1)
-                                .map_or(txt.len(), |(i, _)| i);
-                            (&txt[..end], true)
-                        } else {
-                            (*txt, false)
+                        // What is shown, and where its "…" goes.
+                        let (shown, cut) = match cut_at {
+                            Some((end, x)) => (&txt[..end], Some(x)),
+                            None if txt.is_ascii() && chars > room => {
+                                (&txt[..room - 1], Some(px((room - 1) as f32 * advance)))
+                            }
+                            None => (*txt, None),
                         };
                         let left = body.origin.x + px(x + CELL_PAD);
-                        let at = if COLS[ci].1 && !cut {
+                        let at = if COLS[ci].1 && cut.is_none() {
                             left + px(inner - chars as f32 * advance)
                         } else {
                             left
@@ -973,8 +1022,8 @@ impl Element for TableElement {
                                 );
                             };
                             paint(shown, at, window);
-                            if cut {
-                                paint("…", at + px((room - 1) as f32 * advance), window);
+                            if let Some(x) = cut {
+                                paint("…", at + x, window);
                             }
                         });
                     }

@@ -22,6 +22,21 @@ fn main() {
         [flag, iface, ..] if flag == "--capture" => {
             (None, Some(iface.to_string_lossy().into_owned()))
         }
+        [flag, ..]
+            if flag
+                .to_str()
+                .is_some_and(|f| f.starts_with("--") && !std::path::Path::new(f).exists()) =>
+        {
+            println!(
+                "Packetide {}\n\npacketide [file]                   open a capture file\npacketide --capture <interface>    start capturing on an interface",
+                env!("CARGO_PKG_VERSION")
+            );
+            std::process::exit(if flag == "--help" || flag == "--version" {
+                0
+            } else {
+                2
+            });
+        }
         [file, ..] => (Some(std::path::PathBuf::from(file)), None),
         [] => (None, None),
     };

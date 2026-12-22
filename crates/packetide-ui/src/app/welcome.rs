@@ -42,7 +42,7 @@ impl Shell {
         let p = palette();
         let now = recents::now_unix();
 
-        let error = self.open_error.clone().map(|msg| {
+        let error = self.open_error.clone().map(|(msg, live)| {
             h_flex()
                 .gap_3()
                 .px_3()
@@ -51,15 +51,24 @@ impl Shell {
                 .border_1()
                 .border_color(p.danger)
                 .bg(p.filter_invalid)
-                .child(div().flex_1().child(msg))
+                .child(div().flex_1().min_w_0().child(msg))
                 .child(
                     Button::new("err-choose")
-                        .label("Choose another file")
+                        .label(if live {
+                            "Choose another interface"
+                        } else {
+                            "Choose another file"
+                        })
+                        .flex_none()
                         .outline()
                         .small()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.act_open(&OpenFile, window, cx)),
-                        ),
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if live {
+                                this.act_capture_options(&CaptureOptions, window, cx)
+                            } else {
+                                this.act_open(&OpenFile, window, cx)
+                            }
+                        })),
                 )
         });
 
@@ -96,8 +105,8 @@ impl Shell {
                             .text_size(LABEL)
                             .text_color(p.secondary)
                             .child(format!(
-                                "{} packets, {}",
-                                thousands(r.frames),
+                                "{}, {}",
+                                recents::packets(r.frames),
                                 human_size(r.size)
                             )),
                     )

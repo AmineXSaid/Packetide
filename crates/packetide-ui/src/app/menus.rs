@@ -1,8 +1,9 @@
 //! Wireshark's menu bar and shortcuts. Items whose feature isn't built yet stay visible but
 //! disabled, and menus that need later work say so at the top.
 
+use gpui_base::actions::{SelectLeft, SelectRight};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
+use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::*;
 
@@ -15,6 +16,7 @@ actions!(
     [
         OpenFile,
         CloseFile,
+        SaveAs,
         Reload,
         Quit,
         ToggleCapture,
@@ -29,6 +31,7 @@ actions!(
         FocusFilter,
         /// Takes the marked suggestion of the filter bar.
         AcceptSuggestion,
+        MenuBar,
         FocusNextPane,
         FocusPrevPane,
         ExpandAll,
@@ -56,6 +59,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("ctrl-o", OpenFile, None),
         KeyBinding::new("ctrl-w", CloseFile, None),
+        KeyBinding::new("ctrl-shift-s", SaveAs, None),
         KeyBinding::new("ctrl-r", Reload, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("ctrl-e", ToggleCapture, None),
@@ -69,7 +73,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-/", FocusFilter, None),
         // Bound rather than handled as keys: the kit's own Tab and Enter actions run first.
         KeyBinding::new("tab", AcceptSuggestion, Some("FilterMenu > Input")),
-        KeyBinding::new("enter", AcceptSuggestion, Some("FilterMenu > Input")),
+        KeyBinding::new("enter", AcceptSuggestion, Some("FilterPick > Input")),
+        KeyBinding::new("f10", MenuBar, None),
         KeyBinding::new("f6", FocusNextPane, None),
         KeyBinding::new("shift-f6", FocusPrevPane, None),
         KeyBinding::new("ctrl-right", ExpandAll, Some("Packetide && !Input")),
@@ -118,6 +123,16 @@ impl Menu {
         self
     }
 
+    /// Auto scroll: something to turn on only while capturing.
+    fn map_live(self, can: Can) -> Self {
+        const LABEL: &str = "Auto scroll in live capture";
+        if can.live {
+            self.check(LABEL, can.follow, AutoScroll)
+        } else {
+            self.item(LABEL, AutoScroll, false)
+        }
+    }
+
     fn later(self, items: &[&'static str]) -> Self {
         items.iter().fold(self, |m, l| m.item(l, NotYet, false))
     }
@@ -151,6 +166,14 @@ impl Menu {
             .submenu(label, window, cx, move |m, _, _| f(Menu { m, h }).m);
         self
     }
+}
+
+/// The menu that is open.
+pub(super) struct OpenMenu {
+    at: usize,
+    popup: Entity<PopupMenu>,
+    focus: FocusHandle,
+    _sub: Subscription,
 }
 
 /// What decides whether a menu item can be used now.
@@ -194,7 +217,8 @@ fn build(
             .item("Open…", OpenFile, true)
             .item("Close", CloseFile, can.file)
             .sep()
-            .later(&["Save as…", "Export specified packets…", "Merge…"])
+            .item("Save as…", SaveAs, can.file && !can.live)
+            .later(&["Export specified packets…", "Merge…"])
             .sep()
             .item("Quit", Quit, true),
         "Edit" => m
@@ -221,7 +245,7 @@ fn build(
             })
             .sep()
             .check("Colorize packet list", s.colorize, ToggleColorize)
-            .check("Auto scroll in live capture", can.follow, AutoScroll)
+            .map_live(can)
             .sep()
             .item("Zoom in", ZoomIn, true)
             .item("Zoom out", ZoomOut, true)
@@ -291,29 +315,124 @@ impl Shell {
         }
     }
 
+    /// Opens menu `i`, or closes the open one.
+    fn set_menu(&mut self, i: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let old = self.menu.take();
+        // What had the focus before the first menu opened gets it back, and the action.
+        let focus = match &old {
+            Some(m) => m.focus.clone(),
+            None => window.focused(cx).unwrap_or_else(|| self.focus.clone()),
+        };
+        cx.notify();
+        let Some(i) = i else {
+            if old.is_some() {
+                window.focus(&focus, cx);
+            }
+            return;
+        };
+        let (can, back) = (self.can(cx), focus.clone());
+        let popup = PopupMenu::build(window, cx, move |m, window, cx| {
+            build(TITLES[i].1, m.action_context(back), can, window, cx)
+        });
+        let sub = cx.subscribe_in(&popup, window, |this, m, _: &DismissEvent, _, cx| {
+            // The menu has given the focus back by itself.
+            this.menu.take_if(|o| o.popup == *m);
+            cx.notify();
+        });
+        window.focus(&popup.focus_handle(cx), cx);
+        self.menu = Some(OpenMenu {
+            at: i,
+            popup,
+            focus,
+            _sub: sub,
+        });
+    }
+
+    fn move_menu(&mut self, by: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(m) = &self.menu {
+            let next = (m.at + by) % TITLES.len();
+            self.set_menu(Some(next), window, cx);
+        }
+    }
+
+    /// F10, or Alt on its own.
+    pub(super) fn toggle_menu_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open = self.menu.is_none().then_some(0);
+        self.set_menu(open, window, cx);
+    }
+
+    /// Notices Alt pressed and let go with nothing in between.
+    pub(super) fn on_modifiers(
+        &mut self,
+        ev: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = ev.modifiers;
+        if m == Modifiers::alt() {
+            self.alt_alone = true;
+        } else if std::mem::take(&mut self.alt_alone) && !m.modified() {
+            self.toggle_menu_bar(window, cx);
+        }
+    }
+
     pub(super) fn render_menu_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let shell = cx.entity().downgrade();
+        let open = self.menu.as_ref().map(|m| (m.at, m.popup.clone()));
         h_flex()
             .h(px(26.0))
             .flex_none()
             .px(px(6.0))
             .gap(px(2.0))
-            .children(TITLES.map(|(id, label)| {
-                let shell = shell.clone();
-                Button::new(id)
-                    .ghost()
-                    .small()
-                    .label(label)
-                    .text_size(BODY)
-                    .dropdown_menu(move |m: PopupMenu, window, cx| {
-                        let can = shell.upgrade().map(|s| s.read(cx).can(cx)).unwrap_or(Can {
-                            file: false,
-                            live: false,
-                            back: false,
-                            forward: false,
-                            follow: false,
-                        });
-                        build(label, m, can, window, cx)
+            .key_context("MenuBar")
+            .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
+                this.move_menu(TITLES.len() - 1, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &SelectRight, window, cx| this.move_menu(1, window, cx)),
+            )
+            .children(TITLES.iter().enumerate().map(|(i, (id, label))| {
+                let popup = open
+                    .as_ref()
+                    .filter(|(at, _)| *at == i)
+                    .map(|(_, m)| m.clone());
+                let on = popup.is_some();
+                div()
+                    .id(*id)
+                    .relative()
+                    .child(
+                        Button::new("title")
+                            .tab_stop(false)
+                            .ghost()
+                            .small()
+                            .label(*label)
+                            .text_size(BODY)
+                            .when(on, |b| b.bg(palette().hover))
+                            // Before the open menu sees a press outside it, and closes.
+                            .capture_any_mouse_down(cx.listener(
+                                move |this, ev: &MouseDownEvent, window, cx| {
+                                    if ev.button == MouseButton::Left {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                        this.set_menu((!on).then_some(i), window, cx);
+                                    }
+                                },
+                            )),
+                    )
+                    .on_hover(cx.listener(move |this, over: &bool, window, cx| {
+                        if *over && this.menu.as_ref().is_some_and(|m| m.at != i) {
+                            this.set_menu(Some(i), window, cx);
+                        }
+                    }))
+                    .when_some(popup, |d, m| {
+                        d.child(
+                            deferred(
+                                anchored()
+                                    .anchor(Anchor::TopLeft)
+                                    .snap_to_window_with_margin(px(8.0))
+                                    .child(div().occlude().mt(px(2.0)).child(m)),
+                            )
+                            .with_priority(1),
+                        )
                     })
             }))
     }

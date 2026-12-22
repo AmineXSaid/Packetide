@@ -256,7 +256,11 @@ pub fn read_sync_msg(r: &mut impl Read) -> io::Result<Option<SyncPipeMessage>> {
     Ok(Some(msg))
 }
 
+/// Reads `dumpcap -D -M`: one JSON array since Wireshark 4.4, tab-separated lines before.
 pub fn parse_dumpcap_interfaces_machine(output: &str) -> Vec<DumpcapInterface> {
+    if output.trim_start().starts_with('[') {
+        return parse_interfaces_json(output);
+    }
     let mut out = Vec::new();
     for line in output.lines() {
         let trimmed = line.trim();
@@ -291,6 +295,85 @@ pub fn parse_dumpcap_interfaces_machine(output: &str) -> Vec<DumpcapInterface> {
         });
     }
     out
+}
+
+/// `[{"<name>": {"friendly_name": …, "vendor_description": …, "addrs": […], …}}, …]`
+fn parse_interfaces_json(output: &str) -> Vec<DumpcapInterface> {
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str(output.trim()) else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|v| v.as_object()?.iter().next())
+        .zip(1..)
+        .map(|((name, v), index)| {
+            let text = |k: &str| v[k].as_str().unwrap_or_default().trim().to_string();
+            let description = match text("friendly_name") {
+                s if s.is_empty() => text("vendor_description"),
+                s => s,
+            };
+            let addresses: Vec<&str> = v["addrs"]
+                .as_array()
+                .map(|a| a.iter().filter_map(|a| a.as_str()).collect())
+                .unwrap_or_default();
+            DumpcapInterface {
+                index,
+                name: name.clone(),
+                description,
+                if_type: if v["loopback"] == true {
+                    "loopback".into()
+                } else {
+                    "network".into()
+                },
+                addresses: addresses.join(","),
+            }
+        })
+        .collect()
+}
+
+/// Reads dumpcap's stderr to its end. Versions before 4.4 send their messages there rather
+/// than to the pipe `-Z` names; anything else is text that says why it failed.
+fn read_stderr(
+    mut r: impl Read,
+    tx: &mpsc::Sender<io::Result<SyncPipeMessage>>,
+    text: &std::sync::Mutex<String>,
+) {
+    const KEEP: usize = 4096;
+    let mut one = |b: &mut u8| loop {
+        match r.read(std::slice::from_mut(b)) {
+            Ok(n) => return n == 1,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    };
+    let mut plain = Vec::new();
+    let mut prev = None;
+    let mut b = 0u8;
+    while one(&mut b) {
+        // A message is a letter and a 24-bit length, whose first byte no text contains.
+        let Some(kind) = prev.filter(|p: &u8| p.is_ascii_uppercase() && b <= 7) else {
+            plain.extend(prev.filter(|_| plain.len() < KEEP));
+            prev = Some(b);
+            continue;
+        };
+        prev = None;
+        let mut msg = vec![kind, b, 0, 0];
+        if !(one(&mut msg[2]) && one(&mut msg[3])) {
+            break;
+        }
+        let len = u32::from_be_bytes([0, msg[1], msg[2], msg[3]]) as usize;
+        for _ in 0..len.min(SP_MAX_MSG_LEN) {
+            let mut c = 0;
+            if !one(&mut c) {
+                break;
+            }
+            msg.push(c);
+        }
+        if let Ok(Some(m)) = read_sync_msg(&mut msg.as_slice()) {
+            let _ = tx.send(Ok(m));
+        }
+    }
+    plain.extend(prev);
+    *text.lock().unwrap() = String::from_utf8_lossy(&plain).trim().to_string();
 }
 
 #[cfg(unix)]
@@ -513,6 +596,29 @@ pub fn run_dumpcap_version(dumpcap_path: impl AsRef<Path>) -> io::Result<String>
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The version in `dumpcap -v`'s first line, such as "Dumpcap (Wireshark) 4.4.2 (…)".
+pub fn parse_dumpcap_version(out: &str) -> Option<(u32, u32)> {
+    out.lines().next()?.split_whitespace().find_map(|w| {
+        let mut n = w.trim_start_matches('v').split('.');
+        Some((n.next()?.parse().ok()?, n.next()?.parse().ok()?))
+    })
+}
+
+/// Why this dumpcap can't capture for the app, if it can't. Before 4.4, dumpcap for Windows
+/// can't be stopped or listened to in the way the app does it.
+pub fn dumpcap_too_old(dumpcap_path: &Path) -> Option<String> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let v = parse_dumpcap_version(&run_dumpcap_version(dumpcap_path).ok()?)?;
+    (v < (4, 4)).then(|| {
+        format!(
+            "Wireshark {}.{} is too old to capture with. Install Wireshark 4.4 or newer.",
+            v.0, v.1
+        )
+    })
 }
 
 pub fn run_dumpcap_list_interfaces(
@@ -868,6 +974,7 @@ mod platform {
     use std::os::unix::io::{FromRawFd, RawFd};
     use std::os::unix::process::CommandExt;
     use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     struct FdGuard(Option<RawFd>);
@@ -895,6 +1002,7 @@ mod platform {
         reaped_tx: Option<mpsc::SyncSender<()>>,
         reader_thread: Option<JoinHandle<()>>,
         rx: Receiver<io::Result<SyncPipeMessage>>,
+        stderr: Arc<Mutex<String>>,
     }
 
     impl DumpcapController {
@@ -930,6 +1038,8 @@ mod platform {
             let (init_tx, init_rx) =
                 mpsc::sync_channel::<io::Result<(Child, Option<ChildStdin>, RawFd)>>(1);
             let (reaped_tx, reaped_rx) = mpsc::sync_channel::<()>(1);
+            let stderr = Arc::new(Mutex::new(String::new()));
+            let stderr_text = Arc::clone(&stderr);
 
             let reader_thread = std::thread::spawn(move || {
                 let effective_wd = if !cfg.working_dir.as_os_str().is_empty() {
@@ -953,7 +1063,7 @@ mod platform {
                     .args(&cfg.args)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::null())
-                    .stderr(Stdio::null());
+                    .stderr(Stdio::piped());
 
                 unsafe {
                     cmd.pre_exec(move || {
@@ -984,6 +1094,12 @@ mod platform {
                 drop(write_guard);
 
                 let stdin = child.stdin.take();
+                let err_reader = child.stderr.take().map(|r| {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        read_stderr(io::BufReader::new(r), &tx, &stderr_text)
+                    })
+                });
                 let read_fd = read_guard.disarm();
                 let mut pipe_reader = unsafe { File::from_raw_fd(read_fd) };
 
@@ -1007,6 +1123,9 @@ mod platform {
                 }
                 drop(tx);
                 drop(pipe_reader);
+                if let Some(t) = err_reader {
+                    let _ = t.join();
+                }
                 // Keep this thread alive until the child is reaped in stop() so
                 // PR_SET_PDEATHSIG(SIGKILL) does not fire while the child is still exiting.
                 let _ = reaped_rx.recv();
@@ -1037,11 +1156,17 @@ mod platform {
                 reaped_tx: Some(reaped_tx),
                 reader_thread: Some(reader_thread),
                 rx,
+                stderr,
             })
         }
 
         pub fn pid(&self) -> Option<u32> {
             self.child.as_ref().map(|c| c.id())
+        }
+
+        /// What dumpcap printed besides its messages. Complete once [`Self::stop`] returns.
+        pub fn stderr_text(&self) -> String {
+            self.stderr.lock().unwrap().clone()
         }
 
         pub fn receiver(&self) -> &Receiver<io::Result<SyncPipeMessage>> {
@@ -1190,6 +1315,7 @@ mod platform {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
         GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
@@ -1371,6 +1497,7 @@ mod platform {
         signal_pipe: HANDLE,
         reader_thread: Option<JoinHandle<()>>,
         rx: Receiver<io::Result<SyncPipeMessage>>,
+        stderr: Arc<Mutex<String>>,
         stopped: bool,
     }
 
@@ -1428,7 +1555,19 @@ mod platform {
                 return Err(io::Error::last_os_error());
             }
 
-            // 3. Open inheritable NUL handle for stdin/stdout/stderr isolation.
+            // Its stderr says why it couldn't start.
+            let mut err_read: HANDLE = std::ptr::null_mut();
+            let mut err_write: HANDLE = std::ptr::null_mut();
+            if unsafe { CreatePipe(&mut err_read, &mut err_write, &sa, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let err_read_guard = HandleGuard(err_read);
+            let err_write_guard = HandleGuard(err_write);
+            if unsafe { SetHandleInformation(err_read, HANDLE_FLAG_INHERIT, 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+
+            // 3. Open inheritable NUL handle for stdin/stdout isolation.
             let nul_wide = to_wide_nul(std::ffi::OsStr::new("NUL"));
             let nul_handle = unsafe {
                 CreateFileW(
@@ -1473,8 +1612,8 @@ mod platform {
             }
             let signal_pipe_guard = HandleGuard(signal_pipe);
 
-            // 5. Scope inherited handles strictly to [sync_write, nul_handle] via STARTUPINFOEXW.
-            let inherited_handles = [sync_write, nul_handle];
+            // 5. Scope inherited handles strictly to these via STARTUPINFOEXW.
+            let inherited_handles = [sync_write, nul_handle, err_write];
             let mut attr_list = ProcAttrListGuard::new(&inherited_handles)?;
 
             let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
@@ -1482,7 +1621,7 @@ mod platform {
             si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
             si.StartupInfo.hStdInput = nul_handle;
             si.StartupInfo.hStdOutput = nul_handle;
-            si.StartupInfo.hStdError = nul_handle;
+            si.StartupInfo.hStdError = err_write;
             si.lpAttributeList = attr_list.as_ptr();
 
             let handle_i32 = i32::try_from(sync_write as usize)
@@ -1562,6 +1701,7 @@ mod platform {
             drop(thread_guard);
             // Close child handle copies in parent so sync_read sees EOF on child exit.
             drop(sync_write_guard);
+            drop(err_write_guard);
             drop(nul_guard);
 
             // 7. Overlapped ConnectNamedPipe racing against early child exit (pi.hProcess)
@@ -1617,7 +1757,13 @@ mod platform {
             }
 
             let mut pipe_file = unsafe { File::from_raw_handle(sync_read_guard.into_raw() as _) };
+            let err_file = unsafe { File::from_raw_handle(err_read_guard.into_raw() as _) };
             let (tx, rx) = mpsc::channel();
+            let stderr = Arc::new(Mutex::new(String::new()));
+            let (err_tx, stderr_text) = (tx.clone(), Arc::clone(&stderr));
+            let err_reader = std::thread::spawn(move || {
+                read_stderr(io::BufReader::new(err_file), &err_tx, &stderr_text)
+            });
             let reader_thread = std::thread::spawn(move || {
                 loop {
                     match read_sync_msg(&mut pipe_file) {
@@ -1633,6 +1779,8 @@ mod platform {
                         }
                     }
                 }
+                drop(tx);
+                let _ = err_reader.join();
             });
 
             Ok(Self {
@@ -1642,12 +1790,18 @@ mod platform {
                 signal_pipe: signal_pipe_guard.into_raw(),
                 reader_thread: Some(reader_thread),
                 rx,
+                stderr,
                 stopped: false,
             })
         }
 
         pub fn pid(&self) -> Option<u32> {
             if self.stopped { None } else { Some(self.pid) }
+        }
+
+        /// What dumpcap printed besides its messages. Complete once [`Self::stop`] returns.
+        pub fn stderr_text(&self) -> String {
+            self.stderr.lock().unwrap().clone()
         }
 
         pub fn receiver(&self) -> &Receiver<io::Result<SyncPipeMessage>> {
@@ -1746,6 +1900,57 @@ mod tests {
         );
         assert_eq!(parse_stats_line("Interface  Received  Dropped"), None);
         assert_eq!(parse_stats_line(""), None);
+    }
+
+    /// From dumpcap 5.0.1 and 4.2.2 on the same machine (and a Windows adapter's names).
+    #[test]
+    fn both_interface_lists_parse() {
+        let json = r#"[{"eth0":{"friendly_name":null,"vendor_description":null,"type":0,"addrs":["192.0.2.2","fe80::1"],"loopback":false,"extcap":""}},{"lo":{"friendly_name":"Loopback","vendor_description":null,"type":10,"addrs":["127.0.0.1"],"loopback":true,"extcap":""}},{"\\Device\\NPF_{0A}":{"friendly_name":"Wi-Fi","vendor_description":"Intel(R) \"X\"","type":0,"addrs":[],"loopback":false,"extcap":""}}]"#;
+        let tabs = "1. eth0\t\t\t0\t192.0.2.2,fe80::1\tnetwork\t\n2. lo\t\tLoopback\t0\t127.0.0.1\tloopback\t\n3. \\Device\\NPF_{0A}\tIntel(R) \"X\"\tWi-Fi\t0\t\tnetwork\t\n";
+        let a = parse_dumpcap_interfaces_machine(json);
+        assert_eq!(a, parse_dumpcap_interfaces_machine(tabs));
+        assert_eq!(a.len(), 3);
+        assert_eq!(a[2].name, r"\Device\NPF_{0A}");
+        assert_eq!(a[2].description, "Wi-Fi");
+        assert!(parse_dumpcap_interfaces_machine("[{\"a\":").is_empty());
+        assert!(parse_dumpcap_interfaces_machine("[]").is_empty());
+    }
+
+    #[test]
+    fn versions_parse() {
+        for (s, v) in [
+            (
+                "Dumpcap (Wireshark) 5.0.1 (Git commit 87e7).\n\nCopyright 1998",
+                (5, 0),
+            ),
+            (
+                "Dumpcap (Wireshark) 4.2.2 (Git v4.2.2 packaged as 4.2.2-1.1build3).",
+                (4, 2),
+            ),
+            ("Dumpcap 4.4.10 (v4.4.10-0-g1234)", (4, 4)),
+        ] {
+            assert_eq!(parse_dumpcap_version(s), Some(v));
+        }
+        assert_eq!(parse_dumpcap_version("no version"), None);
+    }
+
+    #[test]
+    fn stderr_gives_messages_and_text() {
+        let mut b = b"cannot open \"x\"\n".to_vec();
+        write_sync_msg(&mut b, SP_DROPS, b"7:lo\0").unwrap();
+        b.extend(b"A word\n");
+        write_nested_error_msg(&mut b, "No such device", Some("Check it.")).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let text = std::sync::Mutex::default();
+        read_stderr(b.as_slice(), &tx, &text);
+        drop(tx);
+        let got: Vec<_> = rx.into_iter().map(|m| m.unwrap()).collect();
+        assert!(matches!(&got[0], SyncPipeMessage::Drops { count: 7, .. }));
+        assert!(
+            matches!(&got[1], SyncPipeMessage::ErrorMsg { primary, .. } if primary == "No such device")
+        );
+        assert_eq!(got.len(), 2);
+        assert_eq!(*text.lock().unwrap(), "cannot open \"x\"\nA word");
     }
 
     use std::io::Cursor;

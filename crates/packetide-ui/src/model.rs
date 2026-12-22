@@ -12,7 +12,9 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use packetide_capture::dumpcap::{DumpcapController, DumpcapSpawnConfig, SyncPipeMessage};
+use packetide_capture::dumpcap::{
+    DumpcapController, DumpcapSpawnConfig, SyncPipeMessage, dumpcap_too_old,
+};
 use packetide_core::cache::{self, Opened};
 use packetide_core::frames::FrameIndex;
 use packetide_core::pass0::{IndexFiles, Pass0Progress};
@@ -196,6 +198,37 @@ struct FirstTime {
     searched: u64,
 }
 
+/// `p` without Windows' `\\\\?\\` prefix, which canonical paths have there and neither Explorer
+/// nor people expect. Paths too long to go without it keep it.
+pub fn plain_path(p: PathBuf) -> PathBuf {
+    let Some(rest) = p.to_str().and_then(|s| s.strip_prefix(r"\\?\")) else {
+        return p;
+    };
+    let plain = match rest.strip_prefix(r"UNC\") {
+        Some(share) => format!(r"\\{share}"),
+        None if rest.as_bytes().get(1) == Some(&b':') => rest.to_string(),
+        None => return p,
+    };
+    if plain.len() < 260 { plain.into() } else { p }
+}
+
+/// Why the capture ended, when dumpcap wasn't asked to stop or couldn't start: its exit
+/// status, and what it printed if anything.
+fn exit_failure(status: Option<i64>, asked: bool, printed: &str) -> Option<String> {
+    match status {
+        Some(0) => return None,
+        // Killed or given up on after it was asked to stop: what it wrote is kept.
+        None | Some(1) if asked => return None,
+        _ => {}
+    }
+    let printed = printed.trim();
+    Some(match (printed.is_empty(), status) {
+        (false, _) => printed.to_string(),
+        (true, Some(n)) => format!("dumpcap stopped unexpectedly (exit code {n})."),
+        (true, None) => "dumpcap was stopped by another program.".into(),
+    })
+}
+
 /// Starts the engine into `slot`, or records why it couldn't start.
 fn start_dissection(
     capture: &Path,
@@ -223,7 +256,10 @@ impl Capture {
         path: &Path,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Arc<Self>> {
-        let path = std::fs::canonicalize(path)?;
+        if std::fs::metadata(path)?.is_dir() {
+            return Err(std::io::ErrorKind::IsADirectory.into());
+        }
+        let path = plain_path(std::fs::canonicalize(path)?);
         let file_len = std::fs::metadata(&path)?.len();
         let root = cache::default_cache_root();
         let dir = cache::index_dir_for(&root, &path)?;
@@ -339,6 +375,9 @@ impl Capture {
         iface_label: &str,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> std::io::Result<Arc<Self>> {
+        if let Some(why) = dumpcap_too_old(dumpcap) {
+            return Err(std::io::Error::other(why));
+        }
         let root = cache::default_cache_root();
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -416,6 +455,34 @@ impl Capture {
                         );
                         Ok(t)
                     };
+                    // What dumpcap says; gives back whether to look at the file now.
+                    let hear = |m: std::io::Result<SyncPipeMessage>,
+                                failed: &mut Option<String>| {
+                        let why = match m {
+                            Ok(SyncPipeMessage::PacketCount(_)) => return true,
+                            Ok(SyncPipeMessage::Drops { count, .. }) => {
+                                info.drops.store(count, Ordering::Relaxed);
+                                return false;
+                            }
+                            Ok(SyncPipeMessage::ErrorMsg {
+                                primary,
+                                secondary,
+                                is_npcap_admin_only,
+                            }) => {
+                                info.admin_only
+                                    .store(is_npcap_admin_only, Ordering::Relaxed);
+                                match secondary {
+                                    Some(s) if !s.is_empty() => format!("{primary}\n{s}"),
+                                    _ => primary,
+                                }
+                            }
+                            Ok(SyncPipeMessage::BadFilter { message, .. }) => message,
+                            Ok(_) => return false,
+                            Err(e) => e.to_string(),
+                        };
+                        failed.get_or_insert(why);
+                        false
+                    };
                     let mut last_poll = Instant::now();
                     loop {
                         if info.stop.load(Ordering::Relaxed) {
@@ -426,27 +493,8 @@ impl Capture {
                             .recv_timeout(std::time::Duration::from_millis(100));
                         let mut poll = last_poll.elapsed() > std::time::Duration::from_millis(250);
                         match msg {
-                            Ok(Ok(SyncPipeMessage::PacketCount(_))) => poll = true,
-                            Ok(Ok(SyncPipeMessage::Drops { count, .. })) => {
-                                info.drops.store(count, Ordering::Relaxed)
-                            }
-                            Ok(Ok(SyncPipeMessage::ErrorMsg {
-                                primary,
-                                secondary,
-                                is_npcap_admin_only,
-                            })) => {
-                                info.admin_only
-                                    .store(is_npcap_admin_only, Ordering::Relaxed);
-                                failed = Some(match secondary {
-                                    Some(s) if !s.is_empty() => format!("{primary}\n{s}"),
-                                    _ => primary,
-                                });
-                            }
-                            Ok(Ok(SyncPipeMessage::BadFilter { message, .. })) => {
-                                failed = Some(message)
-                            }
-                            Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
-                            Ok(Err(e)) => failed = Some(e.to_string()),
+                            Ok(m) => poll |= hear(m, &mut failed),
+                            Err(mpsc::RecvTimeoutError::Timeout) => {}
                             Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         }
                         if failed.is_some() {
@@ -490,7 +538,26 @@ impl Capture {
                             }
                         }
                     }
-                    let _ = ctrl.stop();
+                    let asked = info.stop.load(Ordering::Relaxed);
+                    let status = ctrl.stop();
+                    // It counts dropped packets only at the end.
+                    while let Ok(m) = ctrl.receiver().try_recv() {
+                        hear(m, &mut failed);
+                    }
+                    if failed.is_none() {
+                        #[cfg(windows)]
+                        let code = |s: u32| Some(i64::from(s));
+                        #[cfg(not(windows))]
+                        let code = |s: std::process::ExitStatus| s.code().map(i64::from);
+                        failed = match status {
+                            Ok(Some(s)) => exit_failure(code(s), asked, &ctrl.stderr_text()),
+                            Ok(None) => None,
+                            Err(e) => Some(e.to_string()),
+                        };
+                    }
+                    if failed.is_none() && !path.exists() {
+                        failed = Some("dumpcap didn't write a capture file.".into());
+                    }
                     if tailer.is_none() && path.exists() {
                         tailer = open_tailer(&path).ok();
                     }

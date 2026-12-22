@@ -31,7 +31,9 @@ pub fn save(list: &[Recent]) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(json) = serde_json::to_vec_pretty(list) {
+    // JSON can't hold a name that isn't Unicode: leave that file out, not all of them.
+    let list: Vec<&Recent> = list.iter().filter(|r| r.path.to_str().is_some()).collect();
+    if let Ok(json) = serde_json::to_vec_pretty(&list) {
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(tmp, p);
@@ -87,6 +89,11 @@ pub fn human_ago(then: u64, now: u64) -> String {
     }
 }
 
+/// "1 packet", "2,000 packets".
+pub fn packets(n: u64) -> String {
+    format!("{} packet{}", thousands(n), if n == 1 { "" } else { "s" })
+}
+
 /// `1234567` → `1,234,567`.
 pub fn thousands(n: u64) -> String {
     let s = n.to_string();
@@ -119,6 +126,8 @@ mod tests {
 
     #[test]
     fn formatting() {
+        assert_eq!(packets(1), "1 packet");
+        assert_eq!(packets(2000), "2,000 packets");
         assert_eq!(thousands(0), "0");
         assert_eq!(thousands(1234567), "1,234,567");
         assert_eq!(human_size(2_147_483_648), "2.0 GB");

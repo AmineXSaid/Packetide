@@ -251,7 +251,7 @@ impl DetailTree {
             kids: HashMap::new(),
             loading: HashSet::new(),
             open: HashSet::new(),
-            remember: HashSet::from(["frame".to_string()]),
+            remember: HashSet::new(),
             expand_all: false,
             provisional: false,
             error: None,
@@ -270,8 +270,9 @@ impl DetailTree {
         self.error.is_some()
     }
 
-    pub fn has_packet(&self) -> bool {
-        self.selected.is_some()
+    /// The packet shown, 0-based.
+    pub fn frame(&self) -> Option<u64> {
+        self.selected.as_ref().map(|s| s.frame)
     }
 
     /// `field` is among the loaded ones.

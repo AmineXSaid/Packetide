@@ -4,11 +4,11 @@ pub mod packet_table;
 
 use gpui_kit::*;
 
-/// The focused pane's mark: a 1 px line along its top edge.
+/// The focused pane's mark: a 1 px line along its top edge, below the splitter's.
 pub fn focus_line() -> impl IntoElement {
     div()
         .absolute()
-        .top_0()
+        .top(px(1.0))
         .left_0()
         .right_0()
         .h(px(1.0))

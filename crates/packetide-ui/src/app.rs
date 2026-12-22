@@ -247,7 +247,8 @@ async fn scan_locally(
 
 struct Autocomplete {
     items: Vec<Completion>,
-    sel: usize,
+    /// The one picked with the arrow keys: Enter takes it, and applies the filter otherwise.
+    sel: Option<usize>,
     gen_: u64,
 }
 
@@ -297,12 +298,18 @@ pub struct Shell {
     dumpcap: Option<PathBuf>,
     ifaces: Ifaces,
     last_iface: Option<usize>,
-    open_error: Option<SharedString>,
+    /// Why the last file or capture didn't open, and whether it was a capture.
+    open_error: Option<(SharedString, bool)>,
+    /// The packet to select again once a reloaded file has got to it.
+    reselect: Option<u64>,
+    menu: Option<menus::OpenMenu>,
+    /// Alt went down and nothing else has happened since.
+    alt_alone: bool,
     /// Traffic on each interface, by dumpcap's name; collected while the start page is open.
     rates: HashMap<String, Rate>,
     stats: Option<(DumpcapStats, Task<()>)>,
 
-    pending_error: Option<String>,
+    pending_error: Option<(String, bool)>,
     pending_toast: Option<PathBuf>,
     /// Npcap refused the capture (admin-only mode): offer to restart elevated on this interface.
     pending_elevate: Option<String>,
@@ -387,11 +394,8 @@ impl Shell {
                         let text = input.read(cx).value().to_string();
                         this.on_filter_change(&text, cx);
                     }
-                    InputEvent::PressEnter { .. } => {
-                        if this.ac.is_none() {
-                            this.apply_filter(window, cx);
-                        }
-                    }
+                    // Enter on a picked suggestion is AcceptSuggestion.
+                    InputEvent::PressEnter { .. } => this.apply_filter(window, cx),
                     InputEvent::Blur => {
                         this.ac = None;
                         cx.notify();
@@ -439,6 +443,9 @@ impl Shell {
             dumpcap,
             last_iface: None,
             open_error: None,
+            reselect: None,
+            menu: None,
+            alt_alone: false,
             rates: HashMap::new(),
             stats: None,
             pending_error: None,
@@ -474,6 +481,8 @@ impl Shell {
         match target {
             Screen::Welcome => {
                 self.reset_analyzer(cx);
+                self.filter.update(cx, |f, cx| f.set_value("", window, cx));
+                self.check = Check::Empty;
                 window.focus(&self.focus, cx);
                 self.watch_interfaces(cx);
             }
@@ -527,6 +536,8 @@ impl Shell {
         self.job = None;
         self.follow = None;
         self.queued = None;
+        self.ac = None;
+        self.reselect = None;
         self.details_failed = None;
         self.wcheck = None;
         self._wcheck_task = None;
@@ -549,11 +560,68 @@ impl Shell {
         self.hex.update(cx, |h, cx| h.set_bytes(None, cx));
     }
 
+    /// The capture is running.
+    fn capturing(&self) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(|c| c.live.is_some() && c.is_indexing())
+    }
+
+    /// The filter the user applied last, whether or not it has a result yet.
+    fn wanted_filter(&self) -> Option<Filter> {
+        let job = self.job.as_ref().map(|j| &j.filter);
+        let queued = self.queued.as_ref().map(|(f, _)| f);
+        job.or(queued)
+            .or(self.applied.as_ref().map(|a| &a.filter))
+            .cloned()
+    }
+
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.capturing() {
+            return self.open_now(path, window, cx);
+        }
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        // A file that can't be opened must not cost the capture.
+        if let Err(e) = std::fs::File::open(&path) {
+            window.push_notification(Notification::error(open_failure(&name, &e)), cx);
+            return;
+        }
+        let this = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (this, path) = (this.clone(), path.clone());
+            let go = std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                window.close_dialog(cx);
+                let _ = this.update(cx, |s, cx| s.open_now(path.clone(), window, cx));
+            });
+            let go2 = go.clone();
+            tide_dialog(dialog, "Stop capturing?")
+                .w(px(420.0))
+                .child(div().text_color(palette().secondary).child(format!(
+                    "Opening {name} stops the running capture. Its packets stay under Recent files."
+                )))
+                .on_ok(move |_, window, cx| {
+                    go2(window, cx);
+                    false
+                })
+                .footer(
+                    dialog_buttons().child(cancel_button()).child(
+                        Button::new("stop-open")
+                            .label("Stop and open")
+                            .primary()
+                            .on_click(move |_, window, cx| go(window, cx)),
+                    ),
+                )
+        });
+    }
+
+    fn open_now(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         // Opening the open file again: its cache must be free first, or the new engine would
         // have to dissect the file from scratch. Whatever happens next, this capture goes.
         if let Some(c) = &self.capture
-            && std::fs::canonicalize(&path).is_ok_and(|p| p == c.path)
+            && std::fs::canonicalize(&path).is_ok_and(|p| crate::model::plain_path(p) == c.path)
         {
             c.close_dissection();
         }
@@ -567,29 +635,33 @@ impl Shell {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let msg = match e.kind() {
-                    std::io::ErrorKind::NotFound => format!("{name} was moved or deleted."),
-                    std::io::ErrorKind::PermissionDenied => {
-                        format!("{name} can't be read with your permissions.")
-                    }
-                    _ => format!("{name} can't be opened: {e}"),
-                };
-                self.show_open_error(msg, window, cx);
+                self.show_open_error(open_failure(&name, &e), false, window, cx);
             }
         }
     }
 
-    fn show_open_error(&mut self, msg: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_error = Some(msg.into());
+    fn show_open_error(
+        &mut self,
+        msg: String,
+        live: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_error = Some((msg.into(), live));
         self.go_to(Screen::Welcome, window, cx);
         cx.notify();
     }
 
     fn attach(&mut self, c: Arc<Capture>, live: bool, window: &mut Window, cx: &mut Context<Self>) {
+        // As in Wireshark the filter goes on to the next file, and a reloaded one keeps its
+        // selection.
+        let filter = self.wanted_filter();
+        let same = self.capture.as_ref().is_some_and(|old| old.path == c.path);
+        let selected = self.table.read(cx).state.borrow().selected;
+        self.keep_live_recent();
         self.reset_analyzer(cx);
+        self.reselect = selected.filter(|_| same);
         self.opened_at = Instant::now();
-        self.filter.update(cx, |f, cx| f.set_value("", window, cx));
-        self.check = Check::Empty;
         self.table.update(cx, |t, _| {
             let mut s = t.state.borrow_mut();
             s.capture = Some(c.clone());
@@ -598,6 +670,10 @@ impl Shell {
             s.reset_columns();
         });
         self.capture = Some(c);
+        if let Some(f) = filter {
+            let selected = f.selected.filter(|_| same);
+            self.run_filter(Filter { selected, ..f }, cx);
+        }
         self.start_ticker(cx);
         self.go_to(Screen::Analyzer, window, cx);
         // Re-render at the grace deadline so a slow open shows its skeleton then, not earlier.
@@ -631,8 +707,39 @@ impl Shell {
     fn tick(&mut self, c: &Arc<Capture>, cx: &mut Context<Self>) {
         if self.capture.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, c)) {
             self.check_loaded(c);
+            self.restore_selection(c, cx);
             self.keep_filter_current(c, cx);
             cx.notify();
+        }
+    }
+
+    fn restore_selection(&mut self, c: &Capture, cx: &mut Context<Self>) {
+        let Some(f) = self
+            .reselect
+            .take_if(|f| *f < c.frame_count() || !c.is_indexing())
+        else {
+            return;
+        };
+        let ok = self.table.update(cx, |t, _| {
+            let mut s = t.state.borrow_mut();
+            // The filter may have hidden it, or the user picked another.
+            s.rows.is_none() && s.selected.is_none() && s.go_to_frame(f)
+        });
+        if ok {
+            self.on_select(Some(f), cx);
+        }
+    }
+
+    /// A capture that has packets is a recent file from when it ends, or is left.
+    fn keep_live_recent(&mut self) {
+        if let Some(c) = &self.capture
+            && c.live.is_some()
+            && c.frame_count() > 0
+        {
+            c.stop_live();
+            let size = std::fs::metadata(&c.path).map_or(0, |m| m.len());
+            recents::touch(&mut self.recents, &c.path, size, c.frame_count());
+            recents::save(&self.recents);
         }
     }
 
@@ -648,6 +755,7 @@ impl Shell {
             return;
         };
         self.check_loaded(&c);
+        self.restore_selection(&c, cx);
         if !c.is_indexing() {
             let state = std::mem::replace(&mut *c.state.lock().unwrap(), OpenState::Cancelled);
             match state {
@@ -664,6 +772,7 @@ impl Shell {
                         );
                     }
                     if c.live.is_some() {
+                        self.keep_live_recent();
                         self.pending_toast = Some(c.path.clone());
                     } else {
                         recents::touch(&mut self.recents, &c.path, c.file_len, c.frame_count());
@@ -679,8 +788,9 @@ impl Shell {
                         return;
                     }
                     if c.frame_count() == 0 {
-                        self.pending_error = Some(msg);
+                        self.pending_error = Some((msg, c.live.is_some()));
                     } else {
+                        self.keep_live_recent();
                         self.say(
                             NoteKind::Error,
                             format!("Stopped early: {msg}. The packets read so far are shown."),
@@ -972,8 +1082,7 @@ impl Shell {
         self.note = None;
         self.check_with_engine(text, cx);
         self.ensure_fields(cx);
-        let (_, word) = filter::word_at_end(text);
-        let items = self.completions(word);
+        let items = self.completions(text, cx);
         self.ac = if items.is_empty() {
             None
         } else {
@@ -983,7 +1092,7 @@ impl Shell {
             };
             Some(Autocomplete {
                 items,
-                sel: 0,
+                sel: None,
                 gen_,
             })
         };
@@ -1008,12 +1117,14 @@ impl Shell {
                         async move { d.engine.check_filter(&t2, Duration::from_secs(10)) },
                     )
                     .await;
-                let _ = this.update(cx, |this, cx| {
-                    if let Ok(c) = r {
+                let _ = this.update(cx, |this, cx| match r {
+                    Ok(c) => {
                         this.wcheck = Some((t, c));
                         this.explain_error();
                         cx.notify();
                     }
+                    // To be asked again.
+                    Err(_) => this._wcheck_task = None,
                 });
             }));
         }
@@ -1030,26 +1141,32 @@ impl Shell {
                 .background_spawn(async move { d.engine.fields(Duration::from_secs(30)) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if let Ok(f) = r {
-                    this.wfields = Some(f);
-                    this.explain_error();
-                    let text = this.filter.read(cx).value().to_string();
-                    let (_, word) = filter::word_at_end(&text);
-                    let items = this.completions(word);
-                    if let Some(ac) = &mut this.ac {
-                        ac.items = items;
-                        ac.sel = 0;
-                    }
-                    cx.notify();
+                let Ok(f) = r else {
+                    // To be asked again when more is typed.
+                    this._wfields_task = None;
+                    return;
+                };
+                this.wfields = Some(f);
+                this.explain_error();
+                let text = this.filter.read(cx).value().to_string();
+                let items = this.completions(&text, cx);
+                if let Some(ac) = &mut this.ac {
+                    ac.items = items;
+                    ac.sel = None;
                 }
+                this.ac.take_if(|ac| ac.items.is_empty());
+                cx.notify();
             });
         }));
     }
 
-    fn completions(&self, word: &str) -> Vec<Completion> {
-        if word.is_empty() {
+    /// Fields that start with what is typed up to the cursor.
+    fn completions(&self, text: &str, cx: &App) -> Vec<Completion> {
+        let cursor = self.filter.read(cx).cursor();
+        let Some(at) = filter::field_at(text, cursor) else {
             return vec![];
-        }
+        };
+        let word = &text[at.start..cursor];
         let local = |n: &str| filter::FIELDS.iter().any(|(f, _, run)| *run && *f == n);
         if let Some(all) = &self.wfields {
             let start = all.partition_point(|f| f.abbrev.as_str() < word);
@@ -1084,11 +1201,25 @@ impl Shell {
     fn accept_completion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(ac) = self.ac.take() else { return };
         let text = self.filter.read(cx).value().to_string();
-        let (start, _) = filter::word_at_end(&text);
-        let field = ac.items[ac.sel].0.clone();
-        let new = format!("{}{} ", &text[..start], field);
-        self.filter
-            .update(cx, |f, cx| f.set_value(new.clone(), window, cx));
+        let cursor = self.filter.read(cx).cursor();
+        let (Some(at), Some((field, ..))) = (
+            filter::field_at(&text, cursor),
+            ac.items.get(ac.sel.unwrap_or(0)),
+        ) else {
+            return;
+        };
+        let rest = &text[at.end..];
+        let gap = if rest.starts_with([' ', ')', '}', ',']) {
+            ""
+        } else {
+            " "
+        };
+        let new = format!("{}{field}{gap}{rest}", &text[..at.start]);
+        let caret = at.start + field.len() + gap.len();
+        self.filter.update(cx, |f, cx| {
+            f.set_value(new.clone(), window, cx);
+            f.set_selected_range(caret..caret, cx);
+        });
         self.on_filter_change(&new, cx);
         self.ac = None;
     }
@@ -1097,8 +1228,11 @@ impl Shell {
         let key = ev.keystroke.key.as_str();
         if let Some(ac) = &mut self.ac {
             match key {
-                "down" => ac.sel = (ac.sel + 1) % ac.items.len(),
-                "up" => ac.sel = (ac.sel + ac.items.len() - 1) % ac.items.len(),
+                "down" => ac.sel = Some(ac.sel.map_or(0, |i| (i + 1) % ac.items.len())),
+                "up" => {
+                    let n = ac.items.len();
+                    ac.sel = Some(ac.sel.map_or(n - 1, |i| (i + n - 1) % n));
+                }
                 "escape" => self.ac = None,
                 _ => return,
             }
@@ -1563,8 +1697,8 @@ impl Shell {
 
     fn sync_selection(&mut self, cx: &mut Context<Self>) {
         let sel = self.table.read(cx).state.borrow().selected;
-        if sel.is_none() && self.details.read(cx).has_packet() {
-            self.on_select(None, cx);
+        if sel != self.details.read(cx).frame() {
+            self.on_select(sel, cx);
         }
     }
 
@@ -1593,11 +1727,40 @@ impl Shell {
         };
         c.cancel();
         c.stop_live();
+        self.keep_live_recent();
         if c.live.is_none() && !c.is_indexing() {
             recents::touch(&mut self.recents, &c.path, c.file_len, c.frame_count());
             recents::save(&self.recents);
         }
         self.go_to(Screen::Welcome, window, cx);
+    }
+
+    /// Copies the capture file to where the user says.
+    fn act_save_as(&mut self, _: &SaveAs, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = self.capture.as_ref().filter(|_| !self.capturing()) else {
+            return;
+        };
+        let from = c.path.clone();
+        let dir = std::env::home_dir().unwrap_or_default();
+        let rx = cx.prompt_for_new_path(&dir, Some(&c.file_name()));
+        cx.spawn_in(window, async move |_, cx| {
+            let Ok(Ok(Some(to))) = rx.await else { return };
+            let name = to
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let r = cx
+                .background_spawn(async move { copy_capture(&from, &to) })
+                .await;
+            let _ = cx.update(|window, cx| {
+                let n = match r {
+                    Ok(()) => Notification::success(format!("Saved {name}")),
+                    Err(e) => Notification::error(format!("{name} couldn't be saved: {e}")),
+                };
+                window.push_notification(n, cx);
+            });
+        })
+        .detach();
     }
 
     fn act_reload(&mut self, _: &Reload, window: &mut Window, cx: &mut Context<Self>) {
@@ -1766,8 +1929,15 @@ impl Shell {
                 ),
             };
             let (this3, sel4) = (this.clone(), sel.clone());
+            let (this5, sel5) = (this.clone(), sel.clone());
             tide_dialog(dialog, "Start a capture")
                 .w(px(520.0))
+                .on_ok(move |_, window, cx| {
+                    if can_start {
+                        let _ = this5.update(cx, |s, cx| s.start_capture(sel5.get(), window, cx));
+                    }
+                    false
+                })
                 .child(
                     v_flex()
                         .child(
@@ -1826,30 +1996,45 @@ impl Shell {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Packet number"));
         input.update(cx, |i, cx| i.focus(window, cx));
         let this = cx.entity().downgrade();
+        let problem = std::rc::Rc::new(std::cell::RefCell::new(None::<SharedString>));
         let submit = {
-            let (input, this) = (input.clone(), this.clone());
-            move |window: &mut Window, cx: &mut App| {
-                let text = input.read(cx).value().trim().replace(',', "");
-                let Ok(n) = text.parse::<u64>() else { return };
-                window.close_dialog(cx);
-                let _ = this.update(cx, |s, cx| s.go_to_packet(n, window, cx));
-            }
-        };
-        let submit = std::rc::Rc::new(submit);
-        let sub = {
-            let submit = submit.clone();
-            cx.subscribe_in(&input, window, move |_, _, ev: &InputEvent, window, cx| {
-                if let InputEvent::PressEnter { .. } = ev {
-                    submit(window, cx);
+            let (input, problem) = (input.clone(), problem.clone());
+            let list = self.table.read(cx).focus.clone();
+            std::rc::Rc::new(move |window: &mut Window, cx: &mut App| {
+                let text = input.read(cx).value().trim().replace([',', ' '], "");
+                let r = match text.parse::<u64>() {
+                    Ok(n) => this
+                        .update(cx, |s, cx| s.go_to_packet(n, cx))
+                        .unwrap_or(Ok(())),
+                    Err(_) => Err("Enter a packet number, such as 1200.".into()),
+                };
+                match r {
+                    Ok(()) => {
+                        window.close_dialog(cx);
+                        window.focus(&list, cx);
+                    }
+                    Err(e) => {
+                        *problem.borrow_mut() = Some(e.into());
+                        window.refresh();
+                    }
                 }
             })
         };
-        self._subs.push(sub);
         window.open_dialog(cx, move |dialog, _, _| {
-            let submit = submit.clone();
+            let (submit, enter) = (submit.clone(), submit.clone());
+            let problem = problem.borrow().clone();
             tide_dialog(dialog, "Go to packet")
                 .w(px(360.0))
-                .child(Input::new(&input))
+                .on_ok(move |_, window, cx| {
+                    enter(window, cx);
+                    false
+                })
+                .child(
+                    v_flex()
+                        .gap_2()
+                        .child(Input::new(&input))
+                        .children(problem.map(|t| div().text_color(palette().danger).child(t))),
+                )
                 .footer(
                     dialog_buttons().child(cancel_button()).child(
                         Button::new("go")
@@ -1861,9 +2046,10 @@ impl Shell {
         });
     }
 
-    fn go_to_packet(&mut self, n: u64, window: &mut Window, cx: &mut Context<Self>) {
+    /// Selects packet `n`, or says why it can't.
+    fn go_to_packet(&mut self, n: u64, cx: &mut Context<Self>) -> Result<(), String> {
         if n == 0 {
-            return;
+            return Err("Packets are numbered from 1.".into());
         }
         let ok = self.table.update(cx, |t, cx| {
             let ok = t.state.borrow_mut().go_to_frame(n - 1);
@@ -1876,9 +2062,9 @@ impl Shell {
             let total = self.capture.as_ref().map_or(0, |c| c.frame_count());
             let msg = if n > total {
                 format!(
-                    "Packet {} doesn't exist. This capture has {} packets{}.",
+                    "Packet {} doesn't exist. This capture has {}{}.",
                     thousands(n),
-                    thousands(total),
+                    recents::packets(total),
                     if self.capture.as_ref().is_some_and(|c| c.is_indexing()) {
                         " so far"
                     } else {
@@ -1891,8 +2077,9 @@ impl Shell {
                     thousands(n)
                 )
             };
-            window.push_notification(Notification::warning(msg), cx);
+            return Err(msg);
         }
+        Ok(())
     }
 
     fn act_go_edge(&mut self, last: bool, cx: &mut Context<Self>) {
@@ -1948,8 +2135,8 @@ impl Shell {
 
     // Pending UI work that needs a Window (errors raised from background wakes, toasts).
     fn flush_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(msg) = self.pending_error.take() {
-            self.show_open_error(msg, window, cx);
+        if let Some((msg, live)) = self.pending_error.take() {
+            self.show_open_error(msg, live, window, cx);
         }
         if let Some(iface) = self.pending_elevate.take() {
             window.push_notification(
@@ -1974,7 +2161,6 @@ impl Shell {
             );
         }
         if let Some(path) = self.pending_toast.take() {
-            let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
             window.push_notification(
                 Notification::success(format!(
                     "Saved {}",
@@ -1984,11 +2170,11 @@ impl Shell {
                 ))
                 .title("Capture stopped")
                 .action(move |_, _, _| {
-                    let dir = dir.clone();
+                    let path = path.clone();
                     Button::new("reveal")
                         .small()
                         .label("Show in folder")
-                        .on_click(move |_, _, cx| cx.reveal_path(&dir))
+                        .on_click(move |_, _, cx| cx.reveal_path(&path))
                 }),
                 cx,
             );
@@ -2043,6 +2229,7 @@ impl Render for Shell {
             .text_size(BODY)
             .on_action(cx.listener(Self::act_open))
             .on_action(cx.listener(Self::act_close))
+            .on_action(cx.listener(Self::act_save_as))
             .on_action(cx.listener(Self::act_reload))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .on_action(cx.listener(Self::act_toggle_capture))
@@ -2050,6 +2237,12 @@ impl Render for Shell {
             .on_action(cx.listener(Self::act_capture_options))
             .on_action(cx.listener(Self::act_go_to))
             .on_action(cx.listener(Self::act_about))
+            .on_action(
+                cx.listener(|this, _: &MenuBar, window, cx| this.toggle_menu_bar(window, cx)),
+            )
+            .on_modifiers_changed(cx.listener(Self::on_modifiers))
+            .capture_key_down(cx.listener(|this, _, _, _| this.alt_alone = false))
+            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.alt_alone = false))
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
                 if this.screen == Screen::Analyzer {
                     this.filter.update(cx, |f, cx| f.focus(window, cx));
@@ -2091,6 +2284,32 @@ impl Render for Shell {
         .child(title)
         .child(self.render_menu_bar(cx))
         .child(body)
+    }
+}
+
+/// Copies `from` to `to` by way of a file next to it, so that a copy that fails leaves
+/// neither half a capture nor a hole where another file was.
+fn copy_capture(from: &Path, to: &Path) -> std::io::Result<()> {
+    if std::fs::canonicalize(to).is_ok_and(|t| std::fs::canonicalize(from).is_ok_and(|f| f == t)) {
+        return Ok(());
+    }
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    let r = std::fs::copy(from, &part).and_then(|_| std::fs::rename(&part, to));
+    if r.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    r
+}
+
+/// Why a file didn't open, in plain words.
+fn open_failure(name: &str, e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        NotFound => format!("{name} was moved or deleted."),
+        PermissionDenied => format!("{name} can't be read with your permissions."),
+        IsADirectory => format!("{name} is a folder. Choose a capture file in it."),
+        _ => format!("{name} can't be opened: {e}"),
     }
 }
 
@@ -2290,7 +2509,11 @@ impl Shell {
                             this.apply_filter(window, cx)
                         }
                         "clear" => this.clear_filter(window, cx),
-                        "goto" => this.go_to_packet(arg.parse().unwrap_or(1), window, cx),
+                        "goto" => {
+                            if let Err(e) = this.go_to_packet(arg.parse().unwrap_or(1), cx) {
+                                eprintln!("packetide script: {e}");
+                            }
+                        }
                         "gotodialog" => this.act_go_to(&GoToPacket, window, cx),
                         "options" => this.act_capture_options(&CaptureOptions, window, cx),
                         "live" => this.start_capture(arg.parse().unwrap_or(0), window, cx),
