@@ -90,7 +90,8 @@ fn a_crashing_frame_is_quarantined_and_pass1_completes() {
     index(&cap3, &dir);
     let w = Waker::default();
     let e = start(&w);
-    w.wait_until("pass 1", || e.session_done());
+    // Done, not only read to the end: the cache record is written in between.
+    w.wait_until("pass 1", || e.state() == Pass1State::Done);
     drop(e);
     unsafe { std::env::set_var("PACKETIDE_TEST_CRASH_FRAME", "9") };
     let e = start(&w);
