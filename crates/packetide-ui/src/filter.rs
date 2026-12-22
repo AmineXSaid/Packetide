@@ -279,10 +279,16 @@ pub fn nearest<'a>(typed: &str, names: impl Iterator<Item = &'a str>) -> Option<
     names
         .filter_map(|n| {
             let d = edits(typed.as_bytes(), n.as_bytes(), max)?;
-            // Among equals: the same protocol, then the simplest name.
+            // Among equals: a name cut short, the same protocol, then the simplest name.
             let proto = |s: &str| s.split('.').next().map(str::to_string);
             Some((
-                (d, proto(typed) != proto(n), n.matches('.').count(), n.len()),
+                (
+                    d,
+                    !n.starts_with(typed),
+                    proto(typed) != proto(n),
+                    n.matches('.').count(),
+                    n.len(),
+                ),
                 n,
             ))
         })
@@ -560,6 +566,10 @@ mod tests {
             "tcp.pdu.size",
         ];
         let near = |t| nearest(t, names.iter().copied());
+        assert_eq!(
+            nearest("dns.qry.na", ["dns.qry.qu", "dns.qry.name"].into_iter()),
+            Some("dns.qry.name")
+        );
         assert_eq!(near("tcp.prot"), Some("tcp.port"));
         assert_eq!(near("tcp.port"), Some("tcp.port"));
         assert_eq!(near("ip.porto"), Some("ip.proto"));

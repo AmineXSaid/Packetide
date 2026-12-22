@@ -485,9 +485,13 @@ impl Shell {
                     .relative()
                     .px_2()
                     .py(px(6.0))
-                    .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        this.on_filter_key(ev, window, cx)
+                    .when(self.ac.is_some(), |d| d.key_context("FilterMenu"))
+                    .on_action(cx.listener(|this, _: &AcceptSuggestion, window, cx| {
+                        this.accept_completion(window, cx)
                     }))
+                    .capture_key_down(
+                        cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_filter_key(ev, cx)),
+                    )
                     .child(bar)
                     .children(popover),
             )
@@ -823,8 +827,7 @@ impl Shell {
             .read(cx)
             .picked_field()
             .map(|(label, abbrev, n)| {
-                let name = label.split_once(": ").map_or(label, |(n, _)| n);
-                let mut t = name.to_string();
+                let mut t = crate::panes::detail_tree::label_name(label).to_string();
                 if !abbrev.is_empty() {
                     t.push_str(&format!(" ({abbrev})"));
                 }

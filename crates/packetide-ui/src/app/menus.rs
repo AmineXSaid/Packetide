@@ -27,6 +27,8 @@ actions!(
         GoLast,
         AutoScroll,
         FocusFilter,
+        /// Takes the marked suggestion of the filter bar.
+        AcceptSuggestion,
         FocusNextPane,
         FocusPrevPane,
         ExpandAll,
@@ -65,6 +67,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-down", GoForward, None),
         KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new("ctrl-/", FocusFilter, None),
+        // Bound rather than handled as keys: the kit's own Tab and Enter actions run first.
+        KeyBinding::new("tab", AcceptSuggestion, Some("FilterMenu > Input")),
+        KeyBinding::new("enter", AcceptSuggestion, Some("FilterMenu > Input")),
         KeyBinding::new("f6", FocusNextPane, None),
         KeyBinding::new("shift-f6", FocusPrevPane, None),
         KeyBinding::new("ctrl-right", ExpandAll, Some("Packetide && !Input")),

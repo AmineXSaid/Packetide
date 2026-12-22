@@ -920,15 +920,12 @@ impl Shell {
         self.ac = None;
     }
 
-    fn on_filter_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_filter_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
         if let Some(ac) = &mut self.ac {
             match key {
                 "down" => ac.sel = (ac.sel + 1) % ac.items.len(),
                 "up" => ac.sel = (ac.sel + ac.items.len() - 1) % ac.items.len(),
-                "tab" | "enter" => {
-                    self.accept_completion(window, cx);
-                }
                 "escape" => self.ac = None,
                 _ => return,
             }

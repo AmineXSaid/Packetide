@@ -194,6 +194,25 @@ const TREE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Wait this long before saying a packet is still being dissected (motion rule 3).
 const GRACE: Duration = Duration::from_millis(150);
 
+/// A label without the brackets that mark it as generated.
+fn unbracketed(label: &str) -> &str {
+    label
+        .strip_prefix('[')
+        .and_then(|l| l.strip_suffix(']'))
+        .unwrap_or(label)
+}
+
+/// The field's name: what comes before the value.
+pub fn label_name(label: &str) -> &str {
+    let l = unbracketed(label);
+    split_label(l).map_or(l, |(n, _)| n.trim_end_matches(':'))
+}
+
+fn label_value(label: &str) -> &str {
+    let l = unbracketed(label);
+    split_label(l).map_or(l, |(_, v)| v.trim_start())
+}
+
 pub struct DetailTree {
     pub focus: FocusHandle,
     scroll: UniformListScrollHandle,
@@ -625,6 +644,9 @@ impl DetailTree {
             .gap_1()
             .pl(px(4.0 + f32::from(r.depth) * 16.0))
             .pr_2()
+            .font(theme::data_font())
+            .text_size(px(settings::get().data_px))
+            .line_height(row_h)
             .text_color(p.text)
             .whitespace_nowrap()
             .when(r.depth == 0, |d| {
@@ -708,9 +730,7 @@ impl DetailTree {
                         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
                     })
                 };
-                let value = split_label(&it_menu.label)
-                    .map_or(it_menu.label.as_str(), |(_, v)| v.trim_start())
-                    .to_string();
+                let value = label_value(&it_menu.label).to_string();
                 let m = m
                     .item(copy("Copy full value", value))
                     .item(copy("Copy description", it_menu.label.clone()));
@@ -810,10 +830,7 @@ impl Render for DetailTree {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .py(px(2.0))
-                    .font(theme::data_font())
-                    .text_size(px(set.data_px))
-                    .line_height(row_h),
+                    .py(px(2.0)),
                 )
             })
             .when_some(note, |d, n| {
@@ -833,7 +850,10 @@ impl Render for DetailTree {
 mod tests {
     #[test]
     fn labels_split_at_the_name() {
-        use super::split_label;
+        use super::{label_name, label_value, split_label};
+        assert_eq!(label_name("[Time shift: 0.0 seconds]"), "Time shift");
+        assert_eq!(label_value("[Time shift: 0.0 seconds]"), "0.0 seconds");
+        assert_eq!(label_value("[Checksum unverified]"), "Checksum unverified");
         assert_eq!(split_label("Length: 15"), Some(("Length:", " 15")));
         assert_eq!(
             split_label("Src: a4:c3:f0:3a:9c:51"),
