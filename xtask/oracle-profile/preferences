@@ -1,0 +1,12 @@
+# A profile as a user may have it, for `cargo xtask oracle --profile`: other columns, names
+# resolved, other TCP settings. What the app shows must be tshark's with the same profile.
+gui.column.format: 
+	"No.", "%m",
+	"Host", "%Cus:http.host:0:R",
+	"Info", "%i"
+nameres.network_name: TRUE
+nameres.mac_name: FALSE
+nameres.transport_name: TRUE
+nameres.use_external_name_resolver: FALSE
+tcp.relative_sequence_numbers: FALSE
+tcp.desegment_tcp_streams: FALSE

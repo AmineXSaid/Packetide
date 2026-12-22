@@ -28,6 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use packetide_engine::{DataSource, Node};
 use packetide_engine::{Engine, EngineConfig, FilterCheck, FilterEvent, Pass1State};
 use quick_xml::events::{BytesStart, Event};
 
@@ -102,6 +103,17 @@ const FILTERS: &[&str] = &[
     "frame.coloring_rule.name == \"HTTP\" || frame.coloring_rule.name == \"UDP\"",
 ];
 
+/// Filters libwireshark takes but warns about, and what it says.
+const WARNINGS: &[(&str, &str)] = &[
+    ("bootp", "\"bootp\" is an old name for \"dhcp\""),
+    (
+        "_ws.expert.severity >= warning",
+        "Interpreting the symbol ‹warning› as a Unsigned integer (32 bits) value string. \
+         Writing value strings without double quotes is deprecated. \
+         Please use ‹\"warning\"› instead",
+    ),
+];
+
 /// Filters about the selected packet: the one in the middle of the file.
 const REFERENCES: &[&str] = &[
     "ip.src == ${ip.src}",
@@ -150,6 +162,9 @@ const KEYED: &[(&str, &[&str])] = &[
 /// Trees compared in the app's default view (hidden items hidden) against `tshark -V`.
 const PLAIN_FRAMES: usize = 100;
 /// Packet separator for `tshark -V -S` (no label holds it).
+/// Packets whose Info filter is compared with the list.
+const OFFERED_FRAMES: usize = 30;
+
 const PACKET_SEP: &str = "--packetide-oracle-packet--";
 /// Bytes are compared for this many of the sampled frames.
 const BYTES_FRAMES: usize = 2000;
@@ -166,6 +181,8 @@ const TREE_ALL: u64 = 9000;
 /// few dissectors keep different state depending on whether that tree exists
 /// (nvme-mi-admin-logpage-windowed.pcapng frame 70).
 const FIRST_PASS_TREE: &str = "frame";
+const COLUMNS: &str = "gui.column.format:\"No.\",\"%m\",\"Time\",\"%t\",\"Source\",\"%s\",\
+    \"Destination\",\"%d\",\"Protocol\",\"%p\",\"Length\",\"%L\",\"Info\",\"%i\"";
 const SHOW_HIDDEN: &str = "protocols.display_hidden_proto_items:TRUE";
 const TREE_HEAD: u64 = 400;
 const TREE_SPREAD: u64 = 64;
@@ -177,6 +194,7 @@ pub struct Options {
     pub worker: Option<PathBuf>,
     pub tshark: Option<PathBuf>,
     pub only: Option<String>,
+    pub profile: Option<PathBuf>,
     pub jobs: Option<usize>,
     pub report: Option<PathBuf>,
     pub tree: bool,
@@ -190,6 +208,7 @@ impl Default for Options {
             worker: None,
             tshark: None,
             only: None,
+            profile: None,
             jobs: None,
             report: None,
             tree: true,
@@ -209,6 +228,8 @@ struct Ctx {
     tree: bool,
     filters: bool,
     rules: Rules,
+    /// The type of each field.
+    types: BTreeMap<String, String>,
 }
 
 #[derive(Default)]
@@ -233,6 +254,10 @@ struct Outcome {
     failures: Vec<(String, String)>,
     /// Previews (trees without the packets before them) compared.
     previews: usize,
+    /// Previews that couldn't be: no interface yet, or a format tshark can't cut.
+    no_preview: usize,
+    /// Values, and filters the app makes for a field, a column or a conversation.
+    offered: usize,
 }
 
 pub fn run(o: Options) -> io::Result<bool> {
@@ -284,6 +309,16 @@ pub fn run(o: Options) -> io::Result<bool> {
     let keys = corpus.parent().unwrap_or(&corpus).join("keys");
     let config = scratch.join("config");
     let decryption_config = write_suite_config(&suite_config, &keys, &config)?;
+    if let Some(p) = &o.profile {
+        for e in std::fs::read_dir(p)? {
+            let e = e?;
+            let text = std::fs::read(e.path())?;
+            let to = config.join(e.file_name());
+            let mut all = std::fs::read(&to).unwrap_or_default();
+            all.extend(text);
+            std::fs::write(to, all)?;
+        }
+    }
     // SAFETY: nothing else runs yet; every worker and tshark started from here inherits it.
     unsafe { std::env::set_var("WIRESHARK_CONFIG_DIR", &config) };
 
@@ -325,10 +360,23 @@ pub fn run(o: Options) -> io::Result<bool> {
     let (excluded, files): (Vec<PathBuf>, Vec<PathBuf>) = files
         .into_iter()
         .partition(|p| exclusions.contains_key(&name(p)));
+    if files.is_empty() {
+        return Err(io::Error::other("no captures to check"));
+    }
 
     let rules = coloring_rules(&tshark)?;
+    let fields = Command::new(&tshark).args(["-G", "fields"]).output()?;
+    let types = String::from_utf8_lossy(&fields.stdout)
+        .lines()
+        .filter_map(|l| {
+            let mut l = l.split('\t');
+            (l.next()? == "F").then_some(())?;
+            Some((l.nth(1)?.to_string(), l.next()?.to_string()))
+        })
+        .collect();
     let ctx = Arc::new(Ctx {
         rules,
+        types,
         worker,
         tshark,
         keys: corpus.parent().unwrap_or(&corpus).join("keys"),
@@ -336,6 +384,13 @@ pub fn run(o: Options) -> io::Result<bool> {
         tree: o.tree,
         filters: o.filters,
     });
+    let mut failed_first = Vec::new();
+    if let Some(d) = check_fields(&ctx)? {
+        failed_first.push(d);
+    }
+    if ctx.filters {
+        failed_first.extend(check_warnings(&ctx)?);
+    }
     let jobs = o
         .jobs
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get()))
@@ -383,7 +438,24 @@ pub fn run(o: Options) -> io::Result<bool> {
     for t in threads {
         let _ = t.join();
     }
-    let results = std::mem::take(&mut *results.lock().unwrap());
+    let mut results = std::mem::take(&mut *results.lock().unwrap());
+    if results.len() != files.len() {
+        return Err(io::Error::other(format!(
+            "only {} of {} files were checked",
+            results.len(),
+            files.len()
+        )));
+    }
+    if !failed_first.is_empty() {
+        let failures = failed_first.into_iter().map(|d| ("fields".into(), d));
+        results.insert(
+            "(any file)".into(),
+            Outcome {
+                failures: failures.collect(),
+                ..Default::default()
+            },
+        );
+    }
 
     // Report
     let checked: Vec<_> = results
@@ -401,6 +473,8 @@ pub fn run(o: Options) -> io::Result<bool> {
     let bytes: usize = checked.iter().map(|(_, o)| o.bytes).sum();
     let final_rows: usize = checked.iter().map(|(_, o)| o.final_rows).sum();
     let previews: usize = checked.iter().map(|(_, o)| o.previews).sum();
+    let no_preview: usize = checked.iter().map(|(_, o)| o.no_preview).sum();
+    let offered: usize = checked.iter().map(|(_, o)| o.offered).sum();
     let timing = checked.iter().filter(|(_, o)| o.timing).count();
     let (derived_runs, derived_hit) = checked
         .iter()
@@ -433,7 +507,8 @@ pub fn run(o: Options) -> io::Result<bool> {
         r,
         "Coverage: {nonempty} of {filters} filter runs matched at least one frame in tshark \
          ({derived_hit} of the {derived_runs} made from each file's own field values); \
-         bytes compared for {bytes} frames; final rows (columns and color) for {final_rows} frames; {previews} previews; No./Time/Length for {timing} files (the formats \
+         bytes compared for {bytes} frames; final rows (columns and color) for {final_rows} frames; {previews} previews \
+         ({no_preview} more could not be); {offered} field values and offered filters; No./Time/Length for {timing} files (the formats \
          Pass 0 reads); {keyed} files dissected with keys.\n"
     );
     if !failed.is_empty() {
@@ -522,6 +597,8 @@ fn load_exclusions() -> BTreeMap<String, String> {
 /// Runs tshark with `prefs` (`-o` each) before `args`: (exit code, stdout, stderr).
 fn tshark_code(ctx: &Ctx, prefs: &[String], args: &[&str]) -> io::Result<(i32, String, String)> {
     let out = Command::new(&ctx.tshark)
+        // The columns the app shows, whatever columns the profile has.
+        .args(["-o", COLUMNS])
         .args(prefs.iter().flat_map(|p| ["-o", p.as_str()]))
         .args(args)
         .env("WIRESHARK_RUN_FROM_BUILD_DIRECTORY", "1")
@@ -533,8 +610,18 @@ fn tshark_code(ctx: &Ctx, prefs: &[String], args: &[&str]) -> io::Result<(i32, S
     ))
 }
 
+/// The same for a run that must work: 3 (can't open) and 14 (stopped in the middle) are what
+/// the file is like; anything else leaves nothing to compare with.
 fn tshark(ctx: &Ctx, prefs: &[String], args: &[&str]) -> io::Result<(bool, String, String)> {
-    tshark_code(ctx, prefs, args).map(|(c, o, e)| (c == 0, o, e))
+    let (code, out, err) = tshark_code(ctx, prefs, args)?;
+    if !matches!(code, 0 | 3 | 14) {
+        return Err(io::Error::other(format!(
+            "tshark exited with {code}: {} (tshark {})",
+            err.trim(),
+            args.join(" ")
+        )));
+    }
+    Ok((code == 0, out, err))
 }
 
 fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
@@ -575,6 +662,11 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             "frame.time_epoch",
             "-e",
             "_ws.col.cls_time",
+            "-e",
+            "frame.protocols",
+            "-e",
+            "frame.coloring_rule.name",
+            "--color",
         ],
     )?;
     let tshark_error = Some(
@@ -598,6 +690,8 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
         return Ok(out);
     }
     let mut timing: Vec<[String; 3]> = Vec::new();
+    let mut layers: Vec<[String; 2]> = Vec::new();
+    let mut refused = None;
     let theirs: Vec<[String; 4]> = match serde_json::from_str::<serde_json::Value>(&cols_json) {
         Ok(v) => v
             .as_array()
@@ -606,6 +700,10 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
                     .map(|p| {
                         timing.push(
                             ["frame.len", "frame.time_epoch", "_ws.col.cls_time"]
+                                .map(|k| json_field(p, k)),
+                        );
+                        layers.push(
+                            ["frame.protocols", "frame.coloring_rule.name"]
                                 .map(|k| json_field(p, k)),
                         );
                         json_cols(p)
@@ -626,9 +724,9 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
                     || why.contains("isn't in a")
                     || why.contains("format that tshark understands")
                     || why.contains("doesn't exist"));
+            // The app must refuse it too.
             if unreadable {
-                out.skipped = Some(why);
-                return Ok(out);
+                refused = Some(why);
             }
             // No packets (an empty capture): compared like any other file, so the app
             // must show no rows either.
@@ -651,12 +749,14 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     let rows = engine.rows();
     let mut ours: Vec<[String; 4]> = Vec::with_capacity(rows as usize);
     let mut ours_severity: Vec<u8> = Vec::with_capacity(rows as usize);
+    let mut ours_color = Vec::with_capacity(rows as usize);
     let mut b = 0;
     while (ours.len() as u64) < rows {
         let Some(block) = engine.block(b)? else { break };
         for i in 0..block.len() {
             let r = block.row(i).unwrap();
             ours_severity.push(r.severity);
+            ours_color.push(r.fg.zip(r.bg));
             ours.push([r.src, r.dst, r.protocol, r.info].map(str::to_string));
         }
         b += 1;
@@ -667,6 +767,19 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
         Pass1State::Failed(why) => Some(why),
         _ => None,
     };
+    if refused.is_some() {
+        if rows == 0 && why.is_some() && engine.file_packets() == Some(Err(())) {
+            out.skipped = refused;
+        } else {
+            out.failures.push((
+                "open".into(),
+                format!("tshark can't: {refused:?}; ours: {rows} rows"),
+            ));
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+        return Ok(out);
+    }
     if !same_read_error(why.as_deref(), tshark_error.as_deref()) {
         out.failures.push((
             "read error".into(),
@@ -708,11 +821,23 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     if let Some(d) = diff_severity(&ours_severity, &severities) {
         out.failures.push(("severity".into(), d));
     }
+    if let Some(d) = diff_colors(
+        ctx,
+        ours_color.iter().copied(),
+        layers.iter().map(|l| l[1].as_str()),
+    ) {
+        out.failures.push(("row colors".into(), d));
+    }
+    if let Some(d) = check_protocols(ctx, &engine, &prefs, &path, &layers)? {
+        out.failures.push(("protocols".into(), d));
+    }
     let frames = theirs.len().min(ours.len()) as u64;
     let mut tree_seen: Vec<(u64, Flat)> = Vec::new();
     // Filters made from values this file's fields really have, so they match something.
     let mut derived: Vec<String> = Vec::new();
     let mut plain_sample: Vec<u64> = Vec::new();
+    // Their fields, each with whether it is hidden by default.
+    let mut hidden: Vec<Vec<(String, bool)>> = Vec::new();
     let sampled = frames > TREE_ALL;
 
     if ctx.tree && frames > 0 {
@@ -753,19 +878,38 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             args.extend(["-Y", &filter]);
         }
         let (_, pdml, _) = tshark(ctx, &prefs, &args)?;
-        let packets = parse_pdml(&pdml)?;
+        let packets = parse_pdml_full(&pdml)?;
         derived = derived_filters(&pdml);
+        let middle = sample[sample.len() / 2];
         plain_sample = sample.iter().take(PLAIN_FRAMES).copied().collect();
-        for (frame, theirs) in sample.iter().zip(packets.iter()) {
+        for (frame, (theirs, more)) in sample.iter().zip(packets.iter()) {
             out.trees += 1;
             let mut mine = Vec::new();
-            our_tree(&engine, frame - 1, 0, None, 0, &mut mine)?;
+            let mut nodes = Vec::new();
+            tree_at(&engine, frame - 1, 0, 0, None, 0, &mut mine, &mut nodes)?;
             mask(&mut mine, !all);
             let mut theirs = theirs.clone();
             mask(&mut theirs, !all);
             if let Some(d) = diff_tree(&mine, &theirs) {
                 out.failures.push((format!("tree #{frame}"), d));
                 break;
+            }
+            // PDML doesn't mark hidden text items.
+            if hidden.len() < plain_sample.len() {
+                let named = nodes.iter().filter(|n| n.abbrev != "text");
+                hidden.push(named.map(|n| (n.abbrev.clone(), n.hidden)).collect());
+            }
+            let sources = engine.bytes(frame - 1, Some(0), TIMEOUT)?.sources;
+            if let Some(d) = diff_nodes(&nodes, more, &sources) {
+                out.failures.push((format!("fields of #{frame}"), d));
+                break;
+            }
+            if *frame == middle {
+                for d in check_offers(ctx, &engine, &prefs, &path, middle, &nodes, more, &mut out)?
+                {
+                    out.failures.push((format!("offered for #{middle}"), d));
+                }
+                // Trees dropped by those questions are opened again below.
             }
             if tree_seen.len() < DRIFT_FRAMES {
                 tree_seen.push((*frame, mine));
@@ -859,6 +1003,7 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             .collect();
         if let Some(d) =
             check_plain_trees(ctx, file, &dir.join("plain"), &plain, &path, &plain_sample)?
+                .or(check_hidden(ctx, &hidden, &plain, &path, &plain_sample)?)
         {
             out.failures.push(("default view tree".into(), d));
         }
@@ -891,7 +1036,7 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
         }
     }
     if ctx.tree && frames > 0 {
-        for d in check_previews(ctx, file, &dir, &prefs, &path, frames, &mut out.previews)? {
+        for d in check_previews(ctx, file, &dir, &prefs, &path, frames, &mut out)? {
             out.failures.push(("preview".into(), d));
         }
     }
@@ -931,8 +1076,10 @@ fn check_reopen(
 }
 
 /// A filter over a capture that is still growing: what it has matched when the capture ends
-/// is at least what tshark matches reading the packets one at a time, and at most that and
-/// what it matches knowing the whole file: a packet is checked with those that have come.
+/// is at least what both of tshark's passes match (reading the packets one at a time, and
+/// knowing the whole file), and at most what either does: a packet is checked with those that
+/// have come. One that only the first pass matches (a request whose answer came later) may be
+/// checked after what made it match has changed.
 /// (The app then runs the filter again over the finished file.)
 fn check_live(
     ctx: &Ctx,
@@ -1014,7 +1161,7 @@ fn check_previews(
     prefs: &[String],
     path: &str,
     frames: u64,
-    compared: &mut usize,
+    out: &mut Outcome,
 ) -> io::Result<Vec<String>> {
     use packetide_core::{cache, frames::FrameIndex};
     let mut failures = Vec::new();
@@ -1032,24 +1179,31 @@ fn check_previews(
         let one = dir.join("one.pcapng");
         let filter = format!("frame.number == {frame}");
         let _ = std::fs::remove_file(&one);
-        tshark(
+        // It may fail: some formats can't be written as pcapng.
+        tshark_code(
             ctx,
             &[],
             &["-r", path, "-Y", &filter, "-w", &one.to_string_lossy()],
         )?;
+        if !one.is_file() {
+            out.no_preview += 1;
+            continue;
+        }
         let args = ["-r", &one.to_string_lossy(), "--color", "-T", "pdml"];
         let (_, pdml, _) = tshark(ctx, prefs, &args)?;
-        // Some formats can't be written as pcapng.
         let Some(mut theirs) = parse_pdml(&pdml)?.into_iter().next() else {
+            out.no_preview += 1;
             continue;
         };
         let mut mine = Vec::new();
         let at = entry.block_offset();
-        if let Err(e) = tree_at(&engine, frame - 1, at, 0, None, 0, &mut mine) {
+        let mut nodes = Vec::new();
+        if let Err(e) = tree_at(&engine, frame - 1, at, 0, None, 0, &mut mine, &mut nodes) {
             // The file describes the packet's interface further in: no preview, and it says so.
             if e.kind() != io::ErrorKind::WouldBlock {
                 failures.push(format!("frame {frame}: {e}"));
             }
+            out.no_preview += 1;
             continue;
         }
         let layers = |t: &mut Flat| {
@@ -1067,13 +1221,13 @@ fn check_previews(
                 .replace("#1(", &format!("#{frame}("))
                 .replace("Frame: 1, payload:", &format!("Frame: {frame}, payload:"));
         }
-        *compared += 1;
+        out.previews += 1;
         if let Some(d) = diff_tree(&mine, &theirs) {
             // Writing it as pcapng loses some of what a format says about a packet (the FCS
             // length of a pcap file): then as a pcap file.
             let one = dir.join("one.pcap");
             let to = one.to_string_lossy();
-            tshark(
+            tshark_code(
                 ctx,
                 &[],
                 &["-r", path, "-Y", &filter, "-F", "pcap", "-w", &to],
@@ -1207,6 +1361,12 @@ fn check_final_rows(
             "_ws.col.info",
             "-e",
             "frame.coloring_rule.name",
+            "-e",
+            "tcp.stream",
+            "-e",
+            "udp.stream",
+            "-e",
+            "frame.protocols",
         ],
     )?;
     let packets: Vec<serde_json::Value> = if json.trim().is_empty() {
@@ -1226,6 +1386,23 @@ fn check_final_rows(
         out.push(format!("frame {} wasn't dissected again", i + 1));
     }
     let ours: Vec<_> = ours.into_iter().map(Option::unwrap_or_default).collect();
+    // The filter for an Info cell finds the text the cell shows. (Text that a filter escapes
+    // is left out.)
+    let plain = |c: char| (' '..='~').contains(&c) && c != '"' && c != '\\';
+    for (i, r) in ours.iter().enumerate().take(OFFERED_FRAMES) {
+        if r.info.is_empty() || !r.info.chars().all(plain) {
+            continue;
+        }
+        let filter = &engine.about(i as u64, Some(0), TIMEOUT)?.columns[3];
+        if *filter != format!("_ws.col.info == \"{}\"", r.info) {
+            out.push(format!(
+                "frame {}: Info `{}`, its filter `{filter}`",
+                i + 1,
+                r.info
+            ));
+            break;
+        }
+    }
     let mine: Vec<[String; 4]> = ours
         .iter()
         .map(|r| [&r.src, &r.dst, &r.protocol, &r.info].map(String::clone))
@@ -1233,27 +1410,331 @@ fn check_final_rows(
     let theirs: Vec<[String; 4]> = packets.iter().map(json_cols).collect();
     out.extend(diff_cols(&mine, &theirs));
     *compared = ours.len();
-    let hi = |c: [u16; 3]| c.map(|v| (v >> 8) as u8);
-    let mut diffs = 0;
-    let mut first = None;
-    for (i, (a, p)) in ours.iter().zip(&packets).enumerate() {
-        let rule = json_field(p, "frame.coloring_rule.name");
-        let want = ctx.rules.get(&rule).copied();
-        if want.is_none() && !rule.is_empty() {
-            out.push(format!("frame {}: unknown rule `{rule}`", i + 1));
-            break;
+    let rules: Vec<String> = packets
+        .iter()
+        .map(|p| json_field(p, "frame.coloring_rule.name"))
+        .collect();
+    out.extend(diff_colors(
+        ctx,
+        ours.iter().map(|r| r.color.map(|c| (c.fg, c.bg))),
+        rules.iter().map(String::as_str),
+    ));
+    // The line in the No. column joins the packets of a conversation: those of a TCP or UDP
+    // stream, unless a packet only quotes one (ICMP) or a protocol inside it has its own.
+    let mut stream_of = BTreeMap::new();
+    let mut conversation_of = BTreeMap::new();
+    for (i, (r, p)) in ours.iter().zip(&packets).enumerate() {
+        let (tcp, udp) = (json_field(p, "tcp.stream"), json_field(p, "udp.stream"));
+        let stream = match (tcp.parse::<u32>(), udp.parse::<u32>()) {
+            (Ok(n), Err(_)) if udp.is_empty() => ("tcp", n),
+            (Err(_), Ok(n)) if tcp.is_empty() => ("udp", n),
+            _ => continue,
+        };
+        let layers = json_field(p, "frame.protocols");
+        let layers: Vec<&str> = layers.split(':').collect();
+        let at = layers.iter().position(|l| *l == stream.0);
+        if at.is_none_or(|at| at + 2 < layers.len()) || layers.iter().any(|l| l.contains("icmp")) {
+            continue;
         }
-        if a.color.map(|c| (hi(c.fg), hi(c.bg))) != want {
-            diffs += 1;
-            first.get_or_insert_with(|| {
-                format!("frame {}: ours {:?}, tshark `{rule}`", i + 1, a.color)
-            });
+        let c = r.conversation;
+        if *stream_of.entry(c).or_insert(stream) != stream
+            || *conversation_of.entry(stream).or_insert(c) != c
+        {
+            out.push(format!(
+                "frame {}: conversation {c}, tshark {} stream {}",
+                i + 1,
+                stream.0,
+                stream.1
+            ));
+            break;
         }
     }
     let severities = ours.iter().map(|r| r.severity).collect::<Vec<_>>();
     let theirs = tshark_severity(ctx, prefs, path, true)?;
     out.extend(diff_severity(&severities, &theirs));
-    out.extend(first.map(|f| format!("{diffs} rows' colors differ; first: {f}")));
+    Ok(out)
+}
+
+/// Rows' colors against the rule tshark names for each packet.
+fn diff_colors<'a>(
+    ctx: &Ctx,
+    ours: impl Iterator<Item = Option<([u16; 3], [u16; 3])>>,
+    theirs: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let hi = |c: [u16; 3]| c.map(|v| (v >> 8) as u8);
+    let mut diffs = 0;
+    let mut first = None;
+    for (i, (a, rule)) in ours.zip(theirs).enumerate() {
+        let want = ctx.rules.get(rule).copied();
+        if want.is_none() && !rule.is_empty() {
+            return Some(format!("frame {}: unknown rule `{rule}`", i + 1));
+        }
+        if a.map(|(fg, bg)| (hi(fg), hi(bg))) != want {
+            diffs += 1;
+            first.get_or_insert_with(|| format!("frame {}: ours {a:?}, tshark `{rule}`", i + 1));
+        }
+    }
+    first.map(|f| format!("{diffs} rows' colors differ; first: {f}"))
+}
+
+/// The protocols kept for each packet, which decide what a filter has to look at: at least
+/// those tshark lists for it.
+fn check_protocols(
+    ctx: &Ctx,
+    engine: &Engine,
+    prefs: &[String],
+    path: &str,
+    layers: &[[String; 2]],
+) -> io::Result<Option<String>> {
+    let kept = packetide_core::protos::ProtosReader::open(&engine.session_dir());
+    let mut theirs: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+    for (i, l) in layers.iter().enumerate() {
+        for p in l[0].split(':').filter(|p| !p.is_empty()) {
+            let frames = theirs.entry(p).or_default();
+            if frames.last() != Some(&(i as u64)) {
+                frames.push(i as u64);
+            }
+        }
+    }
+    let known: std::collections::BTreeSet<String> = engine.protocols().into_iter().collect();
+    for (p, frames) in theirs {
+        // Not a protocol: a name a dissector gave one of its layers.
+        if !known.contains(p) {
+            continue;
+        }
+        let ours = kept.frames_with(p)?;
+        let mut missing = frames
+            .iter()
+            .filter(|f| ours.binary_search(f).is_err())
+            .peekable();
+        if missing.peek().is_none() {
+            continue;
+        }
+        // A dissector that was called and added nothing: no filter finds it in tshark either.
+        let (_, matches) = tshark_filter(ctx, prefs, path, p, None)?;
+        if let Some(f) = missing.find(|f| matches.contains(&(*f + 1))) {
+            return Ok(Some(format!("frame {} has {p} in tshark", f + 1)));
+        }
+    }
+    Ok(None)
+}
+
+/// What the tree says about each field besides its text: the bytes it takes in its data
+/// source, and the severity of the expert items in it.
+fn diff_nodes(ours: &[Node], theirs: &[More], sources: &[DataSource]) -> Option<String> {
+    for (i, (a, b)) in ours.iter().zip(theirs).enumerate() {
+        if a.severity != b.severity {
+            return Some(format!(
+                "node {i} `{}`: severity {}, tshark {}",
+                a.label, a.severity, b.severity
+            ));
+        }
+        if b.bytes.is_empty() {
+            continue;
+        }
+        let source = usize::try_from(a.data_source)
+            .ok()
+            .and_then(|s| sources.get(s));
+        let Some(source) = source else {
+            return Some(format!("node {i} `{}`: no data source", a.label));
+        };
+        let from = (a.start as usize).min(source.data.len());
+        let to = (from + a.len as usize).min(source.data.len());
+        if !source.data[from..to].starts_with(&b.bytes) {
+            return Some(format!(
+                "node {i} `{}`: other bytes in source {} ({})",
+                a.label, a.data_source, source.name
+            ));
+        }
+    }
+    None
+}
+
+/// Which items are hidden by default, in the trees that show them.
+fn check_hidden(
+    ctx: &Ctx,
+    ours: &[Vec<(String, bool)>],
+    plain: &[String],
+    path: &str,
+    frames: &[u64],
+) -> io::Result<Option<String>> {
+    let list: Vec<String> = frames.iter().map(u64::to_string).collect();
+    let filter = format!("frame.number in {{{}}}", list.join(","));
+    let mut args = vec!["-2", "-R", FIRST_PASS_TREE, "--color", "-r", path];
+    args.extend(["-T", "pdml", "-Y", &filter]);
+    let (_, pdml, _) = tshark(ctx, plain, &args)?;
+    let theirs = pdml_hidden(&pdml)?;
+    for ((frame, theirs), ours) in frames.iter().zip(theirs).zip(ours) {
+        if let Some(i) = (0..ours.len().max(theirs.len())).find(|&i| ours.get(i) != theirs.get(i)) {
+            return Ok(Some(format!(
+                "frame {frame} field {i}, hidden: ours {:?}, tshark {:?}",
+                ours.get(i),
+                theirs.get(i)
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// What the app offers for a packet: the values it copies, the filters it makes from a field,
+/// a column or a conversation, and the packets its fields refer to.
+#[allow(clippy::too_many_arguments)]
+fn check_offers(
+    ctx: &Ctx,
+    engine: &Engine,
+    prefs: &[String],
+    path: &str,
+    frame: u64,
+    nodes: &[Node],
+    more: &[More],
+    out: &mut Outcome,
+) -> io::Result<Vec<String>> {
+    const VALUES: usize = 12;
+    let type_of = |n: &Node| ctx.types.get(&n.abbrev).map_or("", String::as_str);
+    let mut failures = Vec::new();
+    let mut filters: Vec<(String, String)> = Vec::new();
+    // Fields the packet has once: tshark prints every value of a field on one line.
+    let mut times: BTreeMap<&str, usize> = BTreeMap::new();
+    for n in nodes {
+        *times.entry(&n.abbrev).or_default() += 1;
+    }
+    let once: Vec<&Node> = nodes
+        .iter()
+        .filter(|n| times[n.abbrev.as_str()] == 1)
+        // tshark prints 1 for one that has no value, the app its text.
+        .filter(|n| type_of(n) != "FT_NONE")
+        // It is about the packets displayed, and here tshark displays one.
+        .filter(|n| n.abbrev != "frame.time_delta_displayed")
+        .filter(|n| n.abbrev.contains('.') && !n.abbrev.starts_with(['_', '.']))
+        .collect();
+    let picked: Vec<&Node> = once
+        .iter()
+        .step_by(once.len().div_ceil(VALUES).max(1))
+        .copied()
+        .collect();
+    let mut args = vec!["-2", "-R", FIRST_PASS_TREE, "--color", "-r", path];
+    let this = format!("frame.number == {frame}");
+    args.extend(["-Y", &this, "-T", "json"]);
+    for n in &picked {
+        args.extend(["-e", &n.abbrev]);
+    }
+    let theirs: serde_json::Value = if picked.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&tshark(ctx, prefs, &args)?.1).map_err(io::Error::other)?
+    };
+    for n in &picked {
+        out.offered += 1;
+        let ours = match engine.value(frame - 1, Some(0), n.id, TIMEOUT) {
+            Ok(v) => v,
+            Err(e) => {
+                failures.push(format!("value of {}: {e}", n.abbrev));
+                continue;
+            }
+        };
+        let theirs = json_field(&theirs[0], &n.abbrev);
+        if ours.value != theirs {
+            failures.push(format!(
+                "{}: value `{}`, tshark `{theirs}`",
+                n.abbrev, ours.value
+            ));
+        }
+        if !ours.filter.is_empty() && filters.len() < 3 {
+            filters.push((n.abbrev.clone(), ours.filter));
+        }
+    }
+    let about = engine.about(frame - 1, Some(0), TIMEOUT)?;
+    // Fields that are packet numbers, in the tree's order.
+    let theirs: Vec<u32> = nodes
+        .iter()
+        .zip(more)
+        .filter(|(n, _)| type_of(n) == "FT_FRAMENUM")
+        .filter_map(|(_, m)| m.show.parse().ok())
+        .collect();
+    let ours: Vec<u32> = about.related.iter().map(|r| r.0).collect();
+    out.offered += 1;
+    if ours != theirs {
+        failures.push(format!("related packets {ours:?}, tshark {theirs:?}"));
+    }
+    let columns = ["Source", "Destination", "Protocol", "Info"];
+    filters.extend(columns.map(String::from).into_iter().zip(about.columns));
+    filters.extend(about.conversations);
+    for (what, f) in filters.into_iter().filter(|(_, f)| !f.is_empty()) {
+        out.offered += 1;
+        let (rejected, matches) = tshark_filter(ctx, prefs, path, &f, None)?;
+        if let Some(r) = rejected {
+            failures.push(format!("{what}: tshark rejects `{f}`: {}", r.message));
+        } else if !matches.contains(&frame) {
+            failures.push(format!("{what}: `{f}` doesn't match the packet in tshark"));
+        }
+    }
+    Ok(failures)
+}
+
+/// An engine for a question that isn't about a file.
+fn any_engine(ctx: &Ctx) -> io::Result<Engine> {
+    let file = ctx.scratch.join("any.pcapng");
+    std::fs::write(&file, synthetic_records())?;
+    let dir = ctx.scratch.join("any");
+    Engine::start(EngineConfig::new(ctx.worker.clone(), file, dir), || {})
+}
+
+/// Every protocol and field the filter bar suggests, with its type, against `tshark -G fields`.
+fn check_fields(ctx: &Ctx) -> io::Result<Option<String>> {
+    let (_, text, _) = tshark(ctx, &[], &["-G", "fields"])?;
+    // Protocols that are off by default: neither suggested nor dissected.
+    let (_, protocols, _) = tshark(ctx, &[], &["-G", "protocols"])?;
+    let off: std::collections::BTreeSet<&str> = protocols
+        .lines()
+        .map(|l| l.split('\t').collect::<Vec<_>>())
+        .filter(|l| l.get(3) == Some(&"F"))
+        .filter_map(|l| l.get(2).copied())
+        .collect();
+    let mut theirs: Vec<[&str; 3]> = text
+        .lines()
+        .filter_map(|l| match l.split('\t').collect::<Vec<_>>()[..] {
+            ["P", _, abbrev, ..] | ["F", _, _, _, abbrev, ..] if off.contains(abbrev) => None,
+            ["P", name, abbrev, ..] => Some([abbrev, name, "Protocol"]),
+            ["F", name, abbrev, kind, ..] => Some([abbrev, name, kind]),
+            _ => None,
+        })
+        .collect();
+    theirs.sort_unstable();
+    let engine = any_engine(ctx)?;
+    let fields = engine.fields(TIMEOUT)?;
+    let mut ours: Vec<[&str; 3]> = fields
+        .iter()
+        .map(|f| [f.abbrev.as_str(), &f.name, &f.type_name])
+        .collect();
+    ours.sort_unstable();
+    // One entry for each field of a name: a second of the same name isn't suggested again.
+    theirs.dedup_by(|a, b| a[0] == b[0]);
+    ours.dedup_by(|a, b| a[0] == b[0]);
+    let differ = (0..ours.len().max(theirs.len())).find(|&i| ours.get(i) != theirs.get(i));
+    Ok(differ.map(|i| {
+        format!(
+            "{} fields, tshark {}; first difference: ours {:?}, tshark {:?}",
+            ours.len(),
+            theirs.len(),
+            ours.get(i),
+            theirs.get(i)
+        )
+    }))
+}
+
+/// tshark never prints a filter's warnings: they are what libwireshark's source says.
+fn check_warnings(ctx: &Ctx) -> io::Result<Vec<String>> {
+    let engine = any_engine(ctx)?;
+    let mut out = Vec::new();
+    let quiet = FILTERS.iter().map(|f| (*f, None));
+    let quiet = quiet.filter(|(f, _)| WARNINGS.iter().all(|(w, _)| w != f));
+    for (f, want) in quiet.chain(WARNINGS.iter().map(|(f, w)| (*f, Some(*w)))) {
+        if let FilterCheck::Ok { warning } = engine.check_filter(f, TIMEOUT)?
+            && warning.as_deref() != want
+        {
+            out.push(format!("filter `{f}`: warning {warning:?}, not {want:?}"));
+        }
+    }
     Ok(out)
 }
 
@@ -1317,6 +1798,12 @@ fn tshark_filter(
     // and then filters match expert items in it that they don't without.
     args.extend(["-T", "fields", "-e", "_ws.col.number"]);
     let (code, stdout, stderr) = tshark_code(ctx, prefs, &args)?;
+    if !matches!(code, 0 | 3 | 4 | 14) {
+        return Err(io::Error::other(format!(
+            "tshark exited with {code} for `{f}`: {}",
+            stderr.trim()
+        )));
+    }
     // WS_EXIT_INVALID_FILTER
     let rejected = (code == 4 && stdout.trim().is_empty()).then(|| Rejection::parse(&stderr, f));
     Ok((
@@ -1807,7 +2294,7 @@ fn check_timing(
     None
 }
 
-/// Every data source's bytes (frame, reassembled, decrypted) against `tshark -x`.
+/// Every data source's name and bytes (frame, reassembled, decrypted) against `tshark -x`.
 fn check_bytes(
     ctx: &Ctx,
     engine: &Engine,
@@ -1840,14 +2327,14 @@ fn check_bytes(
     }
     for (frame, theirs) in frames.iter().zip(&theirs) {
         out.bytes += 1;
-        let ours: Vec<Vec<u8>> = engine
+        let ours: Vec<(String, Vec<u8>)> = engine
             .bytes(frame - 1, Some(0), TIMEOUT)?
             .sources
             .into_iter()
-            .map(|s| s.data)
-            .filter(|d| !d.is_empty())
+            .map(|s| (s.name, s.data))
+            .filter(|(_, d)| !d.is_empty())
             .collect();
-        let theirs: Vec<&Vec<u8>> = theirs.iter().filter(|d| !d.is_empty()).collect();
+        let theirs: Vec<_> = theirs.iter().filter(|(_, d)| !d.is_empty()).collect();
         if ours.len() != theirs.len() {
             return Ok(Some(format!(
                 "frame {frame}: {} data sources, tshark {}",
@@ -1855,9 +2342,21 @@ fn check_bytes(
                 theirs.len()
             )));
         }
-        for (k, (a, b)) in ours.iter().zip(theirs).enumerate() {
+        for (k, ((name, a), (header, b))) in ours.iter().zip(theirs).enumerate() {
+            // tshark names them only where there are several.
+            if !header.is_empty()
+                && *header
+                    != format!(
+                        "{name} ({} byte{}):",
+                        a.len(),
+                        if a.len() == 1 { "" } else { "s" }
+                    )
+            {
+                return Ok(Some(format!(
+                    "frame {frame} source {k}: named `{name}`, tshark `{header}`"
+                )));
+            }
             if a != b {
-                let b: &Vec<u8> = b;
                 let at = a
                     .iter()
                     .zip(b)
@@ -1874,10 +2373,10 @@ fn check_bytes(
     Ok(None)
 }
 
-/// Splits `tshark -x` output into packets, each a list of data sources' bytes.
-fn parse_hex_dumps(text: &str) -> Vec<Vec<Vec<u8>>> {
+/// Splits `tshark -x` output into packets, each a list of data sources' headers and bytes.
+fn parse_hex_dumps(text: &str) -> Vec<Vec<(String, Vec<u8>)>> {
     let mut packets = Vec::new();
-    let mut cur: Vec<Vec<u8>> = Vec::new();
+    let mut cur: Vec<(String, Vec<u8>)> = Vec::new();
     let mut open = false; // a source is being filled
     for line in text.lines() {
         // Each packet's dump ends with one blank line; a packet with no bytes is only that.
@@ -1890,20 +2389,20 @@ fn parse_hex_dumps(text: &str) -> Vec<Vec<Vec<u8>>> {
         let is_hex = off_len >= 4 && line[..off_len].bytes().all(|c| c.is_ascii_hexdigit());
         if !is_hex {
             // "Reassembled TCP (42 bytes):" starts a new source.
-            cur.push(Vec::new());
+            cur.push((line.to_string(), Vec::new()));
             open = true;
             continue;
         }
         if !open
             || u64::from_str_radix(&line[..off_len], 16) == Ok(0)
-                && cur.last().is_some_and(|c| !c.is_empty())
+                && cur.last().is_some_and(|c| !c.1.is_empty())
         {
-            cur.push(Vec::new());
+            cur.push(Default::default());
             open = true;
         }
         let hex = line.get(off_len + 2..).unwrap_or("");
         let hex = &hex[..hex.len().min(16 * 3 - 1)];
-        let src = cur.last_mut().unwrap();
+        let src = &mut cur.last_mut().unwrap().1;
         for tok in hex.split(' ').filter(|t| t.len() == 2) {
             if let Ok(b) = u8::from_str_radix(tok, 16) {
                 src.push(b);
@@ -2307,10 +2806,13 @@ fn our_tree(
     depth: usize,
     out: &mut Flat,
 ) -> io::Result<()> {
-    tree_at(engine, frame0, 0, parent, parent_start, depth, out)
+    let nodes = &mut Vec::new();
+    tree_at(engine, frame0, 0, parent, parent_start, depth, out, nodes)
 }
 
-/// The same for a packet Pass 1 may not have reached, `at` its offset in the file.
+/// The same for a packet Pass 1 may not have reached, `at` its offset in the file, with the
+/// nodes as the worker sent them.
+#[allow(clippy::too_many_arguments)]
 fn tree_at(
     engine: &Engine,
     frame0: u64,
@@ -2319,9 +2821,11 @@ fn tree_at(
     parent_start: Option<u32>,
     depth: usize,
     out: &mut Flat,
+    nodes: &mut Vec<Node>,
 ) -> io::Result<()> {
     let t = engine.tree(frame0, Some(at), parent, TIMEOUT)?;
     for n in t.nodes {
+        nodes.push(n.clone());
         let label = if n.generated {
             n.label
                 .strip_prefix('[')
@@ -2343,19 +2847,79 @@ fn tree_at(
         };
         out.push((depth, abbrev, label, pos, n.len));
         if n.has_children {
-            tree_at(engine, frame0, at, n.id, Some(n.start), depth + 1, out)?;
+            tree_at(
+                engine,
+                frame0,
+                at,
+                n.id,
+                Some(n.start),
+                depth + 1,
+                out,
+                nodes,
+            )?;
         }
     }
     Ok(())
 }
 
+/// What PDML says about an item besides [`Flat`].
+#[derive(Clone, Debug, Default)]
+struct More {
+    /// Its bytes in its data source; empty for none.
+    bytes: Vec<u8>,
+    /// Its value as a filter shows it.
+    show: String,
+    /// The highest of the expert items in it.
+    severity: u8,
+}
+
+fn parse_pdml(xml: &str) -> io::Result<Vec<Flat>> {
+    Ok(parse_pdml_full(xml)?.into_iter().map(|p| p.0).collect())
+}
+
+/// Every named item of each packet in tree order, and whether it is hidden.
+fn pdml_hidden(xml: &str) -> io::Result<Vec<Vec<(String, bool)>>> {
+    let mut r = quick_xml::Reader::from_str(xml);
+    let mut out: Vec<Vec<(String, bool)>> = Vec::new();
+    // tshark's own summary of the packet, before its tree.
+    let mut geninfo = false;
+    loop {
+        match r.read_event().map_err(io::Error::other)? {
+            Event::Start(e) | Event::Empty(e) => match e.name().as_ref() {
+                b"packet" => out.push(Vec::new()),
+                b"proto" | b"field" => {
+                    let attr = |k: &str| {
+                        let a = e.try_get_attribute(k).ok().flatten();
+                        a.and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+                            .unwrap_or_default()
+                    };
+                    let name = attr("name");
+                    geninfo |= name == "geninfo";
+                    if !name.is_empty()
+                        && name != "fake-field-wrapper"
+                        && !geninfo
+                        && let Some(p) = out.last_mut()
+                    {
+                        p.push((name, attr("hide") == "yes"));
+                    }
+                }
+                _ => {}
+            },
+            Event::End(e) if e.name().as_ref() == b"proto" => geninfo = false,
+            Event::Eof => return Ok(out),
+            _ => {}
+        }
+    }
+}
+
 /// One flattened tree per `<packet>`, without `geninfo` and hidden fields. PDML wraps a
 /// top-level item that isn't a protocol in a nameless `fake-field-wrapper`; that wrapper
 /// is not part of the tree and is dropped.
-fn parse_pdml(xml: &str) -> io::Result<Vec<Flat>> {
+fn parse_pdml_full(xml: &str) -> io::Result<Vec<(Flat, Vec<More>)>> {
     let mut r = quick_xml::Reader::from_str(xml);
     let mut packets = Vec::new();
     let mut cur: Flat = Vec::new();
+    let mut more: Vec<More> = Vec::new();
     // Per open element: does it count as a tree level?
     let mut open: Vec<bool> = Vec::new();
     // Depth at which a skipped (geninfo/hidden) subtree started.
@@ -2377,6 +2941,7 @@ fn parse_pdml(xml: &str) -> io::Result<Vec<Flat>> {
                 match e.name().as_ref() {
                     b"packet" => {
                         cur = Vec::new();
+                        more = Vec::new();
                         open.clear();
                         skip_from = None;
                     }
@@ -2395,6 +2960,34 @@ fn parse_pdml(xml: &str) -> io::Result<Vec<Flat>> {
                                     showname
                                 };
                                 let num = |k| attr(e, k).parse().unwrap_or(0);
+                                // A bit field's `value` is the number, not its bytes.
+                                let raw = match attr(e, "unmaskedvalue") {
+                                    v if v.is_empty() => attr(e, "value"),
+                                    v => v,
+                                };
+                                let show = attr(e, "show");
+                                let severity: u32 = match name.as_str() {
+                                    "_ws.expert.severity" => show.parse().unwrap_or(0),
+                                    _ => 0,
+                                };
+                                let severity = (severity >> 20) as u8;
+                                // It is said of the items it is in.
+                                let mut d = depth;
+                                for (n, m) in cur.iter().zip(&mut more).rev() {
+                                    if severity > 0 && n.0 < d {
+                                        d = n.0;
+                                        // The expert item itself doesn't carry it.
+                                        if n.1 == "_ws.expert" {
+                                            continue;
+                                        }
+                                        m.severity = m.severity.max(severity);
+                                    }
+                                }
+                                more.push(More {
+                                    bytes: unhex(&raw),
+                                    show,
+                                    severity: 0,
+                                });
                                 cur.push((depth, name, label, num("pos"), num("size")));
                             }
                         }
@@ -2408,7 +3001,7 @@ fn parse_pdml(xml: &str) -> io::Result<Vec<Flat>> {
                 }
             }
             Event::End(ref e) => match e.name().as_ref() {
-                b"packet" => packets.push(std::mem::take(&mut cur)),
+                b"packet" => packets.push((std::mem::take(&mut cur), std::mem::take(&mut more))),
                 b"proto" | b"field" if open.pop() == Some(true) => {
                     let depth = open.iter().filter(|l| **l).count();
                     if skip_from == Some(depth) {
@@ -2422,6 +3015,15 @@ fn parse_pdml(xml: &str) -> io::Result<Vec<Flat>> {
         }
     }
     Ok(packets)
+}
+
+/// The bytes PDML prints in hexadecimal; none for a remark in their place.
+fn unhex(s: &str) -> Vec<u8> {
+    let digits = s.bytes().all(|c| c.is_ascii_hexdigit()) && s.len().is_multiple_of(2);
+    let bytes = (0..if digits { s.len() } else { 0 }).step_by(2);
+    bytes
+        .filter_map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
 
 /// What PDML can't express the same way:

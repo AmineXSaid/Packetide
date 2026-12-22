@@ -1,0 +1,3 @@
+# A few names, so that resolving them does something.
+10.0.0.1	oracle-client
+10.0.0.2	oracle-server

@@ -805,6 +805,8 @@ static void put_u32_at(buf_t *b, size_t pos, uint32_t v)
 	for (int i = 0; i < 4; i++) b->data[pos + i] = (uint8_t)(v >> (8 * i));
 }
 
+typedef struct { const char *name; char *text; dfilter_t *df; bool works; } conv_filter_t;
+
 static void serve_about(const request_t *r)
 {
 	char *e = sel_load(r->frame, r->file_off);
@@ -821,13 +823,36 @@ static void serve_about(const request_t *r)
 	put_u32(b, 0);
 	uint32_t n = sel.edt->tree ? put_related(b, (const proto_node *)sel.edt->tree) : 0;
 	put_u32_at(b, n_pos, n);
+	/* Filters for its conversations. Wireshark's own don't all work on every packet (Ethernet's
+	 * in a Linux cooked capture): only those that find this one are offered. */
+	GPtrArray *convs = g_ptr_array_new();
+	for (GList *l = packet_conv_filter_list; l != NULL; l = l->next) {
+		const conversation_filter_t *f = l->data;
+		if (!f->is_filter_valid(&sel.edt->pi, f->user_data)) continue;
+		char *s = f->build_filter_string(&sel.edt->pi, f->user_data);
+		if (s == NULL) continue;
+		conv_filter_t *cv = g_new0(conv_filter_t, 1);
+		cv->name = f->display_name;
+		cv->text = s;
+		df_error_t *df_err = NULL;
+		if (!dfilter_compile(s, &cv->df, &df_err)) df_error_free(&df_err);
+		g_ptr_array_add(convs, cv);
+	}
 	/* Columns need a dissection of their own: the tree's has none. */
 	frame_data *fd = g_peek ? &g_peek_fd : frame_data_sequence_find(cf.provider.frames, r->frame);
 	breadcrumb(2, r->frame);
 	want_afresh(WANTS_ROWS);
 	/* With a tree, as the rows are: a few columns read differently without one. */
 	epan_dissect_t *edt = epan_dissect_new(cf.epan, true, false);
+	for (unsigned i = 0; i < convs->len; i++) {
+		conv_filter_t *cv = g_ptr_array_index(convs, i);
+		if (cv->df) epan_dissect_prime_with_dfilter(edt, cv->df);
+	}
 	epan_dissect_run(edt, cf.cd_t, &sel.rec, fd, &cf.cinfo);
+	for (unsigned i = 0; i < convs->len; i++) {
+		conv_filter_t *cv = g_ptr_array_index(convs, i);
+		cv->works = cv->df && dfilter_apply_edt(cv->df, edt);
+	}
 	col_fill_in(&edt->pi, true, true);
 	breadcrumb(0, 0);
 	put_col_filter(b, col_src);
@@ -838,16 +863,18 @@ static void serve_about(const request_t *r)
 	n_pos = b->len;
 	put_u32(b, 0);
 	n = 0;
-	for (GList *l = packet_conv_filter_list; l != NULL; l = l->next) {
-		const conversation_filter_t *f = l->data;
-		if (!f->is_filter_valid(&sel.edt->pi, f->user_data)) continue;
-		char *s = f->build_filter_string(&sel.edt->pi, f->user_data);
-		if (s == NULL) continue;
-		put_str(b, f->display_name);
-		put_str(b, s);
-		g_free(s);
-		n++;
+	for (unsigned i = 0; i < convs->len; i++) {
+		conv_filter_t *cv = g_ptr_array_index(convs, i);
+		if (cv->works) {
+			put_str(b, cv->name);
+			put_str(b, cv->text);
+			n++;
+		}
+		dfilter_free(cv->df);
+		g_free(cv->text);
+		g_free(cv);
 	}
+	g_ptr_array_free(convs, true);
 	put_u32_at(b, n_pos, n);
 	n_pos = b->len;
 	put_u32(b, 0);
@@ -1087,6 +1114,8 @@ static void serve_fields(const request_t *r)
 	size_t n_pos = b->len;
 	put_u32(b, 0);
 	uint32_t n = 0;
+	/* Large protocols register their fields when first needed. */
+	proto_initialize_all_prefixes();
 	void *pc = NULL;
 	for (int i = proto_get_first_protocol(&pc); i != -1; i = proto_get_next_protocol(&pc)) {
 		if (!proto_is_protocol_enabled(find_protocol_by_id(i))) continue;

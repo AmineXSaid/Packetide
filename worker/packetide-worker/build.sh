@@ -24,6 +24,8 @@
 # Windows builds use Wireshark's own Windows toolchain and are not covered by this script.
 
 set -euo pipefail
+# Messages of tar are read below.
+export LC_ALL=C
 
 WS_VERSION=5.0.1
 WS_SHA256=5be0b0432a0d9db9a178d71ac3f58b7fc6b53471bfcbdd18be93d4caf79aa251
@@ -133,6 +135,17 @@ cmake_args=(
 )
 echo "==> configuring"
 cmake "${cmake_args[@]}" >"$work/cmake.log" 2>&1 || { tail -30 "$work/cmake.log" >&2; exit 1; }
+
+# Wireshark builds without these when they aren't there, and then doesn't decrypt or decompress.
+missing=""
+for have in GNUTLS:HAVE_LIBGNUTLS zlib:'HAVE_ZLIB(NG)?' nghttp2:HAVE_NGHTTP2 brotli:HAVE_BROTLI \
+	zstd:HAVE_ZSTD lz4:HAVE_LZ4; do
+	grep -qE "^#define ${have#*:}( |\$)" "$build/config.h" || missing="$missing ${have%%:*}"
+done
+if [ -n "$missing" ]; then
+	echo "build.sh: development files not found for:$missing (see the list at the top of this script)" >&2
+	exit 1
+fi
 
 echo "==> building packetide-worker with $jobs jobs (log: $work/ninja.log)"
 # packetide-worker-test is the same worker with test hooks, for the test suite only (never

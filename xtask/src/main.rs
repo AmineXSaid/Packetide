@@ -16,6 +16,7 @@ options:
   --worker PATH   packetide-worker      (default: $PACKETIDE_WORKER)
   --tshark PATH   tshark of the same build (default: $PACKETIDE_TSHARK, else next to the worker)
   --only TEXT     only files whose name contains TEXT
+  --profile DIR   add the files of this Wireshark profile (xtask/oracle-profile is one)
   --jobs N        files checked at once (default: number of CPUs)
   --report PATH   markdown report       (default: target/oracle/report.md)
   --no-tree       skip tree comparison
@@ -41,6 +42,7 @@ fn main() -> ExitCode {
                     "--corpus" => val(&mut i).map(|v| o.corpus = Some(PathBuf::from(v))),
                     "--worker" => val(&mut i).map(|v| o.worker = Some(PathBuf::from(v))),
                     "--tshark" => val(&mut i).map(|v| o.tshark = Some(PathBuf::from(v))),
+                    "--profile" => val(&mut i).map(|v| o.profile = Some(PathBuf::from(v))),
                     "--only" => val(&mut i).map(|v| o.only = Some(v)),
                     "--report" => val(&mut i).map(|v| o.report = Some(PathBuf::from(v))),
                     "--jobs" => val(&mut i)

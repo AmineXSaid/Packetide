@@ -364,78 +364,82 @@ impl Shell {
                     .on_click(cx.listener(|this, _, window, cx| this.apply_filter(window, cx))),
             );
 
-        let popover = self.ac.as_ref().map(|ac| {
-            let has_worker = self.wfields.is_some();
-            let rows = ac
-                .items
-                .iter()
-                .enumerate()
-                .map(|(i, (name, desc, runnable))| {
-                    h_flex()
-                        .id(("ac", i))
-                        .h(px(set.menu_item_h()))
-                        .px_2()
-                        .gap_4()
-                        .rounded(px(theme::tide::radius::SM))
-                        .hover(|d| d.bg(p.hover))
-                        .when(Some(i) == ac.sel, |d| d.bg(p.hover))
-                        .child(
-                            div()
-                                .flex_none()
-                                .font(theme::data_font())
-                                .text_size(px(theme::tide::font::DATA_DEFAULT))
-                                .child(name.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(LABEL)
-                                .text_color(p.secondary)
-                                .child(desc.clone()),
-                        )
-                        .when(!*runnable && !has_worker, |d| {
-                            d.child(
+        let popover = self
+            .ac
+            .as_ref()
+            .filter(|ac| !ac.items.is_empty())
+            .map(|ac| {
+                let has_worker = self.wfields.is_some();
+                let rows = ac
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (name, desc, runnable))| {
+                        h_flex()
+                            .id(("ac", i))
+                            .h(px(set.menu_item_h()))
+                            .px_2()
+                            .gap_4()
+                            .rounded(px(theme::tide::radius::SM))
+                            .hover(|d| d.bg(p.hover))
+                            .when(Some(i) == ac.sel, |d| d.bg(p.hover))
+                            .child(
                                 div()
                                     .flex_none()
-                                    .text_size(LABEL)
-                                    .text_color(p.accent_text)
-                                    .child("Needs worker"),
+                                    .font(theme::data_font())
+                                    .text_size(px(theme::tide::font::DATA_DEFAULT))
+                                    .child(name.clone()),
                             )
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                if let Some(a) = &mut this.ac {
-                                    a.sel = Some(i);
-                                }
-                                this.accept_completion(window, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                });
-            deferred(
-                div()
-                    .absolute()
-                    .occlude()
-                    .top(px(6.0 + set.filter_h() + 2.0))
-                    .left(px(CARET_FALLBACK_X - 12.0))
-                    .w(px(560.0))
-                    .p_1()
-                    .rounded(px(theme::tide::radius::MD))
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.raised)
-                    .children(rows)
-                    .with_animation(
-                        ("ac", ac.gen_),
-                        motion::animation(Motion::Quick, cx),
-                        |d, t| d.opacity(t),
-                    ),
-            )
-            .with_priority(1)
-        });
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(LABEL)
+                                    .text_color(p.secondary)
+                                    .child(desc.clone()),
+                            )
+                            .when(!*runnable && !has_worker, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(LABEL)
+                                        .text_color(p.accent_text)
+                                        .child("Needs worker"),
+                                )
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    if let Some(a) = &mut this.ac {
+                                        a.sel = Some(i);
+                                    }
+                                    this.accept_completion(window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                    });
+                deferred(
+                    div()
+                        .absolute()
+                        .occlude()
+                        .top(px(6.0 + set.filter_h() + 2.0))
+                        .left(px(CARET_FALLBACK_X - 12.0))
+                        .w(px(560.0))
+                        .p_1()
+                        .rounded(px(theme::tide::radius::MD))
+                        .border_1()
+                        .border_color(p.border)
+                        .bg(p.raised)
+                        .children(rows)
+                        .with_animation(
+                            ("ac", ac.gen_),
+                            motion::animation(Motion::Quick, cx),
+                            |d, t| d.opacity(t),
+                        ),
+                )
+                .with_priority(1)
+            });
 
         let note = self.filter_note(&text).map(|n| {
             let color = match n.kind {
@@ -488,13 +492,16 @@ impl Shell {
                     .relative()
                     .px_2()
                     .py(px(6.0))
-                    .when_some(self.ac.as_ref(), |d, ac| {
-                        d.key_context(if ac.sel.is_some() {
-                            "FilterMenu FilterPick"
-                        } else {
-                            "FilterMenu"
-                        })
-                    })
+                    .when_some(
+                        self.ac.as_ref().filter(|ac| !ac.items.is_empty()),
+                        |d, ac| {
+                            d.key_context(if ac.sel.is_some() {
+                                "FilterMenu FilterPick"
+                            } else {
+                                "FilterMenu"
+                            })
+                        },
+                    )
                     .on_action(cx.listener(|this, _: &AcceptSuggestion, window, cx| {
                         this.accept_completion(window, cx)
                     }))

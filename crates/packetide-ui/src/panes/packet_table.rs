@@ -232,6 +232,16 @@ impl TableState {
         }
     }
 
+    /// The middle of the `n`th row on screen, once painted.
+    #[cfg(test)]
+    pub fn row_center(&self, n: u32) -> Point<Pixels> {
+        let b = self.bounds.expect("painted");
+        point(
+            b.origin.x + px(200.0),
+            b.origin.y + px(HEADER_H + (n as f32 + 0.5) * self.row_h() as f32),
+        )
+    }
+
     pub fn row_count(&self) -> u64 {
         match (&self.rows, &self.capture) {
             (Some(r), _) => r.len() as u64,

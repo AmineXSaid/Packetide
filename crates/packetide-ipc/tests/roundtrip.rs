@@ -33,6 +33,13 @@ fn every_request_and_message_round_trips() {
             first: 9,
             count: 64,
         },
+        Request::FieldAt {
+            req: 7,
+            frame: 9,
+            file_off: 1 << 40,
+            source: 1,
+            offset: 53,
+        },
         Request::Quit,
     ];
     let mut wire = Vec::new();

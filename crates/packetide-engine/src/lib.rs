@@ -262,7 +262,7 @@ impl Engine {
                     // Another window may tidy the folder away at any point: then it isn't
                     // the one others would find.
                     Ok(Some(l)) => break dir.join("lock").exists().then_some(l),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => break None,
+                    Err(e) if removed_meanwhile(&e) => break None,
                     Err(e) => return Err(e),
                     Ok(None) if t.elapsed() < Duration::from_millis(100) => {
                         std::thread::sleep(Duration::from_millis(10))
@@ -1736,9 +1736,20 @@ fn lock_session(dir: &Path) -> io::Result<Option<std::fs::File>> {
     }
 }
 
+/// Another window removed the folder while we were making it or a file in it: it is missing,
+/// or was there a moment ago and isn't a folder now. Windows says "access denied" (5) or
+/// "delete pending" (303) until its last handle is closed.
+fn removed_meanwhile(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+    ) || cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 303))
+}
+
 /// A session folder of our own. Another window opening the same file may take the number we
 /// picked, or tidy the folder away before it is locked: then the next one.
 fn new_session(root: &Path) -> io::Result<(u64, PathBuf, std::fs::File)> {
+    let mut why = io::Error::other("no cache folder is free");
     for _ in 0..100 {
         let n = next_session(root);
         let dir = session_dir(root, n);
@@ -1746,11 +1757,11 @@ fn new_session(root: &Path) -> io::Result<(u64, PathBuf, std::fs::File)> {
             // Still the file in the folder, not one that was removed under us.
             Ok(Some(l)) if dir.join("lock").exists() => return Ok((n, dir, l)),
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if removed_meanwhile(&e) => why = e,
             Err(e) => return Err(e),
         }
     }
-    Err(io::Error::other("no cache folder is free"))
+    Err(why)
 }
 
 /// A session number no folder uses yet.

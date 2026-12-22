@@ -2,8 +2,11 @@
 mod common;
 use common::*;
 use packetide_engine::*;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
 
 /// A stand-in for the worker that writes `out` and then stays.
 #[cfg(unix)]
@@ -77,6 +80,28 @@ fn many_windows_can_open_one_new_file_at_once() {
         });
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+/// A window that opens a file while others close it: the last one out tidies the session
+/// folders away, which must not catch the one coming in.
+#[test]
+fn windows_can_open_a_file_while_others_close_it() {
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let cap = corpus.join("http-ooo.pcap");
+    let dir = tmp("comings");
+    std::thread::scope(|s| {
+        for _ in 0..8 {
+            s.spawn(|| {
+                for _ in 0..60 {
+                    let c = EngineConfig::new(worker.clone(), cap.clone(), dir.clone());
+                    drop(Engine::start(c, || {}).unwrap());
+                }
+            });
+        }
+    });
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(target_os = "linux")]

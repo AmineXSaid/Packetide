@@ -4,6 +4,8 @@
 mod analyzer;
 mod context;
 mod menus;
+#[cfg(test)]
+mod smoke;
 mod welcome;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1280,7 +1282,8 @@ impl Shell {
         self.check_with_engine(text, cx);
         self.ensure_fields(cx);
         let items = self.completions(text, cx);
-        self.ac = if items.is_empty() {
+        // Empty while the field list is on its way: it is filled then, if still wanted.
+        self.ac = if items.is_empty() && (self.wfields.is_some() || self._wfields_task.is_none()) {
             None
         } else {
             let gen_ = match &self.ac {
@@ -1341,6 +1344,7 @@ impl Shell {
                 let Ok(f) = r else {
                     // To be asked again when more is typed.
                     this._wfields_task = None;
+                    this.ac.take_if(|ac| ac.items.is_empty());
                     return;
                 };
                 this.wfields = Some(f);
@@ -1366,15 +1370,19 @@ impl Shell {
         let word = &text[at.start..cursor];
         let local = |n: &str| filter::FIELDS.iter().any(|(f, _, run)| *run && *f == n);
         if let Some(all) = &self.wfields {
-            let start = all.partition_point(|f| f.abbrev.as_str() < word);
-            let mut hits: Vec<&packetide_engine::Field> = all[start..]
+            // In any case: some names have capitals ("diameter.Origin-Host").
+            let typed = |n: &str| {
+                n.get(..word.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(word))
+            };
+            let mut hits: Vec<&packetide_engine::Field> = all
                 .iter()
-                .take_while(|f| f.abbrev.starts_with(word))
-                .filter(|f| f.abbrev != word)
+                .filter(|f| typed(&f.abbrev) && f.abbrev != word)
                 .take(400)
                 .collect();
-            // Shallow names first: "tcp.port" before "tcp.analysis.ack_rtt".
-            hits.sort_by_key(|f| f.abbrev.matches('.').count());
+            // Those written as typed first, then shallow names: "tcp.port" before
+            // "tcp.analysis.ack_rtt".
+            hits.sort_by_key(|f| (!f.abbrev.starts_with(word), f.abbrev.matches('.').count()));
             return hits
                 .into_iter()
                 .take(8)
@@ -1423,7 +1431,7 @@ impl Shell {
 
     fn on_filter_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let key = ev.keystroke.key.as_str();
-        if let Some(ac) = &mut self.ac {
+        if let Some(ac) = self.ac.as_mut().filter(|ac| !ac.items.is_empty()) {
             match key {
                 "down" => ac.sel = Some(ac.sel.map_or(0, |i| (i + 1) % ac.items.len())),
                 "up" => {
@@ -1438,6 +1446,7 @@ impl Shell {
             return;
         }
         if key == "escape" {
+            self.ac = None;
             cx.stop_propagation();
             self.cancel_filter(cx);
         }
