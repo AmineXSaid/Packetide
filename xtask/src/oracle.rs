@@ -1041,12 +1041,17 @@ fn check_previews(
         let mut mine = Vec::new();
         let at = entry.block_offset();
         if let Err(e) = tree_at(&engine, frame - 1, at, 0, None, 0, &mut mine) {
-            failures.push(format!("frame {frame}: {e}"));
+            // The file describes the packet's interface further in: no preview, and it says so.
+            if e.kind() != io::ErrorKind::WouldBlock {
+                failures.push(format!("frame {frame}: {e}"));
+            }
             continue;
         }
         let layers = |t: &mut Flat| {
-            let end = t.iter().skip(1).position(|n| n.0 == 0);
-            t.drain(..end.map_or(t.len(), |e| e + 1));
+            // A packet comment can come before the frame layer.
+            let frame = t.iter().position(|n| n.1 == "frame").unwrap_or(0);
+            let end = t.iter().skip(frame + 1).position(|n| n.0 == 0);
+            t.drain(frame..end.map_or(t.len(), |e| frame + 1 + e));
             mask(t, true);
         };
         layers(&mut mine);
@@ -1367,7 +1372,7 @@ fn same_read_error(ours: Option<&str>, theirs: Option<&str>) -> bool {
             };
             let reason = b
                 .split_once(" (")
-                .map(|(_, d)| d.trim_end().trim_end_matches(')'));
+                .and_then(|(_, d)| d.trim_end().strip_suffix(')'));
             match reason {
                 Some(reason) => a.ends_with(reason),
                 None => {

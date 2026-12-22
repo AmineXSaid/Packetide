@@ -361,6 +361,26 @@ impl Shell {
         self.set_menu(open, window, cx);
     }
 
+    /// Alt and a menu's letter opens it: Wireshark's letters, in the order of the titles.
+    pub(super) fn on_menu_letter(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const LETTERS: &str = "fevgcasywth";
+        self.alt_alone = false;
+        let key = &ev.keystroke;
+        if key.modifiers == Modifiers::alt()
+            && key.key.len() == 1
+            && let Some(i) = LETTERS.find(key.key.as_str())
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            self.set_menu(Some(i), window, cx);
+        }
+    }
+
     /// Notices Alt pressed and let go with nothing in between.
     pub(super) fn on_modifiers(
         &mut self,

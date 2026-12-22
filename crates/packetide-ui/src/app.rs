@@ -793,7 +793,10 @@ impl Shell {
                         self.keep_live_recent();
                         self.say(
                             NoteKind::Error,
-                            format!("Stopped early: {msg}. The packets read so far are shown."),
+                            format!(
+                                "Stopped early: {}. The packets read so far are shown.",
+                                msg.trim_end_matches('.')
+                            ),
                         );
                     }
                 }
@@ -2241,7 +2244,7 @@ impl Render for Shell {
                 cx.listener(|this, _: &MenuBar, window, cx| this.toggle_menu_bar(window, cx)),
             )
             .on_modifiers_changed(cx.listener(Self::on_modifiers))
-            .capture_key_down(cx.listener(|this, _, _, _| this.alt_alone = false))
+            .capture_key_down(cx.listener(Self::on_menu_letter))
             .capture_any_mouse_down(cx.listener(|this, _, _, _| this.alt_alone = false))
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
                 if this.screen == Screen::Analyzer {

@@ -293,6 +293,14 @@ impl IndexSlots {
         progress.frames.store(result.frames, Ordering::Release);
     }
 
+    /// The file is no capture after all: no row of it may stay.
+    fn empty(&self) {
+        let mut t = self.shared.table.lock().unwrap();
+        t.epoch += 1;
+        t.blocks.clear();
+        self.shared.progress.frames.store(0, Ordering::Release);
+    }
+
     /// Waits for the dissection to have read the whole file, and compares: a damaged file can
     /// have fewer packets for libwiretap than Pass 0 found, or none. Then the list is made
     /// again from what libwiretap finds. Returns what became of the capture if it changed.
@@ -326,11 +334,7 @@ impl IndexSlots {
             }
             // libwiretap doesn't take it for a capture.
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData && found.is_err() => {
-                let mut t = self.shared.table.lock().unwrap();
-                t.epoch += 1;
-                t.blocks.clear();
-                progress.frames.store(0, Ordering::Release);
-                drop(t);
+                self.empty();
                 Some(OpenState::Failed(e.to_string()))
             }
             // Better the list there is than none.
@@ -411,7 +415,13 @@ impl Capture {
                             let _ = e;
                             OpenState::Cancelled
                         }
-                        Err(e) => OpenState::Failed(e.to_string()),
+                        Err(e) => {
+                            // What Pass 0 had found, before the worker refused the file.
+                            if e.kind() == std::io::ErrorKind::InvalidData {
+                                slots.empty();
+                            }
+                            OpenState::Failed(e.to_string())
+                        }
                     };
                     let ready = matches!(next, OpenState::Ready { .. });
                     *state.lock().unwrap() = next;
