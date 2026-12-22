@@ -6,6 +6,7 @@
 //! * Trees, packet bytes and display filters are compared with `tshark -2`: the app shows
 //!   them once the whole file has been seen, as Wireshark's GUI does. One filter is
 //!   applied while Pass 1 is still running, as a user can.
+//! * Row colors are compared for every frame with the rule `tshark -2 --color` matches.
 //! * A Pass 1 that stops early must match a tshark error.
 //! * Captures with keys in Wireshark's test suite are dissected with those keys.
 //! * A synthetic capture of 10,005 frames (several Pass 1 slices, sampled trees) is added.
@@ -22,7 +23,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use packetide_engine::{Engine, EngineConfig, FilterCheck, FilterEvent, Pass1State};
+use packetide_engine::{Engine, EngineConfig, FilterCheck, FilterEvent, Pass1State, RowColor};
 use quick_xml::events::{BytesStart, Event};
 
 /// Display filters run on every file. They cover the M0 pruner's soundness cases (negation,
@@ -172,6 +173,9 @@ impl Default for Options {
     }
 }
 
+/// tshark's coloring rules: name -> (foreground, background), 8 bits a channel.
+type Rules = BTreeMap<String, ([u8; 3], [u8; 3])>;
+
 struct Ctx {
     worker: PathBuf,
     tshark: PathBuf,
@@ -179,10 +183,13 @@ struct Ctx {
     keys: PathBuf,
     tree: bool,
     filters: bool,
+    rules: Rules,
 }
 
 #[derive(Default)]
 struct Outcome {
+    /// Frames whose row color was compared.
+    colors: usize,
     /// Not a capture tshark can read: not counted.
     skipped: Option<String>,
     frames: u64,
@@ -287,7 +294,9 @@ pub fn run(o: Options) -> io::Result<bool> {
         .into_iter()
         .partition(|p| exclusions.contains_key(&name(p)));
 
+    let rules = coloring_rules(&tshark)?;
     let ctx = Arc::new(Ctx {
+        rules,
         worker,
         tshark,
         keys: corpus.parent().unwrap_or(&corpus).join("keys"),
@@ -358,6 +367,7 @@ pub fn run(o: Options) -> io::Result<bool> {
     let filters: usize = checked.iter().map(|(_, o)| o.filters).sum();
     let nonempty: usize = checked.iter().map(|(_, o)| o.filters_nonempty).sum();
     let bytes: usize = checked.iter().map(|(_, o)| o.bytes).sum();
+    let colors: usize = checked.iter().map(|(_, o)| o.colors).sum();
     let timing = checked.iter().filter(|(_, o)| o.timing).count();
     let (derived_runs, derived_hit) = checked
         .iter()
@@ -390,7 +400,7 @@ pub fn run(o: Options) -> io::Result<bool> {
         r,
         "Coverage: {nonempty} of {filters} filter runs matched at least one frame in tshark \
          ({derived_hit} of the {derived_runs} made from each file's own field values); \
-         bytes compared for {bytes} frames; No./Time/Length for {timing} files (the formats \
+         bytes compared for {bytes} frames; row colors for {colors} frames; No./Time/Length for {timing} files (the formats \
          Pass 0 reads); {keyed} files dissected with keys.\n"
     );
     if !failed.is_empty() {
@@ -793,6 +803,9 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             out.failures.push(("default view tree".into(), d));
         }
     }
+    if let Some(d) = check_colors(ctx, &engine, &prefs, &path, &mut out.colors)? {
+        out.failures.push(("row colors".into(), d));
+    }
     // Trees once more, after every filter pass: a difference now is the dissector keeping
     // state across visits, which Wireshark's GUI shows too. Reported, not failed.
     if ctx.tree && !tree_seen.is_empty() {
@@ -863,6 +876,96 @@ fn diff_cols(ours: &[[String; 4]], theirs: &[[String; 4]]) -> Option<String> {
         ));
     }
     (diffs > 0).then(|| format!("{diffs} cells differ; first: {first}"))
+}
+
+/// The rules in the global `coloring_rules.jsonc` tshark reads.
+fn coloring_rules(tshark: &Path) -> io::Result<Rules> {
+    let out = Command::new(tshark).args(["-G", "folders"]).output()?;
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let dir = text
+        .lines()
+        .find_map(|l| l.strip_prefix("Global configuration:"))
+        .ok_or_else(|| io::Error::other("tshark -G folders names no global configuration"))?;
+    let text = std::fs::read_to_string(Path::new(dir.trim()).join("coloring_rules.jsonc"))?;
+    let json: String = text
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .collect();
+    let list: Vec<BTreeMap<String, serde_json::Value>> =
+        serde_json::from_str(&json).map_err(io::Error::other)?;
+    let rgb = |v: &serde_json::Value| {
+        let n = u32::from_str_radix(v.as_str()?.strip_prefix('#')?, 16).ok()?;
+        Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
+    };
+    let mut rules = BTreeMap::new();
+    for (name, r) in list.into_iter().flatten() {
+        let (Some(fg), Some(bg)) = (rgb(&r["foreground"]), rgb(&r["background"])) else {
+            return Err(io::Error::other(format!("coloring rule {name}: no colors")));
+        };
+        rules.insert(name, (fg, bg));
+    }
+    Ok(rules)
+}
+
+/// Every row's final color against the rule tshark's second pass matches.
+fn check_colors(
+    ctx: &Ctx,
+    engine: &Engine,
+    prefs: &[String],
+    path: &str,
+    compared: &mut usize,
+) -> io::Result<Option<String>> {
+    let (_, text, _) = tshark(
+        ctx,
+        prefs,
+        &[
+            "-2",
+            "-R",
+            FIRST_PASS_TREE,
+            "--color",
+            "-r",
+            path,
+            "-T",
+            "fields",
+            "-e",
+            "frame.coloring_rule.name",
+        ],
+    )?;
+    let theirs: Vec<&str> = text.lines().collect();
+    let mut ours = Vec::new();
+    while (ours.len() as u64) < engine.rows() {
+        match engine.colors(ours.len() as u64, 4096, TIMEOUT)? {
+            Some(c) if !c.is_empty() => ours.extend(c),
+            _ => break,
+        }
+    }
+    if ours.len() != theirs.len() {
+        return Ok(Some(format!(
+            "{} rows, tshark {}",
+            ours.len(),
+            theirs.len()
+        )));
+    }
+    *compared = ours.len();
+    let mut diffs = 0;
+    let mut first = None;
+    for (i, (a, rule)) in ours.iter().zip(&theirs).enumerate() {
+        let want = match (*rule, ctx.rules.get(*rule)) {
+            ("", _) => None,
+            (_, Some(c)) => Some(*c),
+            _ => return Ok(Some(format!("frame {}: unknown rule `{rule}`", i + 1))),
+        };
+        let hi = |c: [u16; 3]| c.map(|v| (v >> 8) as u8);
+        let same = match a {
+            RowColor::Final(c) => c.map(|c| (hi(c.fg), hi(c.bg))) == want,
+            RowColor::Keep => false,
+        };
+        if !same {
+            diffs += 1;
+            first.get_or_insert_with(|| format!("frame {}: ours {a:?}, tshark `{rule}`", i + 1));
+        }
+    }
+    Ok(first.map(|f| format!("{diffs} rows differ; first: {f}")))
 }
 
 /// tshark's matches for `f` after both passes; `None` if tshark rejects the filter.

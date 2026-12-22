@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 4;
+pub const IPC_VERSION: u32 = 5;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -23,6 +23,7 @@ mod tag {
     pub const APPLY_FILTER: u8 = 0x06;
     pub const CANCEL: u8 = 0x07;
     pub const QUIT: u8 = 0x08;
+    pub const COLORS: u8 = 0x09;
 
     pub const HELLO: u8 = 0x81;
     pub const SLICE: u8 = 0x82;
@@ -34,6 +35,7 @@ mod tag {
     pub const FILTER_MATCHES: u8 = 0x88;
     pub const FILTER_DONE: u8 = 0x89;
     pub const ERROR: u8 = 0x8A;
+    pub const COLORS_REPLY: u8 = 0x8B;
 }
 
 /// Frame numbers are 1-based, as in Wireshark.
@@ -71,6 +73,12 @@ pub enum Request {
     Cancel {
         req: u32,
     },
+    /// The final coloring of `count` rows from `first`, once Pass 1 is done.
+    Colors {
+        req: u32,
+        first: u32,
+        count: u32,
+    },
     Quit,
 }
 
@@ -78,6 +86,15 @@ pub enum Request {
 pub struct Color {
     pub fg: [u16; 3],
     pub bg: [u16; 3],
+}
+
+/// A row's coloring once the whole file is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowColor {
+    /// The color of the matching rule, or None if no rule matches.
+    Final(Option<Color>),
+    /// The frame couldn't be dissected again: keep Pass 1's color.
+    Keep,
 }
 
 /// One packet-list row from Pass 1.
@@ -201,6 +218,11 @@ pub enum Message {
         one_pass: bool,
         error: String,
     },
+    Colors {
+        req: u32,
+        first: u32,
+        colors: Vec<RowColor>,
+    },
     /// `req` 0 means the error is about Pass 1 / the session itself.
     Error {
         req: u32,
@@ -241,6 +263,14 @@ impl W {
     }
     fn str(&mut self, s: &str) -> &mut Self {
         self.bytes(s.as_bytes())
+    }
+    fn color(&mut self, state: u8, c: Option<Color>) -> &mut Self {
+        let c = c.unwrap_or_default();
+        self.u8(state);
+        for v in c.fg.iter().chain(c.bg.iter()) {
+            self.u16(*v);
+        }
+        self
     }
     fn finish(mut self) -> Vec<u8> {
         let len = (self.0.len() - 4) as u32;
@@ -301,6 +331,11 @@ impl Request {
                 w.u32(*req);
                 w
             }
+            Request::Colors { req, first, count } => {
+                let mut w = W::new(tag::COLORS);
+                w.u32(*req).u32(*first).u32(*count);
+                w
+            }
             Request::Quit => W::new(tag::QUIT),
         };
         w.finish()
@@ -342,6 +377,11 @@ impl Request {
                 expr: c.str()?,
             },
             tag::CANCEL => Request::Cancel { req: c.u32()? },
+            tag::COLORS => Request::Colors {
+                req: c.u32()?,
+                first: c.u32()?,
+                count: c.u32()?,
+            },
             tag::QUIT => Request::Quit,
             t => return Err(bad(format!("unknown request type {t:#x}"))),
         };
@@ -374,11 +414,7 @@ impl Message {
                 w.u32(*first).u32(rows.len() as u32);
                 for r in rows {
                     w.str(&r.src).str(&r.dst).str(&r.protocol).str(&r.info);
-                    let c = r.color.unwrap_or_default();
-                    w.u8(r.color.is_some() as u8);
-                    for v in c.fg.iter().chain(c.bg.iter()) {
-                        w.u16(*v);
-                    }
+                    w.color(r.color.is_some() as u8, r.color);
                     w.u8(r.severity)
                         .u8(r.quarantined as u8)
                         .u16(r.protos.len() as u16);
@@ -477,6 +513,17 @@ impl Message {
                     .str(error);
                 w
             }
+            Message::Colors { req, first, colors } => {
+                let mut w = W::new(tag::COLORS_REPLY);
+                w.u32(*req).u32(*first).u32(colors.len() as u32);
+                for c in colors {
+                    match c {
+                        RowColor::Final(c) => w.color(c.is_some() as u8, *c),
+                        RowColor::Keep => w.color(2, None),
+                    };
+                }
+                w
+            }
             Message::Error { req, message } => {
                 let mut w = W::new(tag::ERROR);
                 w.u32(*req).str(message);
@@ -532,15 +579,8 @@ impl Message {
                 let mut rows = Vec::with_capacity(n);
                 for _ in 0..n {
                     let (src, dst, protocol, info) = (c.str()?, c.str()?, c.str()?, c.str()?);
-                    let has_color = c.u8()? != 0;
-                    let mut v = [0u16; 6];
-                    for x in &mut v {
-                        *x = c.u16()?;
-                    }
-                    let color = has_color.then_some(Color {
-                        fg: [v[0], v[1], v[2]],
-                        bg: [v[3], v[4], v[5]],
-                    });
+                    let (state, color) = c.color()?;
+                    let color = (state != 0).then_some(color);
                     let severity = c.u8()?;
                     let quarantined = c.u8()? & 1 != 0;
                     let np = c.u16()? as usize;
@@ -663,6 +703,19 @@ impl Message {
                     error: c.str()?,
                 }
             }
+            tag::COLORS_REPLY => {
+                let (req, first) = (c.u32()?, c.u32()?);
+                let n = c.count(13)?;
+                let mut colors = Vec::with_capacity(n);
+                for _ in 0..n {
+                    colors.push(match c.color()? {
+                        (0, _) => RowColor::Final(None),
+                        (1, c) => RowColor::Final(Some(c)),
+                        _ => RowColor::Keep,
+                    });
+                }
+                Message::Colors { req, first, colors }
+            }
             tag::ERROR => Message::Error {
                 req: c.u32()?,
                 message: c.str()?,
@@ -731,6 +784,18 @@ impl<'a> R<'a> {
     fn str(&mut self) -> io::Result<String> {
         // Dissector text is normally UTF-8; never fail a whole slice over one bad byte.
         Ok(String::from_utf8_lossy(self.bytes()?).into_owned())
+    }
+    fn color(&mut self) -> io::Result<(u8, Color)> {
+        let state = self.u8()?;
+        let mut v = [0u16; 6];
+        for x in &mut v {
+            *x = self.u16()?;
+        }
+        let color = Color {
+            fg: [v[0], v[1], v[2]],
+            bg: [v[3], v[4], v[5]],
+        };
+        Ok((state, color))
     }
     /// A count of items each at least `min` bytes long, checked against what remains.
     fn count(&mut self, min: usize) -> io::Result<usize> {

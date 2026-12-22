@@ -22,7 +22,9 @@
 mod process;
 
 pub use packetide_core::cols::{BLOCK_ROWS, ColBlock, ColRow, RowRef};
-pub use packetide_ipc::{ConfigInput, ConfigKind, DataSource, Field, FieldKind, Node};
+pub use packetide_ipc::{
+    Color, ConfigInput, ConfigKind, DataSource, Field, FieldKind, Node, RowColor,
+};
 pub use process::find_worker;
 
 use packetide_core::cols::{self, ColsReader, ColsWriter};
@@ -507,6 +509,34 @@ impl Engine {
             }),
             other => Err(reply_error(other)),
         }
+    }
+
+    /// The final coloring of up to `count` rows from `first`. Pass 1 colors a row before the
+    /// frames after it are known, and another rule can match once they are (a stream that
+    /// turns out to be HTTP/2). None until the worker has read the whole file.
+    pub fn colors(
+        &self,
+        first: u64,
+        count: u32,
+        timeout: Duration,
+    ) -> io::Result<Option<Vec<RowColor>>> {
+        if !self.s.session_done.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let m = self.s.call(false, timeout, |req| Request::Colors {
+            req,
+            first: first as u32 + 1,
+            count,
+        })?;
+        match m {
+            Message::Colors { colors, .. } => Ok(Some(colors)),
+            other => Err(reply_error(other)),
+        }
+    }
+
+    /// The worker has read the whole file in this session: [`Engine::colors`] can answer.
+    pub fn session_done(&self) -> bool {
+        self.s.session_done.load(Ordering::Acquire)
     }
 
     pub fn check_filter(&self, expr: &str, timeout: Duration) -> io::Result<FilterCheck> {
@@ -1046,6 +1076,7 @@ impl Shared {
                 | Message::Fields { req, .. }
                 | Message::FilterMatches { req, .. }
                 | Message::FilterDone { req, .. }
+                | Message::Colors { req, .. }
                 | Message::Error { req, .. } => {
                     self.route(req, m);
                     Ok(())

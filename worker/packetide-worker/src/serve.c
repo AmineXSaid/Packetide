@@ -195,6 +195,7 @@ static gpointer reader_thread(gpointer data _U_)
 			r->expr = g_strndup((const char *)p + 12, n);
 			break;
 		}
+		case PI_REQ_COLORS: NEED(12); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->node = rd_u32(p + 8); break;
 		case PI_REQ_QUIT: break;
 		default: goto bad;
 		}
@@ -745,6 +746,55 @@ static void serve_bytes(const request_t *r)
 	msg_send(b);
 }
 
+/* ---------- row colors ---------- */
+
+/* The coloring rules of `r->node` frames from `r->frame`, matched with the whole file known.
+ * Pass 1 colored the rows before later frames were read; Wireshark colors a row when it
+ * shows it (PacketListRecord::dissect), with the columns, which rules can test. */
+static void serve_colors(const request_t *r)
+{
+	if (g_peek || !g_pass1_done) { send_error(r->req, "the file isn't fully dissected yet"); return; }
+	if (r->frame == 0 || r->frame > cf.count) { send_error(r->req, "no such frame"); return; }
+	uint32_t n = MIN(r->node, cf.count - r->frame + 1);
+	n = MIN(n, SLICE_FRAMES);
+	wtap_rec rec;
+	wtap_rec_init(&rec, DEFAULT_INIT_BUFFER_SIZE_2048);
+	epan_dissect_t *edt = epan_dissect_new(cf.epan, true, false);
+	buf_t *b = msg_begin(PI_MSG_COLORS);
+	put_u32(b, r->req);
+	put_u32(b, r->frame);
+	put_u32(b, n);
+	for (uint32_t fn = r->frame; fn < r->frame + n; fn++) {
+		const color_filter_t *color = NULL;
+		bool keep = true;
+		frame_data *fd = skipped_visited(fn) ? NULL : frame_data_sequence_find(cf.provider.frames, fn);
+		int err = 0;
+		char *err_info = NULL;
+		if (fd && color_filters_used()) {
+			if (wtap_seek_read(cf.provider.wth, fd->file_off, &rec, &err, &err_info)) {
+				breadcrumb(2, fn);
+				recolor(edt, fd);
+				epan_dissect_run(edt, cf.cd_t, &rec, fd, &cf.cinfo);
+				color = fd->color_filter;
+				epan_dissect_reset(edt);
+				keep = false;
+			} else {
+				g_free(err_info);
+			}
+		}
+		if (keep) {
+			put_u8(b, 2);
+			for (int i = 0; i < 6; i++) put_u16(b, 0);
+		} else {
+			put_color(b, color);
+		}
+	}
+	breadcrumb(0, 0);
+	msg_send(b);
+	epan_dissect_free(edt);
+	wtap_rec_cleanup(&rec);
+}
+
 /* ---------- filters ---------- */
 
 static void serve_check(const request_t *r)
@@ -1069,6 +1119,7 @@ static bool handle(request_t *r, uint32_t *available)
 	case PI_REQ_CHECK_FILTER: serve_check(r); break;
 	case PI_REQ_FIELDS: serve_fields(r); break;
 	case PI_REQ_APPLY_FILTER: serve_apply(r); break;
+	case PI_REQ_COLORS: serve_colors(r); break;
 	case PI_REQ_CANCEL: break; /* handled by the reader thread */
 	case PI_REQ_QUIT: return false;
 	}

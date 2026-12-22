@@ -27,6 +27,11 @@ fn every_request_and_message_round_trips() {
             expr: "dns".into(),
         },
         Request::Cancel { req: 5 },
+        Request::Colors {
+            req: 6,
+            first: 9,
+            count: 64,
+        },
         Request::Quit,
     ];
     let mut wire = Vec::new();
@@ -53,6 +58,18 @@ fn every_request_and_message_round_trips() {
                     kind: ConfigKind::File,
                     path: "keys.log".into(),
                 },
+            ],
+        },
+        Message::Colors {
+            req: 6,
+            first: 9,
+            colors: vec![
+                RowColor::Final(None),
+                RowColor::Final(Some(Color {
+                    fg: [1, 2, 3],
+                    bg: [4, 5, 0xffff],
+                })),
+                RowColor::Keep,
             ],
         },
         Message::Slice {

@@ -23,6 +23,7 @@ use crate::render::text_cache::{
     AsciiMonoAtlas, DEFAULT_SHAPED_CACHE_CAPACITY, ShapedLineCache, TextStyleId,
 };
 use crate::theme::{MONO_FONT, PALETTE, UI_FONT};
+use packetide_engine::RowColor;
 
 pub const HEADER_H: f32 = 26.0;
 const SCROLLBAR_W: f32 = 10.0;
@@ -698,9 +699,16 @@ impl Element for TableElement {
                         s_info.push_str("[Packet size limited during capture]");
                     }
                     let cols = dissect.as_ref().and_then(|d| d.block(frame));
-                    let row = cols
+                    let mut row = cols
                         .as_ref()
                         .and_then(|b| b.row((frame % BLOCK_ROWS) as usize));
+                    if let Some(r) = &mut row
+                        && let Some(RowColor::Final(c)) =
+                            dissect.as_ref().and_then(|d| d.color(frame))
+                    {
+                        r.fg = c.map(|c| c.fg);
+                        r.bg = c.map(|c| c.bg);
+                    }
                     let link_proto = if has_iface_names {
                         capture
                             .interface(e.global_iface_id())
