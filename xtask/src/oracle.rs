@@ -1,9 +1,17 @@
-//! Differential oracle: Packetide's worker against tshark of the same Wireshark build.
+//! Differential oracle: Packetide's worker against tshark 5.0.1.
 //!
 //! * Columns (Source, Destination, Protocol, Info) are compared with tshark's single pass,
-//!   which is what Pass 1 is.
-//! * Trees and display filters are compared with `tshark -2`: the app asks for them once the
-//!   whole file has been seen, as Wireshark's GUI does.
+//!   which is what Pass 1 is; No., Time and Length (Pass 0's index) with tshark's
+//!   `frame.len` and `frame.time_epoch`.
+//! * Trees, packet bytes and display filters are compared with `tshark -2`: the app shows
+//!   them once the whole file has been seen, as Wireshark's GUI does. One filter is
+//!   applied while Pass 1 is still running, as a user can.
+//! * A Pass 1 that stops early must match a tshark error.
+//! * Captures with keys in Wireshark's test suite are dissected with those keys.
+//! * A synthetic capture of 10,005 frames (several Pass 1 slices, sampled trees) is added.
+//!
+//! Use a tshark built from unpatched sources (`build.sh --tshark`) so a change the M0
+//! patch makes to dissection shows up as a difference.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -51,7 +59,71 @@ const FILTERS: &[&str] = &[
     "tcp.segments",
     "http2.streamid",
     "ip.src == 10.0.0.0/8",
+    "_ws.col.info contains \"Len=\"",
+    "frame[12:2] == 08:00",
+    "len(frame) > 60",
+    "upper(_ws.col.protocol) == \"DNS\"",
+    "any ip.addr == 192.168.0.1",
+    "all tcp.port > 1024",
+    "tcp.port in {80, 443, 8080}",
+    "ip.ttl in {1..64}",
+    "frame.number in {1, 3, 5..9}",
+    "tcp.port in {80 443}",
+    "eth.src[0] & 1 == 0",
+    "tcp.flags.syn == 1 && tcp.flags.ack == 0",
+    "udp.length > 100 || icmp",
+    "!ip || ip.proto != 6",
+    "tls.record.content_type == 23",
+    "http.response.code >= 200 and http.response.code < 300",
+    "dns.flags.response == 1",
+    "frame.time_relative >= 0.5",
+    "ip.dsfield.dscp != 0",
+    "sip || rtp",
+    "frame.len - 14 > 100",
+    "tcp.srcport == tcp.dstport",
 ];
+
+/// Filter applied while Pass 1 is still running: its result must still be `tshark -2`'s.
+const FILTER_DURING_PASS1: &str = "tcp.reassembled_in || ip.reassembled_in || tcp.analysis";
+
+/// Captures that Wireshark's test suite dissects with keys (suite_decryption.py,
+/// suite_dissection.py): `(file, prefs)`; `{keys}` is the suite's key folder.
+const KEYED: &[(&str, &[&str])] = &[
+    (
+        "dtls12-aes128ccm8.pcap",
+        &["dtls.psk:ca19e028a8a372ad2d325f950fcaceed"],
+    ),
+    (
+        "dhe1.pcapng.gz",
+        &[
+            "tls.keylog_file:{keys}/dhe1_keylog.dat",
+            "tls.desegment_ssl_application_data:FALSE",
+            "http.tls.port:443",
+        ],
+    ),
+    (
+        "tls13-20-chacha20poly1305.pcap",
+        &["tls.keylog_file:{keys}/tls13-20-chacha20poly1305.keys"],
+    ),
+    (
+        "tls13-rfc8446.pcap",
+        &["tls.keylog_file:{keys}/tls13-rfc8446.keys"],
+    ),
+    (
+        "tls12-chacha20poly1305.pcap",
+        &["tls.keylog_file:{keys}/tls12-chacha20poly1305.keys"],
+    ),
+    (
+        "http2-data-reassembly.pcap",
+        &["tls.keylog_file:{keys}/http2-data-reassembly.keys"],
+    ),
+];
+
+/// Bytes are compared for this many of the sampled frames.
+const BYTES_FRAMES: usize = 200;
+/// Trees fetched again after the filters, to report dissectors that change on re-dissection.
+const DRIFT_FRAMES: usize = 32;
+const SYNTHETIC: &str = "synthetic-multislice.pcap";
 
 /// Every frame's tree is compared in files up to this size. Bigger files compare the
 /// first `TREE_HEAD` frames, `TREE_SPREAD` evenly spaced ones and the last `TREE_TAIL`.
@@ -97,6 +169,7 @@ struct Ctx {
     worker: PathBuf,
     tshark: PathBuf,
     scratch: PathBuf,
+    keys: PathBuf,
     tree: bool,
     filters: bool,
 }
@@ -108,8 +181,17 @@ struct Outcome {
     frames: u64,
     trees: usize,
     filters: usize,
+    /// Filter runs where tshark matched at least one frame.
+    filters_nonempty: usize,
+    /// Frames whose bytes were compared.
+    bytes: usize,
+    /// No./Time/Length were compared (Pass 0 reads the format).
+    timing: bool,
+    keyed: bool,
     /// (check, first difference)
     failures: Vec<(String, String)>,
+    /// Not failures: dissectors whose tree changed when a frame was dissected again.
+    notes: Vec<(String, String)>,
 }
 
 pub fn run(o: Options) -> io::Result<bool> {
@@ -149,6 +231,8 @@ pub fn run(o: Options) -> io::Result<bool> {
     let scratch = target.join("oracle").join("cache");
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch)?;
+    // The worker runs from its own folder: give it absolute paths.
+    let scratch = std::fs::canonicalize(&scratch)?;
 
     let exclusions = load_exclusions();
     let mut files: Vec<PathBuf> = std::fs::read_dir(&corpus)?
@@ -162,6 +246,14 @@ pub fn run(o: Options) -> io::Result<bool> {
         })
         .collect();
     files.sort();
+    if o.only
+        .as_ref()
+        .is_none_or(|s| SYNTHETIC.contains(s.as_str()))
+    {
+        let p = scratch.join(SYNTHETIC);
+        std::fs::write(&p, synthetic_capture(10_000))?;
+        files.push(p);
+    }
     let (excluded, files): (Vec<PathBuf>, Vec<PathBuf>) = files
         .into_iter()
         .partition(|p| exclusions.contains_key(&name(p)));
@@ -169,6 +261,7 @@ pub fn run(o: Options) -> io::Result<bool> {
     let ctx = Arc::new(Ctx {
         worker,
         tshark,
+        keys: corpus.parent().unwrap_or(&corpus).join("keys"),
         scratch,
         tree: o.tree,
         filters: o.filters,
@@ -234,6 +327,10 @@ pub fn run(o: Options) -> io::Result<bool> {
     let frames: u64 = checked.iter().map(|(_, o)| o.frames).sum();
     let trees: usize = checked.iter().map(|(_, o)| o.trees).sum();
     let filters: usize = checked.iter().map(|(_, o)| o.filters).sum();
+    let nonempty: usize = checked.iter().map(|(_, o)| o.filters_nonempty).sum();
+    let bytes: usize = checked.iter().map(|(_, o)| o.bytes).sum();
+    let timing = checked.iter().filter(|(_, o)| o.timing).count();
+    let keyed = checked.iter().filter(|(_, o)| o.keyed).count();
     let mut r = String::new();
     let _ = writeln!(r, "# Oracle report\n");
     let _ = writeln!(r, "Reference: {version}  ");
@@ -248,6 +345,12 @@ pub fn run(o: Options) -> io::Result<bool> {
         results.len() - checked.len(),
         excluded.len()
     );
+    let _ = writeln!(
+        r,
+        "Coverage: {nonempty} of {filters} filter runs matched at least one frame in tshark; \
+         bytes compared for {bytes} frames; No./Time/Length for {timing} files (the formats \
+         Pass 0 reads); {keyed} files dissected with keys.\n"
+    );
     if !failed.is_empty() {
         let _ = writeln!(r, "## Differences\n");
         for (f, o) in &failed {
@@ -257,6 +360,24 @@ pub fn run(o: Options) -> io::Result<bool> {
             }
             let _ = writeln!(r);
         }
+    }
+    let noted: Vec<_> = checked
+        .iter()
+        .filter(|(_, o)| !o.notes.is_empty())
+        .collect();
+    if !noted.is_empty() {
+        let _ = writeln!(
+            r,
+            "## Re-dissection drift (not failures)\n\nThese trees changed when the frame was \
+             dissected again after the filter runs. Wireshark's GUI does the same: the \
+             dissector keeps state across visits.\n"
+        );
+        for (f, o) in &noted {
+            for (k, d) in &o.notes {
+                let _ = writeln!(r, "- {f} {k}: {}", d.replace('\n', " "));
+            }
+        }
+        let _ = writeln!(r);
     }
     if !excluded.is_empty() {
         let _ = writeln!(r, "## Excluded (xtask/oracle-exclusions.txt)\n");
@@ -301,25 +422,43 @@ fn load_exclusions() -> BTreeMap<String, String> {
         .collect()
 }
 
-fn tshark(ctx: &Ctx, args: &[&str]) -> io::Result<(bool, String, String)> {
+/// Runs tshark with `prefs` (`-o` each) before `args`: (exit code, stdout, stderr).
+fn tshark_code(ctx: &Ctx, prefs: &[String], args: &[&str]) -> io::Result<(i32, String, String)> {
     let out = Command::new(&ctx.tshark)
+        .args(prefs.iter().flat_map(|p| ["-o", p.as_str()]))
         .args(args)
         .env("WIRESHARK_RUN_FROM_BUILD_DIRECTORY", "1")
         .output()?;
     Ok((
-        out.status.success(),
+        out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
         String::from_utf8_lossy(&out.stderr).into_owned(),
     ))
 }
 
+fn tshark(ctx: &Ctx, prefs: &[String], args: &[&str]) -> io::Result<(bool, String, String)> {
+    tshark_code(ctx, prefs, args).map(|(c, o, e)| (c == 0, o, e))
+}
+
 fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     let path = file.to_string_lossy().into_owned();
     let mut out = Outcome::default();
+    let keys = ctx.keys.to_string_lossy().into_owned();
+    let keyed: Vec<String> = KEYED
+        .iter()
+        .find(|(f, _)| *f == name(file))
+        .map(|(_, p)| p.iter().map(|p| p.replace("{keys}", &keys)).collect())
+        .unwrap_or_default();
+    out.keyed = !keyed.is_empty();
+    // Trees are compared with hidden items shown on both sides: PDML marks hidden fields
+    // but not hidden text items, so with them hidden it can't be compared exactly.
+    let mut prefs = keyed;
+    prefs.push(SHOW_HIDDEN.into());
 
     // Columns, single pass.
-    let (_, cols_json, err) = tshark(
+    let (cols_ok, cols_json, err) = tshark(
         ctx,
+        &prefs,
         &[
             "-r",
             &path,
@@ -333,12 +472,32 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             "_ws.col.protocol",
             "-e",
             "_ws.col.info",
+            "-e",
+            "frame.len",
+            "-e",
+            "frame.time_epoch",
         ],
     )?;
+    let tshark_error = err
+        .lines()
+        .find(|l| !l.trim().is_empty() && !l.starts_with("Running as user"))
+        .map(str::to_string)
+        .filter(|_| !cols_ok || err.contains("appears") || err.contains("cut short"));
+    let mut timing: Vec<(String, String)> = Vec::new();
     let theirs: Vec<[String; 4]> = match serde_json::from_str::<serde_json::Value>(&cols_json) {
         Ok(v) => v
             .as_array()
-            .map(|a| a.iter().map(json_cols).collect())
+            .map(|a| {
+                a.iter()
+                    .map(|p| {
+                        timing.push((
+                            json_field(p, "frame.len"),
+                            json_field(p, "frame.time_epoch"),
+                        ));
+                        json_cols(p)
+                    })
+                    .collect()
+            })
             .unwrap_or_default(),
         Err(_) if cols_json.trim().is_empty() => {
             let why = err
@@ -364,9 +523,7 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
 
     let dir = ctx.scratch.join(idx.to_string());
     let mut cfg = EngineConfig::new(ctx.worker.clone(), file.to_path_buf(), dir.clone());
-    // Trees are compared with hidden items shown on both sides: PDML marks hidden fields
-    // but not hidden text items, so with them hidden it can't be compared exactly.
-    cfg.prefs = vec![SHOW_HIDDEN.into()];
+    cfg.prefs = prefs.clone();
     let engine = Engine::start(cfg, || {})?;
     let t = Instant::now();
     while engine.state() == Pass1State::Running {
@@ -387,10 +544,25 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
         b += 1;
     }
     out.frames = ours.len() as u64;
-    if let Pass1State::Failed(why) = engine.state()
-        && ours.len() != theirs.len()
+    if let Pass1State::Failed(why) = engine.state() {
+        if ours.len() != theirs.len() || tshark_error.is_none() {
+            out.failures.push((
+                "pass1".into(),
+                format!(
+                    "stopped: {why}; tshark: {}",
+                    tshark_error.as_deref().unwrap_or("no error")
+                ),
+            ));
+        }
+    } else if let Some(e) = &tshark_error
+        && ours.len() == theirs.len()
+        && !e.contains("isn't a capture")
     {
-        out.failures.push(("pass1".into(), why));
+        // tshark reported a read error the worker didn't: fine only if no frame is lost.
+        let _ = e;
+    }
+    if let Some(d) = check_timing(ctx, file, &dir, &timing, &mut out) {
+        out.failures.push(("no/time/length".into(), d));
     }
     if !engine.quarantined().is_empty() {
         out.failures.push((
@@ -405,6 +577,8 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
         out.failures.push(("columns".into(), d));
     }
     let frames = theirs.len().min(ours.len()) as u64;
+    let mut tree_seen: Vec<(u64, Flat)> = Vec::new();
+    let sampled = frames > TREE_ALL;
 
     if ctx.tree && frames > 0 {
         let all = frames <= TREE_ALL;
@@ -429,21 +603,11 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
                 .join(",");
             format!("frame.number in {{{list}}}")
         };
-        let mut args = vec![
-            "-2",
-            "-R",
-            FIRST_PASS_TREE,
-            "-o",
-            SHOW_HIDDEN,
-            "-r",
-            &path,
-            "-T",
-            "pdml",
-        ];
+        let mut args = vec!["-2", "-R", FIRST_PASS_TREE, "-r", &path, "-T", "pdml"];
         if !all {
             args.extend(["-Y", &filter]);
         }
-        let (_, pdml, _) = tshark(ctx, &args)?;
+        let (_, pdml, _) = tshark(ctx, &prefs, &args)?;
         let packets = parse_pdml(&pdml)?;
         for (frame, theirs) in sample.iter().zip(packets.iter()) {
             out.trees += 1;
@@ -456,6 +620,13 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
                 out.failures.push((format!("tree #{frame}"), d));
                 break;
             }
+            if tree_seen.len() < DRIFT_FRAMES {
+                tree_seen.push((*frame, mine));
+            }
+        }
+        let byte_frames: Vec<u64> = sample.iter().take(BYTES_FRAMES).copied().collect();
+        if let Some(d) = check_bytes(ctx, &engine, &prefs, &path, &byte_frames, &mut out)? {
+            out.failures.push(("bytes".into(), d));
         }
         if packets.len() != sample.len() {
             out.failures.push((
@@ -473,10 +644,39 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     // windowed.pcapng frame 70). tshark runs each filter in a new process, so trees are
     // compared after Pass 1 plus one visited pass, as `tshark -2` prints them.
     if ctx.filters {
+        out.filters += 1;
+        let early = filter_during_pass1(ctx, file, &dir.join("early"), &prefs);
+        let (_, theirs) = tshark_filter(ctx, &prefs, &path, FILTER_DURING_PASS1)?;
+        out.filters_nonempty += usize::from(!theirs.is_empty());
+        match early {
+            Err(e) => out
+                .failures
+                .push((format!("filter during Pass 1 `{FILTER_DURING_PASS1}`"), e)),
+            Ok(ours) => {
+                if let Some(d) = diff_matches(&ours, &theirs) {
+                    out.failures
+                        .push((format!("filter during Pass 1 `{FILTER_DURING_PASS1}`"), d));
+                }
+            }
+        }
         for f in FILTERS {
             out.filters += 1;
-            if let Some(d) = check_filter(ctx, &engine, &path, f)? {
+            let (d, nonempty) = check_filter(ctx, &engine, &prefs, &path, f)?;
+            out.filters_nonempty += usize::from(nonempty);
+            if let Some(d) = d {
                 out.failures.push((format!("filter `{f}`"), d));
+            }
+        }
+    }
+    // Trees once more, after every filter pass: a difference now is the dissector keeping
+    // state across visits, which Wireshark's GUI shows too. Reported, not failed.
+    if ctx.tree && !tree_seen.is_empty() {
+        for (frame, before) in tree_seen.iter().take(DRIFT_FRAMES) {
+            let mut again = Vec::new();
+            our_tree(&engine, frame - 1, 0, None, 0, &mut again)?;
+            mask(&mut again, sampled);
+            if let Some(d) = diff_tree(&again, before) {
+                out.notes.push((format!("#{frame}"), d));
             }
         }
     }
@@ -540,9 +740,11 @@ fn diff_cols(ours: &[[String; 4]], theirs: &[[String; 4]]) -> Option<String> {
     (diffs > 0).then(|| format!("{diffs} cells differ; first: {first}"))
 }
 
-fn check_filter(ctx: &Ctx, engine: &Engine, path: &str, f: &str) -> io::Result<Option<String>> {
-    let (ok, stdout, stderr) = tshark(
+/// tshark's matches for `f` after both passes; `None` if tshark rejects the filter.
+fn tshark_filter(ctx: &Ctx, prefs: &[String], path: &str, f: &str) -> io::Result<(bool, Vec<u64>)> {
+    let (code, stdout, _) = tshark_code(
         ctx,
+        prefs,
         &[
             "-2",
             "-R",
@@ -557,40 +759,58 @@ fn check_filter(ctx: &Ctx, engine: &Engine, path: &str, f: &str) -> io::Result<O
             "frame.number",
         ],
     )?;
-    let compile_error = !ok && stdout.trim().is_empty() && stderr.contains("display filter");
-    let check = engine.check_filter(f, TIMEOUT)?;
-    if compile_error {
-        return Ok(match check {
-            FilterCheck::Invalid { .. } => None,
-            FilterCheck::Ok { .. } => {
-                Some("tshark rejects this filter; the worker accepts it".into())
-            }
-        });
-    }
-    if let FilterCheck::Invalid { message, .. } = check {
-        return Ok(Some(format!("worker rejects it: {message}")));
-    }
-    let theirs: Vec<u64> = stdout
-        .lines()
-        .filter_map(|l| l.trim().parse().ok())
-        .collect();
+    // WS_EXIT_INVALID_FILTER
+    let compile_error = code == 4 && stdout.trim().is_empty();
+    Ok((
+        compile_error,
+        stdout
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect(),
+    ))
+}
+
+/// A filter applied before Pass 1 has read anything, as a user can, in its own session (an
+/// extra pass over the file would change what a few dissectors show in later trees).
+fn filter_during_pass1(
+    ctx: &Ctx,
+    file: &Path,
+    dir: &Path,
+    prefs: &[String],
+) -> Result<Vec<u64>, String> {
+    let mut cfg = EngineConfig::new(ctx.worker.clone(), file.to_path_buf(), dir.to_path_buf());
+    cfg.prefs = prefs.to_vec();
+    cfg.start_paused = true;
+    let engine = Engine::start(cfg, || {}).map_err(|e| e.to_string())?;
     let (tx, rx) = std::sync::mpsc::channel();
-    engine.apply_filter(f, 0, move |ev| {
+    engine.apply_filter(FILTER_DURING_PASS1, 0, move |ev| {
         let _ = tx.send(ev);
     });
+    engine.run_to_end();
+    collect_filter(&rx)
+}
+
+/// Our matches (1-based), from a filter's event stream.
+fn collect_filter(rx: &std::sync::mpsc::Receiver<FilterEvent>) -> Result<Vec<u64>, String> {
     let mut ours = Vec::new();
     loop {
         match rx.recv_timeout(TIMEOUT) {
             Ok(FilterEvent::Matches(m)) => ours.extend(m.into_iter().map(|f| f + 1)),
             Ok(FilterEvent::Done { error: Some(e), .. }) => {
-                return Ok(Some(format!("worker error: {e}")));
+                return Err(format!("worker error: {e}"));
             }
-            Ok(FilterEvent::Done { .. }) => break,
-            Err(_) => return Ok(Some("worker timed out".into())),
+            Ok(FilterEvent::Done { one_pass: true, .. }) => {
+                return Err("the worker filtered in one pass".into());
+            }
+            Ok(FilterEvent::Done { .. }) => return Ok(ours),
+            Err(_) => return Err("worker timed out".into()),
         }
     }
+}
+
+fn diff_matches(ours: &[u64], theirs: &[u64]) -> Option<String> {
     if ours == theirs {
-        return Ok(None);
+        return None;
     }
     let only_ours: Vec<u64> = ours
         .iter()
@@ -604,11 +824,297 @@ fn check_filter(ctx: &Ctx, engine: &Engine, path: &str, f: &str) -> io::Result<O
         .copied()
         .take(8)
         .collect();
-    Ok(Some(format!(
+    Some(format!(
         "{} matches, tshark {}; only ours {only_ours:?}, only tshark {only_theirs:?}",
         ours.len(),
         theirs.len()
-    )))
+    ))
+}
+
+/// (difference, whether tshark matched anything).
+fn check_filter(
+    ctx: &Ctx,
+    engine: &Engine,
+    prefs: &[String],
+    path: &str,
+    f: &str,
+) -> io::Result<(Option<String>, bool)> {
+    let (compile_error, theirs) = tshark_filter(ctx, prefs, path, f)?;
+    let check = engine.check_filter(f, TIMEOUT)?;
+    if compile_error {
+        return Ok((
+            match check {
+                FilterCheck::Invalid { .. } => None,
+                FilterCheck::Ok { .. } => {
+                    Some("tshark rejects this filter; the worker accepts it".into())
+                }
+            },
+            false,
+        ));
+    }
+    if let FilterCheck::Invalid { message, .. } = check {
+        return Ok((
+            Some(format!("worker rejects it: {message}")),
+            !theirs.is_empty(),
+        ));
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.apply_filter(f, 0, move |ev| {
+        let _ = tx.send(ev);
+    });
+    let d = match collect_filter(&rx) {
+        Err(e) => Some(e),
+        Ok(ours) => diff_matches(&ours, &theirs),
+    };
+    Ok((d, !theirs.is_empty()))
+}
+
+/// No., Time and Length come from Pass 0's index: compare them with tshark's.
+fn check_timing(
+    _ctx: &Ctx,
+    file: &Path,
+    dir: &Path,
+    theirs: &[(String, String)],
+    out: &mut Outcome,
+) -> Option<String> {
+    use packetide_core::frames::FrameIndex;
+    use packetide_core::pass0;
+    let idx_dir = dir.join("pass0");
+    let p = pass0::Pass0Progress::default();
+    // Pass 0 reads pcap and pcapng; other formats show only what the worker gives.
+    let r = pass0::run(file, &idx_dir, &p).ok()?;
+    let idx = FrameIndex::open(&r.frames_idx_path).ok()?;
+    out.timing = true;
+    if r.frames != theirs.len() as u64 {
+        return Some(format!("{} frames, tshark {}", r.frames, theirs.len()));
+    }
+    for (i, (len, time)) in theirs.iter().enumerate() {
+        let e = idx.get(i as u64).ok()?;
+        let ours_len = e.orig_len.to_string();
+        let ours_time = format!("{}.{:09}", e.ts_secs, e.nsecs());
+        if ours_len != *len {
+            return Some(format!("frame {} length {ours_len}, tshark {len}", i + 1));
+        }
+        if ours_time != *time {
+            return Some(format!("frame {} time {ours_time}, tshark {time}", i + 1));
+        }
+    }
+    None
+}
+
+/// Every data source's bytes (frame, reassembled, decrypted) against `tshark -x`.
+fn check_bytes(
+    ctx: &Ctx,
+    engine: &Engine,
+    prefs: &[String],
+    path: &str,
+    frames: &[u64],
+    out: &mut Outcome,
+) -> io::Result<Option<String>> {
+    if frames.is_empty() {
+        return Ok(None);
+    }
+    let list = frames
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let filter = format!("frame.number in {{{list}}}");
+    let (_, text, _) = tshark(
+        ctx,
+        prefs,
+        &["-2", "-R", FIRST_PASS_TREE, "-r", path, "-x", "-Y", &filter],
+    )?;
+    let theirs = parse_hex_dumps(&text);
+    if theirs.len() != frames.len() {
+        return Ok(Some(format!(
+            "tshark printed {} of {} packets",
+            theirs.len(),
+            frames.len()
+        )));
+    }
+    for (frame, theirs) in frames.iter().zip(&theirs) {
+        out.bytes += 1;
+        let ours: Vec<Vec<u8>> = engine
+            .bytes(frame - 1, 0, TIMEOUT)?
+            .sources
+            .into_iter()
+            .map(|s| s.data)
+            .filter(|d| !d.is_empty())
+            .collect();
+        let theirs: Vec<&Vec<u8>> = theirs.iter().filter(|d| !d.is_empty()).collect();
+        if ours.len() != theirs.len() {
+            return Ok(Some(format!(
+                "frame {frame}: {} data sources, tshark {}",
+                ours.len(),
+                theirs.len()
+            )));
+        }
+        for (k, (a, b)) in ours.iter().zip(theirs).enumerate() {
+            if a != b {
+                let b: &Vec<u8> = b;
+                let at = a
+                    .iter()
+                    .zip(b)
+                    .position(|(x, y)| x != y)
+                    .unwrap_or(a.len().min(b.len()));
+                return Ok(Some(format!(
+                    "frame {frame} source {k}: {} bytes, tshark {}; first difference at {at}",
+                    a.len(),
+                    b.len()
+                )));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Splits `tshark -x` output into packets, each a list of data sources' bytes.
+fn parse_hex_dumps(text: &str) -> Vec<Vec<Vec<u8>>> {
+    let mut packets = Vec::new();
+    let mut cur: Vec<Vec<u8>> = Vec::new();
+    let mut open = false; // a source is being filled
+    for line in text.lines() {
+        // Each packet's dump ends with one blank line; a packet with no bytes is only that.
+        if line.trim().is_empty() {
+            packets.push(std::mem::take(&mut cur));
+            open = false;
+            continue;
+        }
+        let off_len = line.find(' ').unwrap_or(0);
+        let is_hex = off_len >= 4 && line[..off_len].bytes().all(|c| c.is_ascii_hexdigit());
+        if !is_hex {
+            // "Reassembled TCP (42 bytes):" starts a new source.
+            cur.push(Vec::new());
+            open = true;
+            continue;
+        }
+        if !open
+            || u64::from_str_radix(&line[..off_len], 16) == Ok(0)
+                && cur.last().is_some_and(|c| !c.is_empty())
+        {
+            cur.push(Vec::new());
+            open = true;
+        }
+        let hex = line.get(off_len + 2..).unwrap_or("");
+        let hex = &hex[..hex.len().min(16 * 3 - 1)];
+        let src = cur.last_mut().unwrap();
+        for tok in hex.split(' ').filter(|t| t.len() == 2) {
+            if let Ok(b) = u8::from_str_radix(tok, 16) {
+                src.push(b);
+            }
+        }
+    }
+    if !cur.is_empty() {
+        packets.push(cur);
+    }
+    packets
+}
+
+fn json_field(pkt: &serde_json::Value, k: &str) -> String {
+    match &pkt["_source"]["layers"][k] {
+        serde_json::Value::Array(a) => a
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect::<Vec<_>>()
+            .join(","),
+        serde_json::Value::String(s) => s.clone(),
+        _ => String::new(),
+    }
+}
+
+/// A pcap of one HTTP download over TCP: `segments` 1000-byte segments after the
+/// handshake and request (10,005 frames for 10,000), one response reassembled across all
+/// of them. Several Pass 1 slices, sampled trees, and a filter whose matches depend on the
+/// last frame.
+fn synthetic_capture(segments: usize) -> Vec<u8> {
+    fn csum(b: &[u8]) -> u16 {
+        let mut s: u32 = b
+            .chunks(2)
+            .map(|c| u32::from(c[0]) << 8 | u32::from(*c.get(1).unwrap_or(&0)))
+            .sum();
+        while s >> 16 != 0 {
+            s = (s >> 16) + (s & 0xffff);
+        }
+        !(s as u16)
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn pkt(
+        src: [u8; 4],
+        dst: [u8; 4],
+        sp: u16,
+        dp: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut tcp = Vec::with_capacity(20 + payload.len());
+        tcp.extend(sp.to_be_bytes());
+        tcp.extend(dp.to_be_bytes());
+        tcp.extend(seq.to_be_bytes());
+        tcp.extend(ack.to_be_bytes());
+        tcp.extend([5 << 4, flags]);
+        tcp.extend(65535u16.to_be_bytes());
+        tcp.extend([0, 0, 0, 0]);
+        tcp.extend(payload);
+        let mut ip = vec![0x45, 0];
+        ip.extend(((20 + tcp.len()) as u16).to_be_bytes());
+        ip.extend([0, 1, 0, 0, 64, 6, 0, 0]);
+        ip.extend(src);
+        ip.extend(dst);
+        let c = csum(&ip);
+        ip[10..12].copy_from_slice(&c.to_be_bytes());
+        let mut f = vec![
+            0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0x08, 0x00,
+        ];
+        f.extend(ip);
+        f.extend(tcp);
+        f
+    }
+    let (c, sv, cp, sp) = ([10, 0, 0, 1], [10, 0, 0, 2], 40000u16, 80u16);
+    let (mut cs, mut ss) = (1000u32, 5000u32);
+    let mut frames = vec![pkt(c, sv, cp, sp, cs, 0, 0x02, b"")];
+    cs += 1;
+    frames.push(pkt(sv, c, sp, cp, ss, cs, 0x12, b""));
+    ss += 1;
+    frames.push(pkt(c, sv, cp, sp, cs, ss, 0x10, b""));
+    let req = b"GET /big HTTP/1.1\r\nHost: x\r\n\r\n";
+    frames.push(pkt(c, sv, cp, sp, cs, ss, 0x18, req));
+    cs += req.len() as u32;
+    let body = segments * 1000;
+    let mut data = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {body}\r\n\r\n"
+    )
+    .into_bytes();
+    data.extend((0..body).map(|i| (i * 7) as u8));
+    for chunk in data.chunks(1000) {
+        frames.push(pkt(sv, c, sp, cp, ss, cs, 0x10, chunk));
+        ss += chunk.len() as u32;
+    }
+    let mut out = Vec::new();
+    for v in [
+        0xa1b2c3d4u32.to_le_bytes().as_slice(),
+        &2u16.to_le_bytes(),
+        &4u16.to_le_bytes(),
+    ] {
+        out.extend(v);
+    }
+    for v in [0u32, 0, 65535, 1] {
+        out.extend(v.to_le_bytes());
+    }
+    for (i, f) in frames.iter().enumerate() {
+        for v in [
+            1_700_000_000 + (i / 1000) as u32,
+            (i % 1000) as u32 * 1000,
+            f.len() as u32,
+            f.len() as u32,
+        ] {
+            out.extend(v.to_le_bytes());
+        }
+        out.extend(f);
+    }
+    out
 }
 
 /// (depth, field name, label, pos, size), depth first.

@@ -6,9 +6,9 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 2;
+pub const IPC_VERSION: u32 = 3;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
-pub const MAX_MESSAGE: u32 = 256 << 20;
+pub const MAX_MESSAGE: u32 = 1 << 30;
 
 /// Breadcrumb shared-memory file: 64 bytes, `u32 magic, u32 phase, u32 frame, u32 pid`.
 pub const BREADCRUMB_SIZE: usize = 64;
@@ -193,6 +193,9 @@ pub enum Message {
         scanned_to: u32,
         matched: u32,
         cancelled: bool,
+        /// Filtered before the whole file was read (a live capture): a frame's matches
+        /// may change once later frames are known.
+        one_pass: bool,
         error: String,
     },
     /// `req` 0 means the error is about Pass 1 / the session itself.
@@ -454,13 +457,14 @@ impl Message {
                 scanned_to,
                 matched,
                 cancelled,
+                one_pass,
                 error,
             } => {
                 let mut w = W::new(tag::FILTER_DONE);
                 w.u32(*req)
                     .u32(*scanned_to)
                     .u32(*matched)
-                    .u8(*cancelled as u8)
+                    .u8(*cancelled as u8 | (*one_pass as u8) << 1)
                     .str(error);
                 w
             }
@@ -639,13 +643,17 @@ impl Message {
                 }
                 Message::FilterMatches { req, frames }
             }
-            tag::FILTER_DONE => Message::FilterDone {
-                req: c.u32()?,
-                scanned_to: c.u32()?,
-                matched: c.u32()?,
-                cancelled: c.u8()? != 0,
-                error: c.str()?,
-            },
+            tag::FILTER_DONE => {
+                let (req, scanned_to, matched, flags) = (c.u32()?, c.u32()?, c.u32()?, c.u8()?);
+                Message::FilterDone {
+                    req,
+                    scanned_to,
+                    matched,
+                    cancelled: flags & 1 != 0,
+                    one_pass: flags & 2 != 0,
+                    error: c.str()?,
+                }
+            }
             tag::ERROR => Message::Error {
                 req: c.u32()?,
                 message: c.str()?,

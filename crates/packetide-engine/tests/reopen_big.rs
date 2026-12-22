@@ -1,29 +1,35 @@
 //! Exit gate: reopening a fully dissected large capture takes under 200 ms.
-//! Opt-in: set `PACKETIDE_BIG_CAPTURE` to a multi-GB capture (and `PACKETIDE_WORKER`).
+//! The M2 reopen gate, `#[ignore]`d: run it with `--ignored`, `PACKETIDE_BIG_CAPTURE` set to a
+//! multi-GB capture and `PACKETIDE_WORKER` to the worker.
 //! Run with `--release --nocapture` to see the timings.
 use packetide_engine::*;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// File offset of the last frame (for the peek worker), from a fresh Pass 0 index.
-fn last_offset(cap: &std::path::Path, frames: u64) -> u64 {
+/// Block offsets of the given 0-based frames, from Pass 0's index.
+fn offsets(cap: &std::path::Path, frames: &[u64]) -> Vec<u64> {
     let dir = std::env::temp_dir().join(format!("pi-engine-big-idx-{}", std::process::id()));
     let p = packetide_core::pass0::Pass0Progress::default();
     packetide_core::pass0::run(cap, &dir, &p).unwrap();
     let idx = packetide_core::frames::FrameIndex::open(dir.join("frames.idx")).unwrap();
-    let off = idx.get(frames - 1).unwrap().block_offset();
+    let off = frames
+        .iter()
+        .map(|&f| idx.get(f).unwrap().block_offset())
+        .collect();
     let _ = std::fs::remove_dir_all(&dir);
     off
 }
 
+/// The M2 reopen gate. Run on purpose, with a multi-GB capture:
+/// `PACKETIDE_BIG_CAPTURE=... cargo test --release -p packetide-engine --test reopen_big -- --ignored`
 #[test]
+#[ignore = "needs PACKETIDE_BIG_CAPTURE (a multi-GB capture) and minutes of Pass 1"]
 fn reopening_a_dissected_capture_is_instant() {
-    let (Some(worker), Some(cap)) = (
-        std::env::var_os("PACKETIDE_WORKER").map(PathBuf::from),
-        std::env::var_os("PACKETIDE_BIG_CAPTURE").map(PathBuf::from),
-    ) else {
-        return;
-    };
+    let worker = PathBuf::from(std::env::var_os("PACKETIDE_WORKER").expect("set PACKETIDE_WORKER"));
+    let cap = PathBuf::from(
+        std::env::var_os("PACKETIDE_BIG_CAPTURE").expect("set PACKETIDE_BIG_CAPTURE"),
+    );
     let dir = std::env::temp_dir().join(format!("pi-engine-big-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -45,7 +51,9 @@ fn reopening_a_dissected_capture_is_instant() {
     );
     drop(e);
 
-    let last_off = last_offset(&cap, frames);
+    let near = frames / 6; // ahead of the rebuild, but not far
+    let offs = offsets(&cap, &[frames - 1, near]);
+    let (last_off, near_off) = (offs[0], offs[1]);
 
     // Reopen: rows must be available, and the first and last blocks readable, at once.
     let t = Instant::now();
@@ -81,6 +89,17 @@ fn reopening_a_dissected_capture_is_instant() {
         tree_took < Duration::from_secs(2),
         "tree took {tree_took:?}"
     );
+    // A frame a sixth of the way in: the rebuild hasn't reached it yet either.
+    let t = Instant::now();
+    let tree = e.tree(near, near_off, 0, Duration::from_secs(60)).unwrap();
+    let took = t.elapsed();
+    println!(
+        "tree of frame {near} after reopen: {} ms (provisional: {})",
+        took.as_millis(),
+        tree.provisional
+    );
+    assert!(took < Duration::from_secs(2), "tree took {took:?}");
+    assert!(tree.provisional);
     let t = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
     e.apply_filter("frame", 0, move |ev| {

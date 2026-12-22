@@ -177,3 +177,178 @@ fn a_killed_worker_restarts_without_quarantining_a_frame() {
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Children of `parent`, as (abbrev, label).
+fn kids(e: &Engine, frame: u64, off: u64, parent: u32) -> Vec<(String, String)> {
+    e.tree(frame, off, parent, T)
+        .unwrap()
+        .nodes
+        .into_iter()
+        .map(|n| (n.abbrev, n.label))
+        .collect()
+}
+
+#[test]
+fn filters_wait_for_the_whole_file_like_tshark_2() {
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let dir = tmp("filterwait");
+    let cap = corpus.join("http-ooo.pcap");
+    // Reference: after Pass 1 (matches `tshark -2 -Y tcp.reassembled_in`).
+    let e = run(&worker, &cap, &dir.join("a"));
+    let (after, _, _) = run_filter(&e, "tcp.reassembled_in");
+    assert_eq!(after, [0, 1, 4, 7, 8, 11]);
+    drop(e);
+
+    // Applied before Pass 1 has read anything.
+    let mut cfg = EngineConfig::new(worker.clone(), cap.clone(), dir.join("b"));
+    cfg.start_paused = true;
+    let e = std::sync::Arc::new(Engine::start(cfg, || {}).unwrap());
+    let e2 = e.clone();
+    let h = std::thread::spawn(move || run_filter(&e2, "tcp.reassembled_in"));
+    std::thread::sleep(Duration::from_millis(300));
+    e.advance(3);
+    std::thread::sleep(Duration::from_millis(300));
+    e.run_to_end();
+    let (during, scanned, err) = h.join().unwrap();
+    assert_eq!((during, scanned, err), (after.clone(), 16, None));
+    drop(e);
+
+    // Applied right after an instant reopen, while the session is rebuilt.
+    let e = Engine::start(EngineConfig::new(worker, cap, dir.join("a")), || {}).unwrap();
+    assert_eq!(e.state(), Pass1State::Done);
+    let (warm, _, _) = run_filter(&e, "tcp.reassembled_in");
+    assert_eq!(warm, after);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_tree_shown_during_pass1_is_provisional_and_fresh_afterwards() {
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let dir = tmp("staletree");
+    let mut cfg = EngineConfig::new(worker, corpus.join("http-ooo.pcap"), dir.clone());
+    cfg.start_paused = true;
+    let w = Waker::default();
+    let e = Engine::start(cfg, w.callback()).unwrap();
+    e.advance(2);
+    w.wait_until("2 rows", || e.rows() >= 2);
+    let early = e.tree(0, 0, 0, T).unwrap();
+    assert!(early.provisional, "Pass 1 hasn't seen the rest of the file");
+    e.run_to_end();
+    w.wait_until("pass 1", || e.state() == Pass1State::Done);
+    let t = e.tree(0, 0, 0, T).unwrap();
+    assert!(!t.provisional);
+    let tcp = t.nodes.iter().find(|n| n.abbrev == "tcp").unwrap().id;
+    let labels: Vec<_> = kids(&e, 0, 0, tcp).into_iter().map(|k| k.1).collect();
+    assert!(
+        labels
+            .iter()
+            .any(|l| l.contains("Reassembled PDU in frame")),
+        "{labels:?}"
+    );
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn expanding_a_provisional_tree_asks_the_worker_that_numbered_it() {
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let dir = tmp("treeids");
+    let cap = corpus.join("http-ooo.pcap");
+    let p = packetide_core::pass0::Pass0Progress::default();
+    packetide_core::pass0::run(&cap, &dir.join("idx"), &p).unwrap();
+    let idx = packetide_core::frames::FrameIndex::open(dir.join("idx").join("frames.idx")).unwrap();
+    let off = idx.get(3).unwrap().block_offset();
+    let mut cfg = EngineConfig::new(worker, cap, dir.clone());
+    cfg.peek_distance = 0;
+    cfg.start_paused = true;
+    let w = Waker::default();
+    let e = Engine::start(cfg, w.callback()).unwrap();
+    let roots = e.tree(3, off, 0, T).unwrap();
+    assert!(roots.provisional);
+    let tcp = roots.nodes.iter().find(|n| n.abbrev == "tcp").unwrap().id;
+    let from_peek = kids(&e, 3, off, tcp);
+    assert!(!from_peek.is_empty());
+    // The session overtakes the frame (and the peek worker exits) before the expand.
+    e.run_to_end();
+    w.wait_until("pass 1", || e.state() == Pass1State::Done);
+    assert_eq!(kids(&e, 3, off, tcp), from_peek);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_peeked_frame_looks_the_same_every_time() {
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let dir = tmp("peekfresh");
+    let cap = corpus.join("http-ooo.pcap");
+    let p = packetide_core::pass0::Pass0Progress::default();
+    packetide_core::pass0::run(&cap, &dir.join("idx"), &p).unwrap();
+    let idx = packetide_core::frames::FrameIndex::open(dir.join("idx").join("frames.idx")).unwrap();
+    let off = |f| idx.get(f).unwrap().block_offset();
+    let mut cfg = EngineConfig::new(worker, cap, dir.clone());
+    cfg.peek_distance = 0;
+    cfg.start_paused = true;
+    let e = Engine::start(cfg, || {}).unwrap();
+    let all = |f: u64| {
+        let mut out = Vec::new();
+        let mut todo = vec![0u32];
+        while let Some(p) = todo.pop() {
+            for n in e.tree(f, off(f), p, T).unwrap().nodes {
+                if n.has_children {
+                    todo.push(n.id);
+                }
+                out.push(n.label);
+            }
+        }
+        out
+    };
+    let first = all(9);
+    all(5);
+    assert_eq!(all(9), first);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_worker_that_cannot_start_reports_why_without_restarting() {
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let dir = tmp("nostart");
+    let junk = dir.join("not-a-capture.bin");
+    std::fs::write(
+        &junk,
+        [0x5au8, 0xc3, 0x11, 0x07, 0x99, 0x00, 0xfe, 0x42].repeat(8),
+    )
+    .unwrap();
+    let t = Instant::now();
+    let e = run(&worker, &junk, &dir.join("a"));
+    let Pass1State::Failed(why) = e.state() else {
+        panic!("{:?}", e.state())
+    };
+    assert!(why.contains("can't open"), "{why}");
+    assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+    drop(e);
+
+    let mut cfg = EngineConfig::new(worker, corpus.join("dhcp.pcap"), dir.join("b"));
+    cfg.prefs = vec!["no.such.pref:1".into()];
+    let w = Waker::default();
+    let e = Engine::start(cfg, w.callback()).unwrap();
+    w.wait_until("failure", || e.state() != Pass1State::Running);
+    let Pass1State::Failed(why) = e.state() else {
+        panic!("{:?}", e.state())
+    };
+    assert!(why.contains("no.such.pref"), "{why}");
+    assert_eq!(e.warming(), None);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}

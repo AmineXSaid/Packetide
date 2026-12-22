@@ -23,7 +23,7 @@ Packetide handles **both** offline multi-GB analysis and day-one Windows live ca
                     [Rust Core: packetide-core]       [Isolated Worker: worker\packetide-worker.exe]
                      • Pass 0 sequential ReadFile      • Custom CMake libwireshark build (/MD, GPLv2+)
                      • sections.idx + frames.idx       • Single Stateful Worker (4,096-pkt interleaved slices)
-                     • Immutable protos.roarchunk      • Temporary Provisional Peek Worker (>500k jump ahead)
+                     • Immutable protos.roarchunk      • Temporary Provisional Peek Worker (>64k jump ahead)
                      • Self-contained 4096-row cols.lz4• 3-hook dense owner_proto bitset + dfw_semcheck AST pruner
                      • Sound Upper(F) pruner & SIMD    • Generic follow/eo/taps/prefs/UAT/Decode As/DSB
                                     └──────────────┬──────────────┘
@@ -105,7 +105,7 @@ Because `libwireshark.dll` in `C:\Program Files\Wireshark` lacks headers, `.lib`
 ### Single Stateful Worker + Cooperative Slice Interleaving
 Instead of keeping two heavy `libwireshark` sessions permanently resident with diverging `pfd`/TLS/reassembly state:
 - **One Stateful Worker** runs Pass 1 in **4,096-frame slices** (~15–25 ms per slice) and services interactive UI RPCs (`get_tree_children`, `get_tvb_bytes`, `follow`) **between slices** directly against the live `epan_t` session (`visited = 1`) — guaranteeing full decryption and stream state for every inspected frame.
-- **Temporary Provisional Peek Worker:** Spawned **only** when the user jumps >500,000 frames ahead of the Pass 1 frontier before Pass 1 catches up. Results from this worker are strictly badged **`Provisional`** in the UI, **never persisted to `cols.lz4`**, and the process is shut down once Pass 1 completes to reclaim ~300 MB RAM.
+- **Temporary Provisional Peek Worker:** Spawned **only** when the user jumps >65,536 frames (about a second of Pass 1, about what starting this worker costs) ahead of the Pass 1 frontier, or of the session rebuild after an instant reopen, before it catches up. Results from this worker are strictly badged **`Provisional`** in the UI, **never persisted to `cols.lz4`**, and the process is shut down once Pass 1 completes to reclaim ~300 MB RAM.
 
 ### Crash Quarantine & Replay Recovery
 1. Before each `epan_dissect_run()`, the worker writes `current_frame_id` into a 64-byte shared-memory atomic breadcrumb.

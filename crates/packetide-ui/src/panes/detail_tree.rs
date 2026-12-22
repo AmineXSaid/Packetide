@@ -106,7 +106,14 @@ fn build(sel: &Selected) -> Vec<Node> {
             e.cap_len,
             e.cap_len as u64 * 8
         )),
-        leaf(format!("Block type: {}", block_kind_name(e.block_kind()))),
+        leaf(format!(
+            "Block type: {}",
+            if e.is_non_packet() {
+                "Record (custom block, journal entry or event; not a packet)"
+            } else {
+                block_kind_name(e.block_kind())
+            }
+        )),
         leaf(format!("File offset: 0x{:x}", e.block_offset())),
     ]);
     vec![Node {

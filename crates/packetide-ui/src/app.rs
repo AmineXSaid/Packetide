@@ -464,6 +464,8 @@ impl Shell {
     }
 
     fn reset_analyzer(&mut self, cx: &mut Context<Self>) {
+        // A late bytes reply must not paint the previous file into the new one.
+        self._selected_task = None;
         self.capture = None;
         self.job = None;
         self.rows_fx = RowsFx::Idle;
@@ -678,6 +680,7 @@ impl Shell {
             return;
         };
         let Some(f) = frame else {
+            self._selected_task = None;
             self.details
                 .update(cx, |d, cx| d.set_selected(None, None, cx));
             self.hex.update(cx, |h, cx| h.set_bytes(None, cx));
@@ -1044,9 +1047,21 @@ impl Shell {
         cx.notify();
     }
 
-    /// Runs `text` in the worker over the packets dissected so far, showing matches as they
-    /// stream in once the grace period has passed.
+    /// Runs `text` in the worker, showing matches as they stream in once the grace period
+    /// has passed. The worker filters only once the whole file is dissected (as Wireshark
+    /// does), so while it still is, say what the wait is for.
     fn apply_engine_filter(&mut self, d: Arc<Dissection>, text: String, cx: &mut Context<Self>) {
+        let mut wait_gen = None;
+        if d.is_busy() && !d.engine.is_live() {
+            let g = self.next_gen();
+            wait_gen = Some(g);
+            self.filter_msg = Some((
+                "Filtering starts once every packet is dissected; a packet can match because of packets after it."
+                    .into(),
+                PALETTE().muted,
+                g,
+            ));
+        }
         let gen_ = self.next_gen();
         let scanned = Arc::new(AtomicU64::new(0));
         let (tx, rx) = async_channel::unbounded::<FilterEvent>();
@@ -1097,7 +1112,7 @@ impl Shell {
                             });
                         }
                     }
-                    Some(FilterEvent::Done { scanned_to, cancelled, error, .. }) => {
+                    Some(FilterEvent::Done { scanned_to, cancelled, one_pass, error, .. }) => {
                         let _ = started;
                         let out = match (cancelled, error) {
                             (true, _) => None,
@@ -1107,7 +1122,18 @@ impl Shell {
                         let _ = this.update(cx, |this, cx| {
                             let total = this.capture.as_ref().map_or(0, |c| c.frame_count());
                             this.finish_filter(gen_, text.clone(), out, cx);
-                            if scanned_to < total && this.filter_msg.is_none() {
+                            if this.filter_msg.as_ref().is_some_and(|m| Some(m.2) == wait_gen) {
+                                this.filter_msg = None;
+                            }
+                            if one_pass && !cancelled && this.filter_msg.is_none() {
+                                let g = this.next_gen();
+                                this.filter_msg = Some((
+                                    "Filtered as packets arrived. A packet can match differently once later packets are known; apply again after the capture stops."
+                                        .into(),
+                                    PALETTE().muted,
+                                    g,
+                                ));
+                            } else if scanned_to < total && this.filter_msg.is_none() {
                                 let g = this.next_gen();
                                 this.filter_msg = Some((
                                     format!(

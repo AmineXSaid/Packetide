@@ -4,10 +4,22 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+/// The worker and Wireshark's test/captures folder, from PACKETIDE_WORKER and
+/// PACKETIDE_CORPUS. Without them the test is skipped (it says so), unless
+/// PACKETIDE_REQUIRE_WORKER is set, as CI does: then it fails.
 pub fn setup() -> Option<(PathBuf, PathBuf)> {
-    let w: PathBuf = std::env::var_os("PACKETIDE_WORKER")?.into();
-    let c: PathBuf = std::env::var_os("PACKETIDE_CORPUS")?.into();
-    Some((w, c))
+    let w = std::env::var_os("PACKETIDE_WORKER").map(PathBuf::from);
+    let c = std::env::var_os("PACKETIDE_CORPUS").map(PathBuf::from);
+    match (w, c) {
+        (Some(w), Some(c)) => Some((w, c)),
+        _ if std::env::var_os("PACKETIDE_REQUIRE_WORKER").is_some() => {
+            panic!("PACKETIDE_REQUIRE_WORKER is set but PACKETIDE_WORKER or PACKETIDE_CORPUS isn't")
+        }
+        _ => {
+            eprintln!("skipped: set PACKETIDE_WORKER and PACKETIDE_CORPUS");
+            None
+        }
+    }
 }
 
 pub fn tmp(name: &str) -> PathBuf {

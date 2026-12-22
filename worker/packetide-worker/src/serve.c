@@ -25,6 +25,7 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <signal.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
@@ -249,6 +250,15 @@ static void breadcrumb_open(const char *path)
 	}
 }
 
+#ifdef _WIN32
+/* abort() exits with code 3 on Windows, which is also WS_EXIT_INVALID_FILE; exit with an
+ * unambiguous crash code instead (the app's is_crash knows it). */
+static void abort_exit(int sig _U_) { _exit(PI_EXIT_ABORT); }
+#endif
+
+/* The capture is still being written: filters run on what's there (one pass). */
+static bool g_live;
+
 static uint32_t g_test_crash_frame; /* PACKETIDE_TEST_CRASH_FRAME: crash in Pass 1 on this frame */
 
 static inline void breadcrumb(uint32_t phase, uint32_t frame)
@@ -264,12 +274,28 @@ static inline void breadcrumb(uint32_t phase, uint32_t frame)
 	}
 }
 
+/* A deliberate stop (bad option, unreadable file): the app shouldn't restart us. */
+static int deliberate_exit(int code)
+{
+	breadcrumb(5, 0);
+	return code;
+}
+
 /* ---------- session ---------- */
 
 static capture_file cf;
 static int col_src = -1, col_dst = -1, col_proto = -1, col_info = -1;
 static int hf_expert_severity = -1;
 static GHashTable *g_skip; /* quarantined frames (GUINT_TO_POINTER) */
+/* Frames whose tree or filter dissection crashed: Pass 1 still dissects them (it didn't
+ * crash there), but trees and filters don't. */
+static GHashTable *g_skip_visited;
+
+static bool skipped_visited(uint32_t frame)
+{
+	return (g_skip && g_hash_table_contains(g_skip, GUINT_TO_POINTER(frame))) ||
+	       (g_skip_visited && g_hash_table_contains(g_skip_visited, GUINT_TO_POINTER(frame)));
+}
 /* --peek: no Pass 1; frames are dissected on their own from the offset the app sends.
  * Results lack cross-frame state and the app badges them Provisional. */
 static bool g_peek;
@@ -544,6 +570,14 @@ static char *sel_load(uint32_t frame, uint64_t file_off)
 		char *err_info = NULL;
 		if (!wtap_seek_read(cf.provider.wth, (int64_t)file_off, &sel.rec, &err, &err_info))
 			return read_error(frame, err, err_info);
+		/* Each peek dissects one frame on its own: start from a fresh session so state
+		 * from earlier peeks (conversations, analysis) doesn't leak into this one. The
+		 * name and secrets callbacks replay what the file has given so far. */
+		epan_free(cf.epan);
+		cf.epan = session_epan_new();
+		wtap_set_cb_new_ipv4(cf.provider.wth, add_ipv4_name);
+		wtap_set_cb_new_ipv6(cf.provider.wth, (wtap_new_ipv6_callback_t)add_ipv6_name);
+		wtap_set_cb_new_secrets(cf.provider.wth, secrets_wtap_callback);
 		frame_data_destroy(&g_peek_fd);
 		frame_data_init(&g_peek_fd, frame, &sel.rec, (int64_t)file_off, 0);
 		nstime_t elapsed = NSTIME_INIT_ZERO;
@@ -563,7 +597,7 @@ static char *sel_load(uint32_t frame, uint64_t file_off)
 	if (fd == NULL) return g_strdup_printf("frame %u is not dissected yet", frame);
 	sel.frame = frame;
 	sel.nodes = g_array_new(FALSE, FALSE, sizeof(tnode_t));
-	sel.quarantined = g_skip && g_hash_table_contains(g_skip, GUINT_TO_POINTER(frame));
+	sel.quarantined = skipped_visited(frame);
 	if (sel.quarantined) return NULL;
 	int err = 0;
 	char *err_info = NULL;
@@ -735,7 +769,9 @@ static void filter_done(uint32_t req, uint32_t scanned_to, uint32_t matched, boo
 	put_u32(b, req);
 	put_u32(b, scanned_to);
 	put_u32(b, matched);
-	put_u8(b, cancelled ? 1 : 0);
+	/* bit0 cancelled; bit1 one pass: the file wasn't fully read yet (live capture), so
+	 * frames were filtered without knowing what comes after them. */
+	put_u8(b, (cancelled ? 1 : 0) | (g_pass1_done ? 0 : 2));
 	put_str(b, error);
 	msg_send(b);
 }
@@ -826,6 +862,10 @@ static bool job_step(fjob_t *j, uint32_t budget, bool more_coming)
 {
 	const uint32_t total = cf.count;
 	if (j->df == NULL) { /* empty filter: everything matches */
+		if ((uint32_t)g_atomic_int_get(&g_cancel_req) == j->req) {
+			job_finish(j, true, NULL);
+			return false;
+		}
 		for (; j->next <= total && budget > 0; j->next++, budget--) {
 			g_array_append_val(j->matches, j->next);
 			j->matched++;
@@ -850,7 +890,7 @@ static bool job_step(fjob_t *j, uint32_t budget, bool more_coming)
 			break;
 		}
 		if (j->upper && fn <= j->upper_frames && !((j->upper[idx >> 6] >> (idx & 63)) & 1)) continue;
-		if (g_skip && g_hash_table_contains(g_skip, GUINT_TO_POINTER(fn))) continue;
+		if (skipped_visited(fn)) continue;
 		frame_data *fd = frame_data_sequence_find(cf.provider.frames, fn);
 		if (!fd) continue;
 		int err = 0;
@@ -927,6 +967,8 @@ static void send_hello(void)
 	pref_t *kp = tls ? prefs_find_preference(tls, "keylog_file") : NULL;
 	if (kp) keylog = prefs_get_string_value(kp, pref_current);
 	struct { uint8_t kind; const char *path; } in[] = {
+		/* The worker and its libraries: a rebuild invalidates the cache. */
+		{ 0, get_progfile_dir() },
 		{ 0, profile },
 		{ 0, get_datafile_dir(env) },
 		{ 1, get_plugins_pers_dir_with_version(env) },
@@ -1001,13 +1043,23 @@ packetide_serve_main(int argc, char *argv[])
 	const char *crumb_path = NULL;
 	GSList *prefs_o = NULL;
 	g_skip = g_hash_table_new(g_direct_hash, g_direct_equal);
+	g_skip_visited = g_hash_table_new(g_direct_hash, g_direct_equal);
+	/* The breadcrumb first, so even an early failure leaves a deliberate-exit mark. */
+	for (int i = 2; i + 1 < argc; i++)
+		if (strcmp(argv[i], "--breadcrumb") == 0) breadcrumb_open(argv[i + 1]);
 
 	for (int i = 2; i < argc; i++) {
 		if (strcmp(argv[i], "--breadcrumb") == 0 && i + 1 < argc) {
 			crumb_path = argv[++i];
+			(void)crumb_path; /* opened above */
 		} else if (strcmp(argv[i], "--skip") == 0 && i + 1 < argc) {
 			uint32_t f;
 			if (ws_strtou32(argv[++i], NULL, &f)) g_hash_table_add(g_skip, GUINT_TO_POINTER(f));
+		} else if (strcmp(argv[i], "--skip-visited") == 0 && i + 1 < argc) {
+			uint32_t f;
+			if (ws_strtou32(argv[++i], NULL, &f)) g_hash_table_add(g_skip_visited, GUINT_TO_POINTER(f));
+		} else if (strcmp(argv[i], "--live") == 0) {
+			g_live = true;
 		} else if (strcmp(argv[i], "--peek") == 0) {
 			g_peek = true;
 		} else if (strcmp(argv[i], "--prune") == 0) {
@@ -1020,13 +1072,17 @@ packetide_serve_main(int argc, char *argv[])
 			pcap_path = argv[i];
 		} else {
 			fprintf(stderr, "packetide-worker --serve: unknown argument %s\n", argv[i]);
-			return WS_EXIT_INVALID_OPTION;
+			return deliberate_exit(WS_EXIT_INVALID_OPTION);
 		}
 	}
 	if (pcap_path == NULL) {
 		fprintf(stderr, "usage: packetide-worker --serve <capture> [--breadcrumb <file>] [--skip N]... [--emit-from N] [-o pref:value]...\n");
-		return WS_EXIT_INVALID_OPTION;
+		return deliberate_exit(WS_EXIT_INVALID_OPTION);
 	}
+#ifdef _WIN32
+	signal(SIGABRT, abort_exit);
+	_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+#endif
 	const char *crash = g_getenv("PACKETIDE_TEST_CRASH_FRAME");
 	if (crash) ws_strtou32(crash, NULL, &g_test_crash_frame);
 
@@ -1043,9 +1099,8 @@ packetide_serve_main(int argc, char *argv[])
 	g_out = fdopen(proto_fd, "wb");
 	signal(SIGPIPE, SIG_IGN);
 #endif
-	if (g_out == NULL) return WS_EXIT_INIT_FAILED;
+	if (g_out == NULL) return deliberate_exit(WS_EXIT_INIT_FAILED);
 	setvbuf(g_out, NULL, _IOFBF, 1 << 20);
-	if (crumb_path) breadcrumb_open(crumb_path);
 
 	setlocale(LC_ALL, "");
 	g_set_prgname("packetide-worker");
@@ -1060,7 +1115,7 @@ packetide_serve_main(int argc, char *argv[])
 	ws_init_version_info("PacketideWorker", application_flavor_name_proper(),
 			     application_get_vcs_version_info, NULL, NULL);
 	char *sock_err = ws_init_sockets();
-	if (sock_err) { fprintf(stderr, "ws_init_sockets: %s\n", sock_err); g_free(sock_err); return WS_EXIT_INIT_FAILED; }
+	if (sock_err) { fprintf(stderr, "ws_init_sockets: %s\n", sock_err); g_free(sock_err); return deliberate_exit(WS_EXIT_INIT_FAILED); }
 
 	timestamp_set_type(TS_RELATIVE);
 	timestamp_set_seconds_type(TS_SECONDS_DEFAULT);
@@ -1077,7 +1132,7 @@ packetide_serve_main(int argc, char *argv[])
 	app_data.num_cols = application_num_columns();
 	app_data.register_func = register_all_protocols;
 	app_data.handoff_func = register_all_protocol_handoffs;
-	if (!epan_init(NULL, NULL, true, &app_data)) { fprintf(stderr, "epan_init failed\n"); return WS_EXIT_INIT_FAILED; }
+	if (!epan_init(NULL, NULL, true, &app_data)) { fprintf(stderr, "epan_init failed\n"); return deliberate_exit(WS_EXIT_INIT_FAILED); }
 
 	e_prefs *prefs_p = epan_load_settings();
 	for (GSList *it = prefs_o; it; it = it->next) {
@@ -1085,7 +1140,7 @@ packetide_serve_main(int argc, char *argv[])
 		if (prefs_set_pref((char *)it->data, &errmsg) != PREFS_SET_OK) {
 			fprintf(stderr, "invalid -o %s%s%s\n", (char *)it->data, errmsg ? ": " : "", errmsg ? errmsg : "");
 			g_free(errmsg);
-			return WS_EXIT_INVALID_OPTION;
+			return deliberate_exit(WS_EXIT_INVALID_OPTION);
 		}
 	}
 	prefs_apply_all();
@@ -1127,7 +1182,7 @@ packetide_serve_main(int argc, char *argv[])
 		send_error(0, m);
 		g_free(m);
 		g_free(err_info);
-		return WS_EXIT_INVALID_FILE;
+		return deliberate_exit(WS_EXIT_INVALID_FILE);
 	}
 	cf.provider.wth = wth;
 	cf.filename = g_strdup(pcap_path);
@@ -1147,7 +1202,7 @@ packetide_serve_main(int argc, char *argv[])
 
 	wtap_rec_init(&g_p1_rec, DEFAULT_INIT_BUFFER_SIZE_2048);
 	wtap_rec_init(&sel.rec, DEFAULT_INIT_BUFFER_SIZE_2048);
-	g_p1_edt = epan_dissect_new(cf.epan, true, false);
+	if (!g_peek) g_p1_edt = epan_dissect_new(cf.epan, true, false); /* peek replaces cf.epan per request */
 
 	g_requests = g_async_queue_new();
 	g_thread_new("requests", reader_thread, NULL);
@@ -1161,8 +1216,17 @@ packetide_serve_main(int argc, char *argv[])
 		if (!running) break;
 
 		const bool pass1_can_run = !g_peek && !g_pass1_done && cf.count < available;
-		if (g_job && !job_step(g_job, SLICE_FRAMES, pass1_can_run)) g_job = NULL;
-		if (g_job && g_job->next <= cf.count) continue; /* more to filter right now */
+		if (g_job && (uint32_t)g_atomic_int_get(&g_cancel_req) == g_job->req) {
+			job_finish(g_job, true, NULL);
+			g_job = NULL;
+		}
+		/* A filter needs the whole file dissected first, as `tshark -2` does: reassembly
+		 * and conversation state for a frame can come from frames after it. It waits for
+		 * Pass 1, unless the capture is live and Pass 1 can't go further now:
+		 * then it filters what there is and says it was one pass. */
+		const bool job_may_run = g_pass1_done || (g_live && !pass1_can_run);
+		if (g_job && job_may_run && !job_step(g_job, SLICE_FRAMES, false)) g_job = NULL;
+		if (g_job && job_may_run && g_job->next <= cf.count) continue; /* more to filter now */
 
 		if (pass1_can_run) {
 			uint32_t want = available - cf.count;
@@ -1172,6 +1236,8 @@ packetide_serve_main(int argc, char *argv[])
 			bool more = pass1_slice(want);
 			if (!more && available == UINT32_MAX) {
 				g_pass1_done = true;
+				/* A tree built during Pass 1 lacked what later frames add. */
+				sel_clear();
 				epan_dissect_free(g_p1_edt);
 				g_p1_edt = NULL;
 				postseq_cleanup_all_protocols();

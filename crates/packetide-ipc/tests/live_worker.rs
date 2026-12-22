@@ -5,10 +5,18 @@ use packetide_ipc::*;
 use std::io::BufReader;
 use std::process::{Command, Stdio};
 
+/// Skipped without PACKETIDE_WORKER and PACKETIDE_CORPUS, unless PACKETIDE_REQUIRE_WORKER
+/// is set (CI): then it fails.
 fn setup() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    let w = std::env::var_os("PACKETIDE_WORKER")?.into();
-    let c: std::path::PathBuf = std::env::var_os("PACKETIDE_CORPUS")?.into();
-    Some((w, c))
+    let w = std::env::var_os("PACKETIDE_WORKER").map(std::path::PathBuf::from);
+    let c = std::env::var_os("PACKETIDE_CORPUS").map(std::path::PathBuf::from);
+    match (w, c) {
+        (Some(w), Some(c)) => Some((w, c)),
+        _ if std::env::var_os("PACKETIDE_REQUIRE_WORKER").is_some() => {
+            panic!("PACKETIDE_REQUIRE_WORKER is set but PACKETIDE_WORKER or PACKETIDE_CORPUS isn't")
+        }
+        _ => None,
+    }
 }
 
 #[test]
@@ -155,6 +163,7 @@ fn serve_dissects_answers_and_filters() {
                 matched,
                 cancelled,
                 error,
+                ..
             } => {
                 assert_eq!(
                     (scanned_to, matched, cancelled, error.as_str()),

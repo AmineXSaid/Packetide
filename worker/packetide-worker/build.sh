@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Builds packetide-worker (and the matching tshark the oracle compares against) from the
-# pinned Wireshark release plus Packetide's patch, then optionally stages a relocatable
-# worker folder for the app.
+# Builds packetide-worker from the pinned Wireshark release plus Packetide's patch, and
+# tshark from the same release *without* the patch (the oracle's reference, so a change the
+# patch makes to dissection shows up), then optionally stages a relocatable worker folder.
 #
 #   worker/packetide-worker/build.sh [--work DIR] [--stage DIR] [--jobs N] [--no-tshark]
 #
 #   --work DIR    where the source, build tree and download live (default: target/wireshark)
 #   --stage DIR   copy the worker, its libraries and data files to DIR/worker, the folder
-#                 the app looks for next to its executable (see packetide-engine::find_worker)
+#                 the app looks for next to its executable (see packetide-engine::find_worker);
+#                 tshark is not staged (it isn't shipped)
 #   --jobs N      parallel build jobs (default: all CPUs)
-#   --no-tshark   don't build tshark (only needed by `cargo xtask oracle`)
+#   --no-tshark   don't build tshark (only needed by `cargo xtask oracle`; it is at
+#                 WORK/vanilla/build/run/tshark)
 #
 # Re-running is incremental: the download is reused once its checksum matches, and the patch
-# is applied only if it isn't already.
+# is applied only if it isn't already. A source tree with any other change is re-extracted.
 #
 # Linux build dependencies (Ubuntu 24.04 names): cmake ninja-build gcc g++ flex bison perl
 # python3 libglib2.0-dev libpcre2-dev zlib1g-dev libgcrypt20-dev libc-ares-dev libpcap-dev
@@ -40,17 +42,26 @@ while [ $# -gt 0 ]; do
 	--stage) stage="$2"; shift 2 ;;
 	--jobs) jobs="$2"; shift 2 ;;
 	--no-tshark) tshark=0; shift ;;
-	-h | --help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	-h | --help) sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "build.sh: unknown option $1 (try --help)" >&2; exit 2 ;;
 	esac
 done
 
-for tool in cmake ninja curl sha256sum tar patch; do
+for tool in cmake ninja curl sha256sum tar xz patch; do
 	command -v "$tool" >/dev/null || { echo "build.sh: $tool is required" >&2; exit 1; }
 done
 
 mkdir -p "$work"
 work="$(cd "$work" && pwd)"
+# --stage replaces DIR/worker: never let that be (or contain) these sources.
+if [ -n "$stage" ]; then
+	mkdir -p "$stage"
+	dest_real="$(cd "$stage" && pwd -P)/worker"
+	here_real="$(cd "$here" && pwd -P)"
+	case "$here_real/" in
+	"$dest_real"/*) echo "build.sh: --stage $stage would delete the worker sources" >&2; exit 2 ;;
+	esac
+fi
 tarball="$work/wireshark-${WS_VERSION}.tar.xz"
 src="$work/wireshark-${WS_VERSION}"
 build="$work/build"
@@ -74,6 +85,14 @@ extract() {
 	echo "$WS_SHA256" > "$stamp"
 }
 if [ ! -f "$stamp" ] || [ "$(cat "$stamp")" != "$WS_SHA256" ]; then
+	extract
+fi
+# Files changed by hand (outside the patch) mean the build wouldn't be the release + patch.
+patched_files() { sed -n 's|^+++ b/\([^[:space:]]*\).*|wireshark-'"$WS_VERSION"'/\1|p' "$patch_file"; }
+stray="$(tar -dJf "$tarball" -C "$work" 2>&1 | sed -n 's/^\([^:]*\): .*/\1/p' | sort -u |
+	grep -vxF -f <(patched_files) || true)"
+if [ -n "$stray" ]; then
+	echo "==> source tree has changes outside the patch ($(echo "$stray" | head -1) ...)"
 	extract
 fi
 
@@ -114,13 +133,38 @@ cmake_args=(
 echo "==> configuring"
 cmake "${cmake_args[@]}" >"$work/cmake.log" 2>&1 || { tail -30 "$work/cmake.log" >&2; exit 1; }
 
-targets=(packetide-worker copy_data_files)
-[ "$tshark" = 1 ] && targets+=(tshark)
-echo "==> building ${targets[*]} with $jobs jobs (log: $work/ninja.log)"
-ninja -C "$build" -j "$jobs" "${targets[@]}" >"$work/ninja.log" 2>&1 || { tail -40 "$work/ninja.log" >&2; exit 1; }
+echo "==> building packetide-worker with $jobs jobs (log: $work/ninja.log)"
+ninja -C "$build" -j "$jobs" packetide-worker copy_data_files >"$work/ninja.log" 2>&1 ||
+	{ tail -40 "$work/ninja.log" >&2; exit 1; }
 
 run="$build/run"
 echo "==> built $run/packetide-worker"
+
+# 3b. The oracle's reference: tshark from the unpatched release.
+if [ "$tshark" = 1 ]; then
+	vwork="$work/vanilla"
+	vsrc="$vwork/wireshark-${WS_VERSION}"
+	vstamp="$vsrc/.packetide-source"
+	mkdir -p "$vwork"
+	vstray=""
+	[ -f "$vstamp" ] && [ "$(cat "$vstamp")" = "$WS_SHA256" ] &&
+		vstray="$(tar -dJf "$tarball" -C "$vwork" 2>&1 | head -1)"
+	if [ ! -f "$vstamp" ] || [ "$(cat "$vstamp")" != "$WS_SHA256" ] || [ -n "$vstray" ]; then
+		echo "==> extracting the unpatched release for tshark"
+		rm -rf -- "$vsrc"
+		tar -xJf "$tarball" -C "$vwork"
+		echo "$WS_SHA256" > "$vstamp"
+	fi
+	vargs=("${cmake_args[@]}")
+	vargs[3]="$vsrc"
+	vargs[5]="$vwork/build"
+	echo "==> configuring unpatched tshark"
+	cmake "${vargs[@]}" >"$vwork/cmake.log" 2>&1 || { tail -30 "$vwork/cmake.log" >&2; exit 1; }
+	echo "==> building unpatched tshark (log: $vwork/ninja.log)"
+	ninja -C "$vwork/build" -j "$jobs" tshark copy_data_files >"$vwork/ninja.log" 2>&1 ||
+		{ tail -40 "$vwork/ninja.log" >&2; exit 1; }
+	echo "==> built $vwork/build/run/tshark (PACKETIDE_TSHARK for cargo xtask oracle)"
+fi
 
 # 4. Optional: a self-contained worker folder (binaries find their libraries via $ORIGIN).
 if [ -n "$stage" ]; then
@@ -129,7 +173,6 @@ if [ -n "$stage" ]; then
 	rm -rf "$dest"
 	mkdir -p "$dest"
 	cp -a "$run"/packetide-worker "$run"/lib*.so* "$dest"/
-	[ "$tshark" = 1 ] && cp -a "$run/tshark" "$dest"/
 	cp -a "$run/share" "$dest"/
 	[ -d "$run/plugins" ] && cp -a "$run/plugins" "$dest"/
 	cp -a "$src/COPYING" "$dest/COPYING.wireshark"

@@ -9,7 +9,6 @@ const T: Duration = Duration::from_secs(20);
 #[test]
 fn pass1_sidecars_requests_and_instant_reopen() {
     let Some((worker, corpus)) = setup() else {
-        eprintln!("skipped: set PACKETIDE_WORKER and PACKETIDE_CORPUS");
         return;
     };
     let cap = corpus.join("http-ooo.pcap");

@@ -134,6 +134,7 @@ fn every_request_and_message_round_trips() {
             scanned_to: 12,
             matched: 3,
             cancelled: false,
+            one_pass: true,
             error: String::new(),
         },
         Message::Error {

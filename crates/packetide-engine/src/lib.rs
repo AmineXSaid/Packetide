@@ -36,8 +36,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-/// Jumps further than this past the Pass 1 frontier are answered by the peek worker.
-pub const PEEK_DISTANCE: u64 = 500_000;
+/// Requests further than this past the session frontier (Pass 1, or the rebuild after an
+/// instant reopen) are answered by the peek worker instead of waiting. About a second of
+/// Pass 1, which is about what starting the peek worker costs.
+pub const PEEK_DISTANCE: u64 = 65_536;
 /// Give up quarantining after this many worker crashes in one session.
 pub const MAX_QUARANTINE: usize = 32;
 const META: &str = "pass1.meta";
@@ -120,6 +122,9 @@ pub enum FilterEvent {
         scanned_to: u64,
         matched: u64,
         cancelled: bool,
+        /// Filtered before the whole file was read (live capture): matches can change
+        /// once later frames are known. Otherwise filters wait for the whole file.
+        one_pass: bool,
         error: Option<String>,
     },
 }
@@ -160,6 +165,12 @@ struct Shared {
     protos: Mutex<Vec<String>>,
     state: Mutex<Pass1State>,
     quarantined: Mutex<Vec<u32>>,
+    /// Frames whose tree or filter dissection crashed: Pass 1 keeps them, trees and
+    /// filters skip them (1-based).
+    visited_quarantined: Mutex<Vec<u32>>,
+    /// Which worker answered the roots of the frame whose tree is open: child ids only
+    /// mean something to that worker.
+    tree_src: Mutex<Option<(u64, bool)>>,
     advance: AtomicU32,
     fields: Mutex<Option<Arc<Vec<Field>>>>,
     shutting_down: AtomicBool,
@@ -189,6 +200,10 @@ impl Engine {
     /// Starts dissecting `cfg.capture`. `wake` runs (on a background thread) whenever
     /// rows, state or replies change.
     pub fn start(cfg: EngineConfig, wake: impl Fn() + Send + Sync + 'static) -> io::Result<Engine> {
+        // The worker runs from its own folder: relative paths would point elsewhere.
+        let mut cfg = cfg;
+        cfg.capture = std::path::absolute(&cfg.capture)?;
+        cfg.cache_dir = std::path::absolute(&cfg.cache_dir)?;
         let dir = cfg.cache_dir.clone();
         std::fs::create_dir_all(&dir)?;
         let stamp = capture_stamp(&cfg.capture);
@@ -200,6 +215,10 @@ impl Engine {
                 && m.stamp == stamp
                 && m.prefs == prefs_key(&cfg.prefs)
                 && m.config == config_key(&m.inputs)
+                && match (&m.blake3, pass0_blake3(&cfg.cache_dir)) {
+                    (Some(a), Some(b)) => *a == b,
+                    _ => true,
+                }
         });
         if !key_ok {
             for f in SIDECARS {
@@ -211,7 +230,6 @@ impl Engine {
             && meta.as_ref().is_some_and(|m| m.complete)
             && ColsReader::open(&dir)
                 .is_ok_and(|r| Some(r.rows()) == meta.as_ref().map(|m| m.frames));
-
         let s = Arc::new(Shared {
             wake: Arc::new(wake),
             main: Mutex::new(None),
@@ -228,6 +246,12 @@ impl Engine {
                     .map(|m| m.quarantined.clone())
                     .unwrap_or_default(),
             ),
+            visited_quarantined: Mutex::new(
+                meta.as_ref()
+                    .map(|m| m.visited_quarantined.clone())
+                    .unwrap_or_default(),
+            ),
+            tree_src: Mutex::new(None),
             advance: AtomicU32::new(if cfg.live || cfg.start_paused {
                 0
             } else {
@@ -298,6 +322,11 @@ impl Engine {
         self.s.state.lock().unwrap().clone()
     }
 
+    /// A live capture that is still running (filters then work in one pass).
+    pub fn is_live(&self) -> bool {
+        self.s.cfg.live && self.s.advance.load(Ordering::Relaxed) != u32::MAX
+    }
+
     /// While the worker is rebuilding its session after an instant reopen:
     /// `Some((frames re-dissected, total))`. Trees near the end come from the peek worker
     /// (provisional) and filters stream as it goes.
@@ -306,6 +335,7 @@ impl Engine {
         let done = self.s.session.load(Ordering::Acquire);
         (self.state() != Pass1State::Running
             && !self.s.session_done.load(Ordering::Acquire)
+            && self.s.main.lock().unwrap().is_some()
             && done < total)
             .then_some((done, total))
     }
@@ -318,13 +348,18 @@ impl Engine {
 
     /// Frames (0-based) whose dissection crashed the worker and were skipped.
     pub fn quarantined(&self) -> Vec<u64> {
-        self.s
+        let mut v: Vec<u64> = self
+            .s
             .quarantined
             .lock()
             .unwrap()
             .iter()
+            .chain(self.s.visited_quarantined.lock().unwrap().iter())
             .map(|&f| f as u64 - 1)
-            .collect()
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
     }
 
     /// Canonical protocol filter names by dense id (from the worker's registry).
@@ -350,10 +385,17 @@ impl Engine {
             r.refresh(dir)?;
         }
         if block < r.blocks() {
-            return r.read_block(block).map(Some);
+            return r.read_block(block).map(Some).inspect_err(|e| {
+                if e.kind() == io::ErrorKind::InvalidData {
+                    // A damaged sidecar (power loss, disk error): rebuild it next time.
+                    let _ = std::fs::remove_file(dir.join(META));
+                }
+            });
         }
         drop(g);
+        // Rows and the tail change together under the tail lock (see on_slice).
         let tail = self.s.tail.lock().unwrap();
+        let rows = self.rows();
         Ok(
             (!tail.is_empty() && block == (rows - tail.len() as u64) as usize / BLOCK_ROWS)
                 .then(|| cols::block_from_rows(&tail)),
@@ -369,7 +411,13 @@ impl Engine {
         parent: u32,
         timeout: Duration,
     ) -> io::Result<Tree> {
-        let peek = self.use_peek(frame);
+        // Child ids belong to the worker that numbered the roots: ask that one again.
+        let src = *self.s.tree_src.lock().unwrap();
+        let peek = match src {
+            Some((f, peek)) if parent != 0 && f == frame => peek,
+            _ => self.use_peek(frame),
+        };
+        let provisional = self.provisional(peek);
         let m = self.s.call(peek, timeout, |req| Request::Tree {
             req,
             frame: frame as u32 + 1,
@@ -377,16 +425,19 @@ impl Engine {
             parent,
         })?;
         match m {
-            Message::Tree { nodes, .. } => Ok(Tree {
-                nodes,
-                provisional: peek,
-            }),
+            Message::Tree { nodes, .. } => {
+                if parent == 0 {
+                    *self.s.tree_src.lock().unwrap() = Some((frame, peek));
+                }
+                Ok(Tree { nodes, provisional })
+            }
             other => Err(reply_error(other)),
         }
     }
 
     pub fn bytes(&self, frame: u64, file_off: u64, timeout: Duration) -> io::Result<Bytes> {
         let peek = self.use_peek(frame);
+        let provisional = self.provisional(peek);
         let m = self.s.call(peek, timeout, |req| Request::Bytes {
             req,
             frame: frame as u32 + 1,
@@ -395,7 +446,7 @@ impl Engine {
         match m {
             Message::Bytes { sources, .. } => Ok(Bytes {
                 sources,
-                provisional: peek,
+                provisional,
             }),
             other => Err(reply_error(other)),
         }
@@ -463,6 +514,7 @@ impl Engine {
                 scanned_to: 0,
                 matched: 0,
                 cancelled: false,
+                one_pass: false,
                 error: Some("the dissection engine isn't running".into()),
             });
         }
@@ -473,6 +525,12 @@ impl Engine {
         self.s.send_main(&Request::Cancel { req });
     }
 
+    /// An answer is provisional unless the stateful worker has read the whole file: until
+    /// then a frame's tree can still change (reassembly, conversations, decryption).
+    fn provisional(&self, peek: bool) -> bool {
+        peek || !self.s.session_done.load(Ordering::Acquire)
+    }
+
     fn use_peek(&self, frame: u64) -> bool {
         !self.s.session_done.load(Ordering::Acquire)
             && frame >= self.s.session.load(Ordering::Acquire) + self.s.cfg.peek_distance
@@ -480,29 +538,44 @@ impl Engine {
 }
 
 impl Drop for Engine {
+    /// Returns at once: the workers are told to quit and reaped on a background thread,
+    /// so closing a capture never stalls the UI.
     fn drop(&mut self) {
         self.s.shutting_down.store(true, Ordering::Release);
         let main = self.s.main.lock().unwrap().take();
         let peek = self.s.peek.lock().unwrap().proc.take();
-        let mut procs: Vec<WorkerProc> = main.into_iter().chain(peek).collect();
-        for p in &mut procs {
-            let _ = Request::Quit.write_to(&mut p.stdin);
+        let procs: Vec<WorkerProc> = main.into_iter().chain(peek).collect();
+        if procs.is_empty() {
+            return;
         }
-        // Closing stdin is the worker's other stop signal.
-        let mut children: Vec<_> = procs.into_iter().map(|p| p.child).collect();
-        // Give them a moment to exit cleanly, then make sure they're gone.
-        for _ in 0..50 {
-            if children
-                .iter_mut()
-                .all(|c| c.try_wait().ok().flatten().is_some())
-            {
-                break;
+        let reap = move || {
+            let mut procs = procs;
+            for p in &mut procs {
+                let _ = Request::Quit.write_to(&mut p.stdin);
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        for c in &mut children {
-            let _ = c.kill();
-            let _ = c.wait();
+            // Give them a moment to exit cleanly, then make sure they're gone. The
+            // WorkerProcs (and on Windows their job handles) live until then.
+            for _ in 0..50 {
+                if procs
+                    .iter_mut()
+                    .all(|p| p.child.try_wait().ok().flatten().is_some())
+                {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            for p in &mut procs {
+                let _ = p.child.kill();
+                let _ = p.child.wait();
+            }
+        };
+        if std::thread::Builder::new()
+            .name("worker-reaper".into())
+            .spawn(reap)
+            .is_err()
+        {
+            // No thread to spare: the job object (Windows) / stdin EOF (elsewhere) still
+            // stops them.
         }
     }
 }
@@ -552,8 +625,15 @@ impl Shared {
             a.push(self.breadcrumb_path().to_string_lossy().into_owned());
             a.push("--emit-from".into());
             a.push(emit_from.to_string());
+            if self.cfg.live {
+                a.push("--live".into());
+            }
             for f in self.quarantined.lock().unwrap().iter() {
                 a.push("--skip".into());
+                a.push(f.to_string());
+            }
+            for f in self.visited_quarantined.lock().unwrap().iter() {
+                a.push("--skip-visited".into());
                 a.push(f.to_string());
             }
         }
@@ -576,7 +656,18 @@ impl Shared {
         if adv > 0 {
             Request::Advance(adv).write_to(&mut proc.stdin)?;
         }
-        *self.main.lock().unwrap() = Some(proc);
+        {
+            // Checked under the lock Drop takes after setting the flag: either Drop sees
+            // this worker, or this sees the flag.
+            let mut g = self.main.lock().unwrap();
+            if self.shutting_down.load(Ordering::Acquire) {
+                drop(g);
+                let _ = proc.child.kill();
+                let _ = proc.child.wait();
+                return Ok(());
+            }
+            *g = Some(proc);
+        }
         let inc = self.incarnation.fetch_add(1, Ordering::AcqRel) + 1;
         let me = Arc::clone(self);
         std::thread::Builder::new()
@@ -685,6 +776,7 @@ impl Shared {
                     scanned_to,
                     matched,
                     cancelled,
+                    one_pass,
                     error,
                     ..
                 },
@@ -694,6 +786,7 @@ impl Shared {
                     scanned_to: scanned_to as u64,
                     matched: matched as u64,
                     cancelled,
+                    one_pass,
                     error: (!error.is_empty()).then_some(error),
                 });
             }
@@ -703,6 +796,7 @@ impl Shared {
                     scanned_to: 0,
                     matched: 0,
                     cancelled: false,
+                    one_pass: false,
                     error: Some(message),
                 });
             }
@@ -713,9 +807,21 @@ impl Shared {
         }
     }
 
-    /// Fails every outstanding request (the worker that owned them is gone).
+    /// Fails every outstanding request of the main worker (it is gone). Requests waiting
+    /// on the peek worker carry on.
     fn fail_pending(&self, why: &str) {
-        let drained: Vec<_> = self.pending.lock().unwrap().drain().collect();
+        let peek_reqs = self.peek.lock().unwrap().reqs.clone();
+        let drained: Vec<_> = {
+            let mut g = self.pending.lock().unwrap();
+            let ids: Vec<u32> = g
+                .keys()
+                .copied()
+                .filter(|r| !peek_reqs.contains(r))
+                .collect();
+            ids.into_iter()
+                .filter_map(|r| g.remove(&r).map(|p| (r, p)))
+                .collect()
+        };
         for (req, p) in drained {
             match p {
                 Pending::Reply(tx) => {
@@ -728,6 +834,7 @@ impl Shared {
                     scanned_to: 0,
                     matched: 0,
                     cancelled: false,
+                    one_pass: false,
                     error: Some(why.to_string()),
                 }),
             }
@@ -760,7 +867,8 @@ impl Shared {
                 quarantined: r.quarantined,
             })?;
         }
-        *self.tail.lock().unwrap() = w.cols.pending().to_vec();
+        let mut tail = self.tail.lock().unwrap();
+        *tail = w.cols.pending().to_vec();
         self.rows.store(w.cols.rows(), Ordering::Release);
         Ok(())
     }
@@ -815,13 +923,17 @@ impl Shared {
             stamp,
             error: self.pass1_error.lock().unwrap().clone(),
             quarantined: self.quarantined.lock().unwrap().clone(),
+            visited_quarantined: self.visited_quarantined.lock().unwrap().clone(),
+            blake3: pass0_blake3(&self.cfg.cache_dir),
         }
     }
 
     fn main_reader(self: Arc<Self>, mut out: impl BufRead, inc: u64, emit_from: u64) {
         let mut checked_abi = false;
         loop {
-            if self.incarnation.load(Ordering::Acquire) != inc {
+            if self.incarnation.load(Ordering::Acquire) != inc
+                || self.shutting_down.load(Ordering::Acquire)
+            {
                 return;
             }
             let m = match Message::read_from(&mut out) {
@@ -867,8 +979,9 @@ impl Shared {
                 Message::Error { req: 0, message } => {
                     // Pass 1 stopped (e.g. a truncated file). Keep what we have; the
                     // Pass1Done that follows records the error with the cache.
-                    *self.pass1_error.lock().unwrap() = Some(message.clone());
-                    *self.state.lock().unwrap() = Pass1State::Failed(message);
+                    // The state changes then too, so a caller that sees Failed also finds
+                    // the cache recorded. If the worker exits instead, on_crash reports it.
+                    *self.pass1_error.lock().unwrap() = Some(message);
                     Ok(())
                 }
                 Message::Tree { req, .. }
@@ -909,12 +1022,14 @@ impl Shared {
             let _ = p.child.kill();
             let _ = p.child.wait();
         }
+        // Close our own reader first: Windows can't delete a file that's still open.
+        *self.reader.lock().unwrap() = None;
         let dir = &self.cfg.cache_dir;
         for f in SIDECARS {
             let _ = std::fs::remove_file(dir.join(f));
         }
-        *self.reader.lock().unwrap() = None;
         self.quarantined.lock().unwrap().clear();
+        self.visited_quarantined.lock().unwrap().clear();
         *self.pass1_error.lock().unwrap() = None;
         self.session.store(0, Ordering::Release);
         self.session_done.store(false, Ordering::Release);
@@ -928,8 +1043,13 @@ impl Shared {
         *self.state.lock().unwrap() = Pass1State::Failed(why.to_string());
     }
 
-    /// The main worker exited unexpectedly. If it crashed dissecting a frame, quarantine
-    /// that frame; either way start a new one that replays the file.
+    /// The main worker exited unexpectedly.
+    /// * It stopped on purpose (bad option, unreadable file): report why; no restart.
+    /// * It crashed dissecting a frame in Pass 1: skip that frame from now on and replay.
+    /// * It crashed dissecting a frame for a tree or a filter: Pass 1 keeps the frame,
+    ///   trees and filters skip it.
+    /// * It crashed reading Pass 1's next frame: the rest of the file can't be read.
+    /// * Anything else (killed from outside, a crash between frames): restart.
     fn on_crash(self: &Arc<Self>) {
         let p = self.main.lock().unwrap().take();
         let status = p.map(|mut p| p.child.wait());
@@ -939,27 +1059,53 @@ impl Shared {
             Some(Ok(s)) => format!("the dissection engine stopped ({s})"),
             _ => "the dissection engine stopped".to_string(),
         };
+        let fail = |why: String| {
+            self.fail_pending(&why);
+            self.set_failed(&why);
+        };
+
+        if phase == 5 || matches!(&status, Some(Ok(s)) if process::is_deliberate_exit(s)) {
+            let why = self
+                .pass1_error
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| last_log_line(&self.cfg.cache_dir.join("worker.log")))
+                .unwrap_or_else(stopped);
+            return fail(why);
+        }
         let restarts = self.restarts.fetch_add(1, Ordering::AcqRel) + 1;
         if restarts > MAX_QUARANTINE {
-            let why = format!("{}; it stopped too often to restart again", stopped());
-            self.fail_pending(&why);
-            self.set_failed(&why);
-            return;
+            return fail(format!(
+                "{}; it stopped too often to restart again",
+                stopped()
+            ));
         }
-        // Only a crash while dissecting a known frame (Pass 1, a tree or a filter) is
-        // that frame's fault. A crash while reading the file would recur on replay.
-        let dissecting = crashed && (1..=3).contains(&phase) && frame != 0;
-        if crashed && phase == 4 {
-            let why = format!(
+        let pass1_running = self.writers.lock().unwrap().is_some();
+        if crashed
+            && phase == 4
+            && pass1_running
+            && frame as u64 > self.rows.load(Ordering::Acquire)
+        {
+            return fail(format!(
                 "the dissection engine crashed reading frame {frame}; the rest of the file can't be read"
-            );
-            self.fail_pending(&why);
-            self.set_failed(&why);
-            return;
+            ));
         }
-        let why = if dissecting {
+        let in_pass1 = crashed && phase == 1 && frame != 0;
+        let in_request = crashed && (phase == 2 || phase == 3) && frame != 0;
+        let why = if in_pass1 {
             self.quarantined.lock().unwrap().push(frame);
             format!("the dissection engine crashed on frame {frame}; that frame is now skipped")
+        } else if in_request {
+            self.visited_quarantined.lock().unwrap().push(frame);
+            if !pass1_running && !self.cfg.live {
+                // Pass 1 is finished and saved: record the frame with it.
+                let m = self.meta(self.rows.load(Ordering::Acquire), true, self.stamp.clone());
+                let _ = m.write(&self.cfg.cache_dir);
+            }
+            format!(
+                "the dissection engine crashed showing frame {frame}; trees and filters now skip it"
+            )
         } else {
             format!("{}; restarting it", stopped())
         };
@@ -970,7 +1116,7 @@ impl Shared {
         let resume = {
             let mut g = self.writers.lock().unwrap();
             match g.as_mut() {
-                Some(w) if dissecting && phase == 1 => {
+                Some(w) if in_pass1 => {
                     let at = (w.protos.frames() / CHUNK_FRAMES) * CHUNK_FRAMES;
                     let at = w
                         .protos
@@ -978,8 +1124,10 @@ impl Shared {
                         .and_then(|at| w.cols.truncate_to(at));
                     match at {
                         Ok(at) => {
-                            self.tail.lock().unwrap().clear();
+                            let mut tail = self.tail.lock().unwrap();
+                            tail.clear();
                             self.rows.store(at, Ordering::Release);
+                            drop(tail);
                             *self.reader.lock().unwrap() = None;
                             self.epoch.fetch_add(1, Ordering::AcqRel);
                             at + 1
@@ -1042,6 +1190,16 @@ impl Shared {
     }
 }
 
+/// The last non-empty line the worker wrote to its log (its reason for stopping).
+fn last_log_line(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.trim_start_matches("packetide-worker: ").to_string())
+}
+
 /// (phase, 1-based frame) the worker was on when it stopped; (0, 0) if unknown.
 fn read_breadcrumb(path: &Path) -> (u32, u32) {
     let Ok(b) = std::fs::read(path) else {
@@ -1060,6 +1218,22 @@ fn read_breadcrumb(path: &Path) -> (u32, u32) {
 
 fn prefs_key(prefs: &[String]) -> String {
     blake3::hash(prefs.join("\n").as_bytes()).to_hex()[..16].to_string()
+}
+
+fn parse_frames(v: &str) -> Vec<u32> {
+    v.split(',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse().ok())
+        .collect()
+}
+
+/// The capture's streaming BLAKE3 recorded by Pass 0 in the same folder, if Pass 0 has
+/// finished (`pass0.meta` is tied to the same file stamp).
+fn pass0_blake3(dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("pass0.meta")).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("blake3="))
+        .map(str::to_string)
 }
 
 /// The capture's file stamp (size, identity, change and write times), as text.
@@ -1143,6 +1317,9 @@ struct Meta {
     /// Pass 1 ended on this read error (rows before it are good).
     error: Option<String>,
     quarantined: Vec<u32>,
+    visited_quarantined: Vec<u32>,
+    /// The capture's BLAKE3 from Pass 0, when Pass 0 had finished.
+    blake3: Option<String>,
 }
 
 impl Meta {
@@ -1157,6 +1334,8 @@ impl Meta {
             stamp: None,
             error: None,
             quarantined: Vec::new(),
+            visited_quarantined: Vec::new(),
+            blake3: None,
         };
         for line in text.lines() {
             let (k, v) = line.split_once('=')?;
@@ -1180,13 +1359,9 @@ impl Meta {
                         path: path.to_string(),
                     });
                 }
-                "quarantined" => {
-                    m.quarantined = v
-                        .split(',')
-                        .filter(|s| !s.is_empty())
-                        .filter_map(|s| s.parse().ok())
-                        .collect()
-                }
+                "quarantined" => m.quarantined = parse_frames(v),
+                "visited_quarantined" => m.visited_quarantined = parse_frames(v),
+                "blake3" => m.blake3 = Some(v.to_string()),
                 _ => {}
             }
         }
@@ -1195,15 +1370,19 @@ impl Meta {
 
     fn write(&self, dir: &Path) -> io::Result<()> {
         use std::fmt::Write as _;
-        let q: Vec<String> = self.quarantined.iter().map(u32::to_string).collect();
+        let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         let mut text = format!(
-            "frames={}\ncomplete={}\nprefs={}\nconfig={}\nquarantined={}\n",
+            "frames={}\ncomplete={}\nprefs={}\nconfig={}\nquarantined={}\nvisited_quarantined={}\n",
             self.frames,
             self.complete as u8,
             self.prefs,
             self.config,
-            q.join(",")
+            list(&self.quarantined),
+            list(&self.visited_quarantined),
         );
+        if let Some(b) = &self.blake3 {
+            let _ = writeln!(text, "blake3={b}");
+        }
         if let Some(s) = &self.stamp {
             let _ = writeln!(text, "stamp={s}");
         }

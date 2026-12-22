@@ -413,6 +413,16 @@ impl ColsReader {
         if check16(&buf) != e.check {
             return Err(bad("column block checksum mismatch"));
         }
+        // The size prefix comes from a cache file: bound it before allocating. LZ4 can't
+        // expand more than 255x, and no block of 4096 rows needs more than MAX_RAW.
+        const MAX_RAW: usize = 64 << 20;
+        let raw_len = buf
+            .get(..4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
+            .ok_or_else(|| bad("column block too short"))?;
+        if raw_len > MAX_RAW || raw_len > buf.len().saturating_mul(255) {
+            return Err(bad("column block size out of range"));
+        }
         let raw = lz4_flex::decompress_size_prepended(&buf).map_err(|e| bad(&e.to_string()))?;
         let b = ColBlock::decode(&raw)?;
         if b.len() != e.rows as usize {

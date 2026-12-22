@@ -40,10 +40,26 @@ pub fn is_crash(status: &std::process::ExitStatus) -> bool {
     #[cfg(windows)]
     {
         // NTSTATUS errors (access violation, stack overflow, heap corruption, fail-fast),
-        // abort()'s exit code 3 and STATUS_FATAL_APP_EXIT.
+        // STATUS_FATAL_APP_EXIT, and the worker's own exit code after abort()
+        // (PI_EXIT_ABORT: it replaces abort()'s 3, which is also WS_EXIT_INVALID_FILE).
         status
             .code()
-            .is_some_and(|c| (c as u32) >= 0xC000_0000 || c == 3 || c as u32 == 0x4000_0015)
+            .is_some_and(|c| (c as u32) >= 0xC000_0000 || c as u32 == 0x4000_0015 || c == 134)
+    }
+}
+
+/// True if the worker exited by itself with an error code (bad option, unreadable file).
+/// Unix only: on Windows a kill from outside also sets a code, so the worker marks its
+/// deliberate exits in the breadcrumb instead.
+pub fn is_deliberate_exit(status: &std::process::ExitStatus) -> bool {
+    #[cfg(unix)]
+    {
+        status.code().is_some_and(|c| c != 0)
+    }
+    #[cfg(windows)]
+    {
+        let _ = status;
+        false
     }
 }
 

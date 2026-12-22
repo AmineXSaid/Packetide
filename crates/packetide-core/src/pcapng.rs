@@ -21,6 +21,31 @@ pub const BLOCK_TYPE_LEGACY_DPIB: u32 = 0x8000_0001;
 pub const BLOCK_TYPE_DARWIN_PIB: u32 = BLOCK_TYPE_LEGACY_DPIB;
 
 pub const PEN_WIRESHARK: u32 = 32_622;
+pub const BLOCK_TYPE_SYSTEMD_JOURNAL_EXPORT: u32 = 0x0000_0009;
+/// Sysdig event blocks: libwiretap returns each one as a record (a frame).
+pub const BLOCK_TYPES_SYSDIG_EVENT: [u32; 6] = [0x204, 0x208, 0x216, 0x217, 0x221, 0x222];
+/// `global_iface_id` of a frame that isn't a packet (a custom block, systemd journal entry
+/// or Sysdig event that libwiretap returns as a record, numbered like a packet).
+pub const NON_PACKET_IFACE: u16 = u16::MAX;
+
+/// Bytes of link-layer pseudo-header libwiretap takes off the front of every packet of
+/// this LINKTYPE (pcap-common.c, pcap_process_pseudo_header): Wireshark's frame length,
+/// Length column and `frame.len` don't count them, and its bytes start after them.
+pub fn pseudo_header_len(link_type: u16) -> u32 {
+    match link_type {
+        123 => 4,  // SUNATM
+        139 => 4,  // MTP2_WITH_PHDR
+        144 => 16, // IRDA
+        177 => 16, // LINUX_LAPD
+        196 => 5,  // SITA
+        201 => 4,  // BLUETOOTH_HCI_H4_WITH_PHDR
+        204 => 1,  // PPP_WITH_DIR
+        209 => 5,  // I2C_LINUX
+        245 => 2,  // NFC_LLCP
+        254 => 4,  // BLUETOOTH_LINUX_MONITOR
+        _ => 0,
+    }
+}
 pub const WIRESHARK_CB_ENTRY_FILE_PREFERENCES: u32 = 1;
 pub const WIRESHARK_CB_ENTRY_DECRYPTION_KEY: u32 = 2;
 pub const WIRESHARK_CB_ENTRY_PROCESS_INFORMATION: u32 = 3;
@@ -291,6 +316,12 @@ impl FrameIndexEntry {
             2 => FrameBlockKind::Pb,
             _ => FrameBlockKind::ClassicPcap,
         }
+    }
+
+    /// Not a packet: a record libwiretap numbers like one (see [`NON_PACKET_IFACE`]).
+    #[inline]
+    pub fn is_non_packet(&self) -> bool {
+        self.global_iface_id() == NON_PACKET_IFACE
     }
 
     #[inline]
@@ -661,6 +692,8 @@ pub struct CaptureTailer {
     sections: Vec<SectionRecord>,
     interfaces: Vec<InterfaceRecord>,
     aux_blocks: Vec<AuxBlockRecord>,
+    /// The last timestamped frame's time: a record without one shows it, as in Wireshark.
+    last_ts: (i64, u32),
     noncritical_aux_count: usize,
     dropped_noncritical_aux_blocks: u64,
     verified_zero_tail: Option<(u64, u64)>,
@@ -732,6 +765,7 @@ impl CaptureTailer {
             sections: Vec::new(),
             interfaces: Vec::new(),
             aux_blocks: Vec::new(),
+            last_ts: (0, 0),
             noncritical_aux_count: 0,
             dropped_noncritical_aux_blocks: 0,
             verified_zero_tail: None,
@@ -799,7 +833,45 @@ impl CaptureTailer {
             .map(|i| i.global_iface_id)
     }
 
+    /// A record that isn't a packet but that libwiretap numbers like one.
+    fn push_non_packet(&mut self, offset: u64, len: u32, payload_rel: u16) -> io::Result<()> {
+        let (secs, nsecs) = self.last_ts;
+        let e = FrameIndexEntry::new(
+            offset,
+            NON_PACKET_IFACE,
+            secs,
+            nsecs,
+            false,
+            false,
+            len,
+            len,
+            payload_rel,
+            self.current_section_id,
+            FrameBlockKind::Epb,
+        )?;
+        self.push_frame(e)
+    }
+
     fn push_frame(&mut self, entry: FrameIndexEntry) -> io::Result<()> {
+        let mut entry = entry;
+        if !entry.is_non_packet() {
+            let link_type = self
+                .interfaces
+                .iter()
+                .rev()
+                .find(|i| i.global_iface_id == entry.global_iface_id())
+                .map_or(0, |i| i.link_type);
+            // Wireshark's frame starts after the pseudo-header (and is that much shorter).
+            let n = pseudo_header_len(link_type).min(entry.cap_len);
+            if n > 0 {
+                entry.cap_len -= n;
+                entry.orig_len = entry.orig_len.saturating_sub(n);
+                entry.payload_rel_offset += n as u16;
+            }
+        }
+        if entry.has_ts() {
+            self.last_ts = (entry.ts_secs, entry.nsecs());
+        }
         self.pending_frames.extend_from_slice(&entry.to_le_bytes());
         if self.pending_frames.len() >= FLUSH_BATCH_FRAMES * FrameIndexEntry::RECORD_SIZE {
             self.flush_frames()?;
@@ -1606,6 +1678,27 @@ impl CaptureTailer {
                                 },
                                 is_critical,
                             )?;
+                            // libwiretap returns every custom block as a record except a
+                            // Wireshark process-information entry, which it keeps.
+                            if block_len >= 16
+                                && !is_process_info_block(
+                                    &self.reader,
+                                    offset,
+                                    block_len,
+                                    block_endian,
+                                )?
+                            {
+                                self.push_non_packet(offset, block_len - 16, 12)?;
+                                frames_added += 1;
+                            }
+                        }
+                        BLOCK_TYPE_SYSTEMD_JOURNAL_EXPORT => {
+                            self.push_non_packet(offset, block_len.saturating_sub(12), 8)?;
+                            frames_added += 1;
+                        }
+                        t if BLOCK_TYPES_SYSDIG_EVENT.contains(&t) => {
+                            self.push_non_packet(offset, block_len.saturating_sub(12), 8)?;
+                            frames_added += 1;
                         }
                         BLOCK_TYPE_LEGACY_DPIB => {
                             self.append_aux_record(
@@ -2241,6 +2334,24 @@ impl LiveRingTailer {
 }
 
 use std::time::Duration;
+
+/// A Wireshark custom block holding a process-information entry (kept by libwiretap, not
+/// returned as a record).
+fn is_process_info_block(
+    reader: &SlabCacheReader,
+    offset: u64,
+    block_len: u32,
+    block_endian: Endianness,
+) -> io::Result<bool> {
+    if block_len < 24 {
+        return Ok(false);
+    }
+    let mut cb_hdr = [0u8; 8];
+    reader.read_exact_at(offset + 8, &mut cb_hdr)?;
+    Ok(block_endian.read_u32(&cb_hdr[0..4]) == PEN_WIRESHARK
+        && u32::from_le_bytes(cb_hdr[4..8].try_into().unwrap())
+            == WIRESHARK_CB_ENTRY_PROCESS_INFORMATION)
+}
 
 fn is_critical_custom_block(
     reader: &SlabCacheReader,

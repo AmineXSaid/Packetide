@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 2u
+#define PACKETIDE_IPC_VERSION 3u
 
 /* app -> worker */
 enum {
@@ -37,7 +37,8 @@ enum {
 	PI_MSG_FILTER_CHECK = 0x86, /* u32 req, u8 ok, str message, i32 loc_start, u32 loc_len, str warning */
 	PI_MSG_FIELDS = 0x87,       /* u32 req, u32 n, n x (u8 kind, str abbrev, str name, str type) */
 	PI_MSG_FILTER_MATCHES = 0x88, /* u32 req, u32 n, n x u32 frame */
-	PI_MSG_FILTER_DONE = 0x89,  /* u32 req, u32 scanned_to, u32 matched, u8 cancelled, str error */
+	PI_MSG_FILTER_DONE = 0x89,  /* u32 req, u32 scanned_to, u32 matched,
+	                               u8 flags (bit0 cancelled, bit1 one pass), str error */
 	PI_MSG_ERROR = 0x8A,        /* u32 req, str message */
 };
 
@@ -55,8 +56,12 @@ enum {
 
 /* Breadcrumb file layout (64 bytes, shared memory). */
 #define PI_BREADCRUMB_SIZE 64
-/* u32 magic, u32 phase (0 idle/request, 1 pass1, 2 tree, 3 filter, 4 reading), u32 frame, u32 pid.
+/* u32 magic, u32 phase (0 idle/request, 1 pass1, 2 tree, 3 filter, 4 reading,
+ *   5 deliberate exit), u32 frame, u32 pid.
  * Only phases 1-3 name a frame whose dissection can be skipped. */
 #define PI_BREADCRUMB_MAGIC 0x50494243u /* "PIBC" */
+
+/* Windows: the worker's exit code after abort(). */
+#define PI_EXIT_ABORT 134
 
 #endif
