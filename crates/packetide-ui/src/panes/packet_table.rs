@@ -374,7 +374,7 @@ impl TableState {
         ends.enumerate()
             .filter(|(_, end)| (x - end).abs() <= EDGE)
             .map(|(i, _)| i)
-            .last()
+            .next_back()
     }
 
     fn resize(&mut self, x: Pixels) {

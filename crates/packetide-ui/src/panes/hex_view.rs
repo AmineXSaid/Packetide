@@ -145,6 +145,9 @@ pub fn copy_text(data: &[u8], how: CopyAs) -> String {
 /// Bytes a field covers: (data source, start, length).
 pub type Span = (usize, usize, usize);
 
+/// The selected field's part of a data source, if it has one there.
+pub type FieldRange = Option<Range<usize>>;
+
 pub struct HexView {
     pub focus: FocusHandle,
     sources: Vec<Source>,
@@ -257,7 +260,7 @@ impl HexView {
 
     /// What the context menu copies: the data source, and the part of it that is the selected
     /// field's.
-    pub fn to_copy(&self) -> Option<(Arc<Vec<u8>>, Option<Range<usize>>)> {
+    pub fn to_copy(&self) -> Option<(Arc<Vec<u8>>, FieldRange)> {
         let data = self.sources.get(self.active)?.data.clone();
         let field = self
             .picked
