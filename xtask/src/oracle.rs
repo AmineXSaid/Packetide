@@ -1056,6 +1056,10 @@ fn check_previews(
         };
         layers(&mut mine);
         layers(&mut theirs);
+        // Lists of fragments name their packets, and there it is the first.
+        for (_, _, label, _, _) in &mut theirs {
+            *label = label.replace("#1(", &format!("#{frame}("));
+        }
         *compared += 1;
         if let Some(d) = diff_tree(&mine, &theirs) {
             // Writing it as pcapng loses some of what a format says about a packet (the FCS
