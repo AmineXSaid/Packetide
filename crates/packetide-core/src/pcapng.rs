@@ -27,6 +27,8 @@ pub const BLOCK_TYPES_SYSDIG_EVENT: [u32; 6] = [0x204, 0x208, 0x216, 0x217, 0x22
 /// `global_iface_id` of a frame that isn't a packet (a custom block, systemd journal entry
 /// or Sysdig event that libwiretap returns as a record, numbered like a packet).
 pub const NON_PACKET_IFACE: u16 = u16::MAX;
+/// The same for one whose time counts nanoseconds (a Sysdig event), not microseconds.
+pub const NON_PACKET_NS_IFACE: u16 = u16::MAX - 1;
 
 /// Bytes of link-layer pseudo-header libwiretap takes off the front of every packet of
 /// this LINKTYPE (pcap-common.c, pcap_process_pseudo_header): Wireshark's frame length,
@@ -66,7 +68,32 @@ pub const TS_NSECS_MASK: u32 = 0x3FFF_FFFF;
 pub const MAX_BLOCK_OFFSET: u64 = 0xFFFF_FFFF_FFFF;
 pub const MAX_SECTION_ID: u16 = 0x3FFF;
 pub const MAX_PCAPNG_BLOCK_LEN: u32 = 64 * 1024 * 1024;
-pub const MAX_CLASSIC_SNAPLEN: u32 = 32 * 1024 * 1024;
+
+/// The largest packet libwiretap accepts for a link type (`wtap_max_snaplen_for_encap`). A
+/// longer one is damage to it, and so to us: the packet list would disagree with the
+/// dissection otherwise.
+pub fn max_packet_len(link_type: u16) -> u32 {
+    match link_type {
+        // D-Bus and USB captures.
+        231 | 186 | 189 | 220 | 249 | 266 => 128 * 1024 * 1024,
+        // EBHSCR.
+        279 => 32 * 1024 * 1024,
+        _ => 262_144,
+    }
+}
+
+fn check_packet_len(link_type: u16, cap_len: u32, offset: u64) -> io::Result<()> {
+    let max = max_packet_len(link_type);
+    if cap_len <= max {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "a packet of {cap_len} bytes at offset {offset} is longer than the maximum of {max}"
+        ),
+    ))
+}
 pub const MAX_AUX_BLOCKS: usize = 65_536;
 
 pub fn is_critical_forensic_aux(block_type: u32) -> bool {
@@ -141,6 +168,17 @@ impl TsResol {
         match self {
             TsResol::Decimal(k) => k & 0x7F,
             TsResol::Binary(k) => 0x80 | (k & 0x7F),
+        }
+    }
+
+    /// Digits after the point Wireshark shows for times of this resolution.
+    pub fn digits(self) -> usize {
+        match self {
+            TsResol::Decimal(k) => (k as usize).min(9),
+            TsResol::Binary(k) => {
+                let per_second = 1u64.checked_shl(k as u32).unwrap_or(u64::MAX);
+                (0..9).find(|&d| per_second < 10u64.pow(d + 1)).unwrap_or(9) as usize
+            }
         }
     }
 
@@ -321,7 +359,20 @@ impl FrameIndexEntry {
     /// Not a packet: a record libwiretap numbers like one (see [`NON_PACKET_IFACE`]).
     #[inline]
     pub fn is_non_packet(&self) -> bool {
-        self.global_iface_id() == NON_PACKET_IFACE
+        self.global_iface_id() >= NON_PACKET_NS_IFACE
+    }
+
+    /// Digits after the point in its time: as many as its clock had, as in Wireshark. None
+    /// if its interface isn't in `sections` (yet).
+    pub fn time_digits(&self, sections: &SectionsIndexSnapshot) -> Option<usize> {
+        match self.global_iface_id() {
+            NON_PACKET_IFACE => Some(6),
+            NON_PACKET_NS_IFACE => Some(9),
+            id => sections
+                .interfaces
+                .get(id as usize)
+                .map(|i| TsResol::from_raw(i.ts_resol_raw).digits()),
+        }
     }
 
     #[inline]
@@ -735,6 +786,9 @@ pub struct CaptureTailer {
     noncritical_aux_count: usize,
     dropped_noncritical_aux_blocks: u64,
     verified_zero_tail: Option<(u64, u64)>,
+    /// The file is finished: zeros at the end of a pcap are empty records, as libwiretap
+    /// reads them, not space a writer has yet to fill.
+    finished: bool,
 }
 
 impl CaptureTailer {
@@ -807,6 +861,7 @@ impl CaptureTailer {
             noncritical_aux_count: 0,
             dropped_noncritical_aux_blocks: 0,
             verified_zero_tail: None,
+            finished: false,
         })
     }
 
@@ -827,6 +882,21 @@ impl CaptureTailer {
         );
         self.committed_frames = frames;
         self.committed_cursor = cursor;
+    }
+
+    /// The capture isn't being written any more. Call before the first poll.
+    pub fn set_finished(&mut self) {
+        self.finished = true;
+    }
+
+    /// The file's first header was read: it is a capture.
+    pub fn has_section(&self) -> bool {
+        self.has_active_section
+    }
+
+    /// Commits the frames parsed before [`CaptureTailer::poll`] failed on damage.
+    pub fn commit_parsed(&mut self) -> io::Result<()> {
+        self.flush_frames()
     }
 
     pub fn committed_count(&self) -> u64 {
@@ -873,7 +943,7 @@ impl CaptureTailer {
 
     /// A record that isn't a packet but that libwiretap numbers like one.
     fn push_non_packet(&mut self, offset: u64, len: u32, payload_rel: u16) -> io::Result<()> {
-        self.push_record(offset, len, payload_rel, None)
+        self.push_record(offset, len, payload_rel, None, NON_PACKET_IFACE)
     }
 
     /// A non-packet record; `ts` is its own time if it has one (else it shows the last
@@ -884,11 +954,12 @@ impl CaptureTailer {
         len: u32,
         payload_rel: u16,
         ts: Option<(i64, u32)>,
+        kind: u16,
     ) -> io::Result<()> {
         let (secs, nsecs) = ts.unwrap_or(self.last_ts);
         let e = FrameIndexEntry::new(
             offset,
-            NON_PACKET_IFACE,
+            kind,
             secs,
             nsecs,
             ts.is_some(),
@@ -912,7 +983,17 @@ impl CaptureTailer {
                 .find(|i| i.global_iface_id == entry.global_iface_id())
                 .map_or(0, |i| i.link_type);
             // Wireshark's frame starts after the pseudo-header (and is that much shorter).
-            let n = pseudo_header_len(link_type).min(entry.cap_len);
+            let n = pseudo_header_len(link_type);
+            check_packet_len(link_type, entry.cap_len, entry.block_offset())?;
+            if n > entry.cap_len {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "the packet at offset {} is shorter than its {n}-byte pseudo-header",
+                        entry.block_offset()
+                    ),
+                ));
+            }
             if n > 0 {
                 entry.cap_len -= n;
                 entry.orig_len = entry.orig_len.saturating_sub(n);
@@ -997,12 +1078,15 @@ impl CaptureTailer {
     }
 
     fn alloc_global_iface_id(&mut self) -> io::Result<u16> {
-        let id = u16::try_from(self.next_global_iface_id).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "global_iface_id exceeded u16::MAX",
-            )
-        })?;
+        let id = u16::try_from(self.next_global_iface_id)
+            .ok()
+            .filter(|id| *id < NON_PACKET_NS_IFACE)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the capture has too many interfaces",
+                )
+            })?;
         self.next_global_iface_id += 1;
         Ok(id)
     }
@@ -1171,7 +1255,8 @@ impl CaptureTailer {
 
                     // Guard against page-sized zero-filled preallocated tails in classic pcap
                     // while always parsing valid 0-byte epoch-0 packets.
-                    if phdr == [0u8; 16]
+                    if !self.finished
+                        && phdr == [0u8; 16]
                         && is_preallocated_zero_tail(&self.reader, offset, file_len)?
                     {
                         self.verified_zero_tail = Some((offset, file_len));
@@ -1180,14 +1265,8 @@ impl CaptureTailer {
                         break;
                     }
 
-                    if incl_len > MAX_CLASSIC_SNAPLEN {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                                "classic pcap incl_len {incl_len} exceeds MAX_CLASSIC_SNAPLEN ({MAX_CLASSIC_SNAPLEN}) at offset {offset}"
-                            ),
-                        ));
-                    }
+                    let link_type = self.interfaces.last().map_or(0, |i| i.link_type);
+                    check_packet_len(link_type, incl_len, offset)?;
 
                     let rec_end = after_hdr.checked_add(incl_len as u64).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "classic pcap record overflow")
@@ -1718,14 +1797,14 @@ impl CaptureTailer {
                         }
                         BLOCK_TYPE_SYSTEMD_JOURNAL_EXPORT => {
                             let (len, ts) = systemd_entry(&self.reader, offset, block_len)?;
-                            self.push_record(offset, len, 8, ts)?;
+                            self.push_record(offset, len, 8, ts, NON_PACKET_IFACE)?;
                             frames_added += 1;
                         }
                         t if BLOCK_TYPES_SYSDIG_EVENT.contains(&t) => {
                             if let Some((len, rel, ts)) =
                                 sysdig_event(&self.reader, offset, block_len, t, block_endian)?
                             {
-                                self.push_record(offset, len, rel, ts)?;
+                                self.push_record(offset, len, rel, ts, NON_PACKET_NS_IFACE)?;
                                 frames_added += 1;
                             }
                         }

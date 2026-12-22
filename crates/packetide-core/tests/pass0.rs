@@ -164,16 +164,23 @@ fn cache_rejects_truncated_frames_idx_and_missing_meta() {
     let cap = write(&t.0, "a.pcapng", &bytes);
     open_or_scan(&cap, &root, &Pass0Progress::default()).unwrap();
     let dir = index_dir_for(&root, &cap).unwrap();
+    let first = open_or_scan(&cap, &root, &Pass0Progress::default()).unwrap();
+    assert!(first.reused);
+    let idx = first.result.frames_idx_path;
 
-    let f = std::fs::OpenOptions::new()
-        .write(true)
-        .open(dir.join("frames.idx"))
-        .unwrap();
+    let f = std::fs::OpenOptions::new().write(true).open(&idx).unwrap();
     f.set_len(999 * 32).unwrap();
     drop(f);
     let r = open_or_scan(&cap, &root, &Pass0Progress::default()).unwrap();
     assert!(!r.reused, "torn frames.idx must force a rescan");
     assert_eq!(r.result.frames, 1_000);
+
+    // The right length but other contents.
+    let mut changed = std::fs::read(&r.result.frames_idx_path).unwrap();
+    changed[40] ^= 1;
+    std::fs::write(&r.result.frames_idx_path, changed).unwrap();
+    let r = open_or_scan(&cap, &root, &Pass0Progress::default()).unwrap();
+    assert!(!r.reused, "a changed frames.idx must force a rescan");
 
     std::fs::remove_file(dir.join("pass0.meta")).unwrap();
     assert!(
@@ -209,15 +216,18 @@ fn garbage_file_is_rejected() {
     assert!(pass0::run(&cap, &t.0.join("idx"), &Pass0Progress::default()).is_err());
 }
 
-/// Differential check vs `tshark` (skipped when tshark is not installed): every frame's
-/// cap_len, orig_len and timestamp must match what Wireshark reads.
+/// Differential check vs the tshark of the pinned Wireshark (`PACKETIDE_TSHARK`): every
+/// frame's cap_len, orig_len and timestamp must match what Wireshark reads.
 #[test]
 fn tshark_parity_on_frame_index() {
-    let Ok(out) = std::process::Command::new("tshark").arg("-v").output() else {
-        eprintln!("tshark not installed; skipping parity check");
+    let Some(tshark) = std::env::var_os("PACKETIDE_TSHARK") else {
+        assert!(
+            std::env::var_os("PACKETIDE_SKIP_WORKER_TESTS").is_some(),
+            "set PACKETIDE_TSHARK, or PACKETIDE_SKIP_WORKER_TESTS=1 to leave this test out"
+        );
+        eprintln!("skipped: PACKETIDE_TSHARK isn't set");
         return;
     };
-    assert!(out.status.success());
     let t = TempDir::new("tshark");
     let (ng, _) = pcapng(3_000);
     for (name, bytes) in [("a.pcapng", ng), ("b.pcap", classic_pcap_ns_be(700))] {
@@ -228,7 +238,7 @@ fn tshark_parity_on_frame_index() {
             &Pass0Progress::default(),
         )
         .unwrap();
-        let out = std::process::Command::new("tshark")
+        let out = std::process::Command::new(&tshark)
             .args(["-r"])
             .arg(&cap)
             .args([
@@ -295,5 +305,98 @@ fn a_capture_cut_short_mid_packet_keeps_its_complete_packets() {
         assert_eq!(o.result.frames, 99, "{name}");
         let o = open_or_scan(&cap, &t.0.join("cache"), &Pass0Progress::default()).unwrap();
         assert!(o.reused && o.result.frames == 99, "{name}");
+    }
+}
+
+/// `n` packets of `len` zero bytes in a little-endian Ethernet pcap.
+fn pcap(n: u32, len: u32) -> Vec<u8> {
+    let mut b = vec![0xd4, 0xc3, 0xb2, 0xa1, 2, 0, 4, 0];
+    for v in [0, 0, 262_144, 1] {
+        b.extend(u32::to_le_bytes(v));
+    }
+    for i in 0..n {
+        for v in [1_700_000_000 + i, 5, len, len] {
+            b.extend(v.to_le_bytes());
+        }
+        b.resize(b.len() + len as usize, 0);
+    }
+    b
+}
+
+#[test]
+fn the_packets_before_damage_are_kept() {
+    let t = TempDir::new("damage");
+    let good = pcap(10, 60);
+    let mut garbage = good.clone();
+    garbage.extend([0xff; 64]);
+    let mut twice = good.clone();
+    twice.extend(&good);
+    let mut huge = good.clone();
+    huge.extend(&pcap(1, 300_000)[24..]);
+    // The third block's trailing length is wrong.
+    let (mut trailer, offs) = pcapng(10);
+    let end = offs[3] as usize;
+    trailer[end - 4] ^= 0x40;
+    // The third packet names an interface the file doesn't have.
+    let (mut iface, offs) = pcapng(10);
+    iface[offs[2] as usize + 8] = 9;
+    for (name, bytes, frames) in [
+        ("garbage.pcap", garbage, 10),
+        // The second header reads as one empty packet, then an impossible length.
+        ("twice.pcap", twice, 11),
+        ("huge.pcap", huge, 10),
+        ("trailer.pcapng", trailer, 2),
+        ("iface.pcapng", iface, 2),
+    ] {
+        let cap = write(&t.0, name, &bytes);
+        for reused in [false, true] {
+            let o = open_or_scan(&cap, &t.0.join("cache"), &Pass0Progress::default()).unwrap();
+            assert_eq!((o.result.frames, o.reused), (frames, reused), "{name}");
+            assert!(o.result.damage.is_some(), "{name}");
+            assert_eq!(
+                o.result.blake3,
+                *blake3::hash(&bytes).as_bytes(),
+                "{name}: the whole file is hashed"
+            );
+        }
+    }
+}
+
+#[test]
+fn zeros_at_the_end_of_a_pcap_are_empty_packets() {
+    let t = TempDir::new("zeros");
+    let mut bytes = pcap(10, 60);
+    bytes.resize(bytes.len() + 8192, 0);
+    let cap = write(&t.0, "zeros.pcap", &bytes);
+    let o = open_or_scan(&cap, &t.0.join("cache"), &Pass0Progress::default()).unwrap();
+    assert_eq!((o.result.frames, o.result.damage), (522, None));
+}
+
+#[test]
+fn a_file_opened_twice_at_once_is_indexed_well_both_times() {
+    let t = TempDir::new("race");
+    let (bytes, _) = pcapng(20_000);
+    let cap = write(&t.0, "a.pcapng", &bytes);
+    for round in 0..8 {
+        let root = t.0.join(format!("cache{round}"));
+        let gate = std::sync::Barrier::new(3);
+        std::thread::scope(|s| {
+            for _ in 0..3 {
+                s.spawn(|| {
+                    gate.wait();
+                    let o = open_or_scan(&cap, &root, &Pass0Progress::default()).unwrap();
+                    // Held: nobody removes or rewrites it while it is open here.
+                    gate.wait();
+                    let idx = FrameIndex::open(&o.result.frames_idx_path).unwrap();
+                    assert_eq!(o.result.frames, 20_000);
+                    for f in [0, 9_999, 19_999] {
+                        assert!(idx.get(f).unwrap().block_offset() > 0);
+                    }
+                    gate.wait();
+                });
+            }
+        });
+        let o = open_or_scan(&cap, &root, &Pass0Progress::default()).unwrap();
+        assert!(o.reused && o.result.frames == 20_000);
     }
 }

@@ -122,13 +122,17 @@ pub enum FilterCheck {
 pub enum FilterEvent {
     /// Matching frames (0-based), in increasing order.
     Matches(Vec<u64>),
+    /// Frames up to `scanned_to` (exclusive) were checked. `caught_up`: a live capture, and
+    /// that is every packet so far; the run goes on as more arrive.
+    Progress { scanned_to: u64, caught_up: bool },
     /// Frames up to `scanned_to` (exclusive, 0-based count) were checked.
     Done {
         scanned_to: u64,
         matched: u64,
         cancelled: bool,
-        /// Filtered before the whole file was read (live capture): matches can change
-        /// once later frames are known. Otherwise filters wait for the whole file.
+        /// Filtered as packets arrived (a live capture that has now ended): matches can
+        /// change now that later frames are known, so apply it again. Otherwise filters wait
+        /// for the whole file.
         one_pass: bool,
         error: Option<String>,
     },
@@ -191,6 +195,8 @@ struct Shared {
     restarts: AtomicUsize,
     /// Pass 1 stopped on a read error (kept so the finished cache records it).
     pass1_error: Mutex<Option<String>>,
+    /// The cache record has Pass 0's hash.
+    hash_recorded: AtomicBool,
     /// The capture's stamp when this session started.
     stamp: Option<String>,
     /// Settings the worker said it read, once its Hello arrives.
@@ -251,7 +257,7 @@ impl Engine {
                 && m.config == config_key(&m.inputs)
                 // The content check fails closed: without both hashes the file can't be
                 // shown to be the one dissected.
-                && matches!((&m.blake3, pass0_blake3(&cfg.cache_dir)), (Some(a), Some(b)) if *a == b)
+                && matches!((&m.blake3, pass0_blake3(&cfg)), (Some(a), Some(b)) if *a == b)
         });
         if !key_ok || lock.is_none() {
             // A fresh folder rather than deleting files a reader may still hold open
@@ -306,6 +312,7 @@ impl Engine {
             epoch: AtomicU64::new(0),
             restarts: AtomicUsize::new(0),
             pass1_error: Mutex::new(None),
+            hash_recorded: AtomicBool::new(false),
             stamp,
             sdir: Mutex::new(dir.clone()),
             session_lock: Mutex::new(lock),
@@ -465,11 +472,13 @@ impl Engine {
     }
 
     /// Children of `parent` (0 = protocol roots) in `frame`'s tree. Blocks until answered.
-    /// `file_off` is the frame's block offset from frames.idx (used by the peek worker).
+    /// `at` is the frame's block offset from frames.idx, for the peek worker; None if it
+    /// can't dissect the frame on its own (the file describes its interface further in).
+    /// `WouldBlock`: neither worker can answer yet; ask again once [`Engine::reached`].
     pub fn tree(
         &self,
         frame: u64,
-        file_off: u64,
+        at: Option<u64>,
         parent: u32,
         timeout: Duration,
     ) -> io::Result<Tree> {
@@ -479,6 +488,7 @@ impl Engine {
             Some((f, peek)) if parent != 0 && f == frame => peek,
             _ => self.use_peek(frame),
         };
+        let file_off = self.peek_offset(peek, at)?;
         let provisional = self.provisional(peek);
         // What `parent` named when we handed it out, for the worker to check.
         let parent_abbrev = match &*self.s.tree_names.lock().unwrap() {
@@ -506,12 +516,44 @@ impl Engine {
                 }
                 Ok(Tree { nodes, provisional })
             }
-            other => Err(reply_error(other)),
+            other => Err(self.request_error(other, peek)),
         }
     }
 
-    pub fn bytes(&self, frame: u64, file_off: u64, timeout: Duration) -> io::Result<Bytes> {
+    /// The offset to send with a request, or `WouldBlock` if the peek worker would need one.
+    fn peek_offset(&self, peek: bool, at: Option<u64>) -> io::Result<u64> {
+        if peek && at.is_none() {
+            return Err(not_yet());
+        }
+        Ok(at.unwrap_or(0))
+    }
+
+    /// The peek worker reads one packet in the middle of the file. What it can't make sense
+    /// of may only need what comes before: not an error until the main worker says so.
+    fn request_error(&self, m: Message, peek: bool) -> io::Error {
+        if peek { not_yet() } else { reply_error(m) }
+    }
+
+    /// The main worker has dissected `frame` in this session.
+    pub fn reached(&self, frame: u64) -> bool {
+        self.session_done() || self.s.session.load(Ordering::Acquire) > frame
+    }
+
+    /// Counts the main worker's starts: requests that failed when it crashed are worth
+    /// asking again of the next one, and a filter must be applied to it again.
+    pub fn incarnation(&self) -> u64 {
+        self.s.incarnation.load(Ordering::Acquire)
+    }
+
+    /// Pass 0 has finished: records its hash with a Pass 1 cache that didn't have it yet, so
+    /// that this session can be continued or reused.
+    pub fn pass0_done(&self) {
+        let _ = self.s.record_hash();
+    }
+
+    pub fn bytes(&self, frame: u64, at: Option<u64>, timeout: Duration) -> io::Result<Bytes> {
         let peek = self.use_peek(frame);
+        let file_off = self.peek_offset(peek, at)?;
         let provisional = self.provisional(peek);
         let m = self.s.call(peek, timeout, |req| Request::Bytes {
             req,
@@ -523,7 +565,7 @@ impl Engine {
                 sources,
                 provisional,
             }),
-            other => Err(reply_error(other)),
+            other => Err(self.request_error(other, peek)),
         }
     }
 
@@ -595,11 +637,16 @@ impl Engine {
     }
 
     /// Runs a display filter over dissected frames from `from` (0-based). Events arrive
-    /// on a background thread. Returns an id for [`Engine::cancel_filter`].
+    /// on a background thread. `selected` is the packet whose values `${field}` references
+    /// take (0-based). Returns an id for [`Engine::cancel_filter`].
+    ///
+    /// Trees shown afterwards agree with the filtered list ("time since the previous
+    /// displayed packet"); an empty filter takes that back.
     pub fn apply_filter(
         &self,
         expr: &str,
         from: u64,
+        selected: Option<u64>,
         sink: impl FnMut(FilterEvent) + Send + 'static,
     ) -> u32 {
         let req = self.s.next_req.fetch_add(1, Ordering::Relaxed);
@@ -611,6 +658,7 @@ impl Engine {
         let r = Request::ApplyFilter {
             req,
             from: from as u32 + 1,
+            selected: selected.map_or(0, |f| f as u32 + 1),
             expr: expr.to_string(),
         };
         if !self.s.send_main(&r)
@@ -683,6 +731,13 @@ impl Drop for Engine {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+fn not_yet() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::WouldBlock,
+        "This packet's details appear once the dissection reaches it.",
+    )
 }
 
 fn reply_error(m: Message) -> io::Error {
@@ -866,13 +921,27 @@ impl Shared {
             (Some(Pending::Reply(tx)), m) => {
                 let _ = tx.send(m);
             }
-            (Some(Pending::Filter(mut sink)), Message::FilterMatches { frames, .. }) => {
+            (
+                Some(Pending::Filter(mut sink)),
+                Message::FilterMatches {
+                    scanned_to,
+                    caught_up,
+                    frames,
+                    ..
+                },
+            ) => {
                 // One reader thread delivers a request's events in order, so the sink can
                 // run unlocked and go back afterwards.
                 drop(g);
-                sink(FilterEvent::Matches(
-                    frames.into_iter().map(|f| f as u64 - 1).collect(),
-                ));
+                if !frames.is_empty() {
+                    sink(FilterEvent::Matches(
+                        frames.into_iter().map(|f| f as u64 - 1).collect(),
+                    ));
+                }
+                sink(FilterEvent::Progress {
+                    scanned_to: scanned_to as u64,
+                    caught_up,
+                });
                 self.pending
                     .lock()
                     .unwrap()
@@ -978,7 +1047,10 @@ impl Shared {
         let mut tail = self.tail.lock().unwrap();
         *tail = w.cols.pending().to_vec();
         self.rows.store(w.cols.rows(), Ordering::Release);
-        Ok(())
+        drop(tail);
+        drop(g);
+        // Pass 0 may have finished since: with its hash, an interrupted Pass 1 can resume.
+        self.record_hash()
     }
 
     fn on_pass1_done(&self, frames: u32) -> io::Result<()> {
@@ -1019,13 +1091,39 @@ impl Shared {
         Ok(())
     }
 
+    /// Adds Pass 0's hash to a cache record written before Pass 0 finished.
+    fn record_hash(&self) -> io::Result<()> {
+        if self.hash_recorded.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let Some(hash) = pass0_blake3(&self.cfg) else {
+            return Ok(());
+        };
+        let lock = self.session_lock.lock().unwrap();
+        if lock.is_none() {
+            return Ok(());
+        }
+        let dir = self.sdir();
+        if let Some(mut m) = Meta::read(&dir) {
+            if m.blake3.as_ref() != Some(&hash) {
+                m.blake3 = Some(hash);
+                m.write(&dir)?;
+            }
+            self.hash_recorded.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Writes the cache record, unless the folder isn't ours any more (engine closed).
     fn write_meta(&self, frames: u64, complete: bool, stamp: Option<String>) -> io::Result<()> {
         let lock = self.session_lock.lock().unwrap();
         if lock.is_none() {
             return Ok(());
         }
-        self.meta(frames, complete, stamp).write(&self.sdir())
+        let m = self.meta(frames, complete, stamp);
+        self.hash_recorded
+            .store(m.blake3.is_some(), Ordering::Release);
+        m.write(&self.sdir())
     }
 
     fn meta(&self, frames: u64, complete: bool, stamp: Option<String>) -> Meta {
@@ -1041,7 +1139,7 @@ impl Shared {
             error: self.pass1_error.lock().unwrap().clone(),
             quarantined: self.quarantined.lock().unwrap().clone(),
             visited_quarantined: self.visited_quarantined.lock().unwrap().clone(),
-            blake3: pass0_blake3(&self.cfg.cache_dir),
+            blake3: pass0_blake3(&self.cfg),
         }
     }
 
@@ -1457,11 +1555,8 @@ fn remove_worker_files(dir: &Path) {
 
 /// The capture's streaming BLAKE3 recorded by Pass 0 in the same folder, if Pass 0 has
 /// finished (`pass0.meta` is tied to the same file stamp).
-fn pass0_blake3(dir: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(dir.join("pass0.meta")).ok()?;
-    text.lines()
-        .find_map(|l| l.strip_prefix("blake3="))
-        .map(str::to_string)
+fn pass0_blake3(cfg: &EngineConfig) -> Option<String> {
+    packetide_core::cache::recorded_hash(&cfg.capture, &cfg.cache_dir)
 }
 
 /// The capture's file stamp (size, identity, change and write times), as text.
@@ -1514,7 +1609,12 @@ pub fn env_key(worker: &Path) -> String {
 /// (window state) are left out.
 pub fn config_key(inputs: &[ConfigInput]) -> String {
     let mut h = blake3::Hasher::new();
+    // Two settings can name the same folder: read it once.
+    let mut seen = std::collections::HashSet::new();
     for i in inputs {
+        if !seen.insert((i.kind as u8, &i.path)) {
+            continue;
+        }
         h.update(&[i.kind as u8]);
         h.update(i.path.as_bytes());
         h.update(&[0]);

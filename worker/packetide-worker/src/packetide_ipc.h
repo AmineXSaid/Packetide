@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 6u
+#define PACKETIDE_IPC_VERSION 7u
 
 /* app -> worker */
 enum {
@@ -21,7 +21,8 @@ enum {
 	PI_REQ_BYTES = 0x03,        /* u32 req, u32 frame, u64 file_off */
 	PI_REQ_CHECK_FILTER = 0x04, /* u32 req, str expr */
 	PI_REQ_FIELDS = 0x05,       /* u32 req */
-	PI_REQ_APPLY_FILTER = 0x06, /* u32 req, u32 from_frame, str expr */
+	PI_REQ_APPLY_FILTER = 0x06, /* u32 req, u32 from_frame, u32 selected_frame (0 = none; what
+	                               ${field} references read), str expr */
 	PI_REQ_CANCEL = 0x07,       /* u32 req */
 	PI_REQ_QUIT = 0x08,
 	PI_REQ_ROWS = 0x09,         /* u32 req, u32 first_frame, u32 count; after PASS1_DONE only */
@@ -38,7 +39,8 @@ enum {
 	PI_MSG_BYTES = 0x85,        /* u32 req, u32 frame, u16 n, n x (str name, u32 len, bytes) */
 	PI_MSG_FILTER_CHECK = 0x86, /* u32 req, u8 ok, str message, i32 loc_start, u32 loc_len, str warning */
 	PI_MSG_FIELDS = 0x87,       /* u32 req, u32 n, n x (u8 kind, str abbrev, str name, str type) */
-	PI_MSG_FILTER_MATCHES = 0x88, /* u32 req, u32 n, n x u32 frame */
+	PI_MSG_FILTER_MATCHES = 0x88, /* u32 req, u32 scanned_to, u8 caught_up (a live capture: every
+	                               packet so far was checked; more may follow), u32 n, n x u32 frame */
 	PI_MSG_FILTER_DONE = 0x89,  /* u32 req, u32 scanned_to, u32 matched,
 	                               u8 flags (bit0 cancelled, bit1 one pass), str error */
 	PI_MSG_ERROR = 0x8A,        /* u32 req, str message */

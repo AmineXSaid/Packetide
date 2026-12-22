@@ -105,9 +105,9 @@ fn concurrent_far_jumps_share_one_peek_worker_and_close_cleanly() {
                 std::thread::spawn(move || {
                     // Offset 24: frame 1 of a classic pcap.
                     if i % 2 == 0 {
-                        e.tree(0, 24, 0, T).map(|t| t.provisional)
+                        e.tree(0, Some(24), 0, T).map(|t| t.provisional)
                     } else {
-                        e.bytes(0, 24, T).map(|b| b.provisional)
+                        e.bytes(0, Some(24), T).map(|b| b.provisional)
                     }
                 })
             })
@@ -130,7 +130,7 @@ fn concurrent_far_jumps_share_one_peek_worker_and_close_cleanly() {
 }
 
 #[test]
-fn a_peek_read_past_the_file_says_so() {
+fn what_the_peek_worker_cannot_read_is_not_an_error_yet() {
     let Some((worker, corpus)) = setup() else {
         return;
     };
@@ -139,8 +139,12 @@ fn a_peek_read_past_the_file_says_so() {
     cfg.peek_distance = 0;
     cfg.start_paused = true;
     let e = Engine::start(cfg, || {}).unwrap();
-    let err = e.tree(0, 1 << 30, 0, T).unwrap_err().to_string();
-    assert!(!err.contains("Success"), "{err}");
+    // The peek worker can't tell damage from what it lacks: "not yet", until the main one
+    // has got there.
+    let err = e.tree(0, Some(1 << 30), 0, T).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+    let err = e.tree(0, None, 0, T).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -181,7 +185,7 @@ fn a_killed_worker_restarts_without_quarantining_a_frame() {
 
 /// Children of `parent`, as (abbrev, label).
 fn kids(e: &Engine, frame: u64, off: u64, parent: u32) -> Vec<(String, String)> {
-    e.tree(frame, off, parent, T)
+    e.tree(frame, Some(off), parent, T)
         .unwrap()
         .nodes
         .into_iter()
@@ -237,11 +241,11 @@ fn a_tree_shown_during_pass1_is_provisional_and_fresh_afterwards() {
     let e = Engine::start(cfg, w.callback()).unwrap();
     e.advance(2);
     w.wait_until("2 rows", || e.rows() >= 2);
-    let early = e.tree(0, 0, 0, T).unwrap();
+    let early = e.tree(0, Some(0), 0, T).unwrap();
     assert!(early.provisional, "Pass 1 hasn't seen the rest of the file");
     e.run_to_end();
     w.wait_until("pass 1", || e.state() == Pass1State::Done);
-    let t = e.tree(0, 0, 0, T).unwrap();
+    let t = e.tree(0, Some(0), 0, T).unwrap();
     assert!(!t.provisional);
     let tcp = t.nodes.iter().find(|n| n.abbrev == "tcp").unwrap().id;
     let labels: Vec<_> = kids(&e, 0, 0, tcp).into_iter().map(|k| k.1).collect();
@@ -271,7 +275,7 @@ fn expanding_a_provisional_tree_asks_the_worker_that_numbered_it() {
     cfg.start_paused = true;
     let w = Waker::default();
     let e = Engine::start(cfg, w.callback()).unwrap();
-    let roots = e.tree(3, off, 0, T).unwrap();
+    let roots = e.tree(3, Some(off), 0, T).unwrap();
     assert!(roots.provisional);
     let tcp = roots.nodes.iter().find(|n| n.abbrev == "tcp").unwrap().id;
     let from_peek = kids(&e, 3, off, tcp);
@@ -303,7 +307,7 @@ fn a_peeked_frame_looks_the_same_every_time() {
         let mut out = Vec::new();
         let mut todo = vec![0u32];
         while let Some(p) = todo.pop() {
-            for n in e.tree(f, off(f), p, T).unwrap().nodes {
+            for n in e.tree(f, Some(off(f)), p, T).unwrap().nodes {
                 if n.has_children {
                     todo.push(n.id);
                 }

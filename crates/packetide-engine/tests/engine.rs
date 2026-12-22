@@ -33,10 +33,10 @@ fn pass1_sidecars_requests_and_instant_reopen() {
     assert!(e.protocols().iter().any(|p| p == "http"));
 
     let http_frame = rows.iter().position(|r| r.2 == "HTTP").unwrap() as u64;
-    let t = e.tree(http_frame, 0, 0, T).unwrap();
+    let t = e.tree(http_frame, Some(0), 0, T).unwrap();
     assert!(!t.provisional);
     assert_eq!(t.nodes.last().unwrap().abbrev, "http");
-    let b = e.bytes(http_frame, 0, T).unwrap();
+    let b = e.bytes(http_frame, Some(0), T).unwrap();
     assert!(!b.sources[0].data.is_empty());
 
     assert!(matches!(
@@ -59,10 +59,11 @@ fn pass1_sidecars_requests_and_instant_reopen() {
     let got = Arc::new(Mutex::new((Vec::new(), None)));
     let g2 = got.clone();
     let wk = w.callback();
-    e.apply_filter("http", 0, move |ev| {
+    e.apply_filter("http", 0, None, move |ev| {
         let mut g = g2.lock().unwrap();
         match ev {
             FilterEvent::Matches(f) => g.0.extend(f),
+            FilterEvent::Progress { .. } => {}
             FilterEvent::Done {
                 scanned_to,
                 error,
@@ -94,7 +95,7 @@ fn pass1_sidecars_requests_and_instant_reopen() {
     );
     // And the replaying worker still answers trees once it reaches the frame.
     assert_eq!(
-        e.tree(http_frame, 0, 0, T)
+        e.tree(http_frame, Some(0), 0, T)
             .unwrap()
             .nodes
             .last()
@@ -123,7 +124,7 @@ fn far_jumps_are_answered_provisionally_by_the_peek_worker() {
     cfg.start_paused = true;
     let w = Waker::default();
     let e = Engine::start(cfg, w.callback()).unwrap();
-    let t = e.tree(2, off, 0, T).unwrap();
+    let t = e.tree(2, Some(off), 0, T).unwrap();
     assert!(t.provisional);
     let names: Vec<_> = t.nodes.iter().map(|n| n.abbrev.as_str()).collect();
     assert_eq!(names, ["frame", "eth", "ip", "udp", "dhcp"]);
@@ -132,11 +133,11 @@ fn far_jumps_are_answered_provisionally_by_the_peek_worker() {
         "{}",
         t.nodes[0].label
     );
-    assert!(e.bytes(2, off, T).unwrap().provisional);
+    assert!(e.bytes(2, Some(off), T).unwrap().provisional);
 
     e.run_to_end();
     w.wait_until("pass 1", || e.state() == Pass1State::Done);
-    let t = e.tree(2, off, 0, T).unwrap();
+    let t = e.tree(2, Some(off), 0, T).unwrap();
     assert!(!t.provisional, "after Pass 1 the stateful worker answers");
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
@@ -206,10 +207,10 @@ fn a_closed_capture_reopens_at_once() {
         assert_eq!(new.state(), Pass1State::Done, "dissected from scratch");
         assert_eq!(new.session_dir(), session);
         assert!(
-            old.tree(0, 0, 0, T).is_err(),
+            old.tree(0, Some(0), 0, T).is_err(),
             "a closed engine answers nothing"
         );
-        assert!(new.tree(0, 0, 0, T).is_ok());
+        assert!(new.tree(0, Some(0), 0, T).is_ok());
         old = new;
     }
     drop(old);

@@ -2,7 +2,7 @@
 //!
 //! * Columns (Source, Destination, Protocol, Info) are compared with tshark's single pass,
 //!   which is what Pass 1 is; No., Time and Length (Pass 0's index) with tshark's
-//!   `frame.len` and `frame.time_epoch`.
+//!   `frame.len`, `frame.time_epoch` and Time column.
 //! * Trees, packet bytes and display filters are compared with `tshark -2`: the app shows
 //!   them once the whole file has been seen, as Wireshark's GUI does. One filter is
 //!   applied while Pass 1 is still running, as a user can.
@@ -10,6 +10,10 @@
 //!   are compared for every frame with `tshark -2 --color`.
 //! * A Pass 1 that stops early must match a tshark error.
 //! * Captures with keys in Wireshark's test suite are dissected with those keys.
+//! * Filters with `${field}` references, with a packet selected, are compared with
+//!   `tshark --selected-frame`; the frame layer of the packets a filter shows ("time since
+//!   the previous displayed packet") with `tshark -2 -Y`.
+//! * Damaged captures are generated and must list the packets tshark lists.
 //! * A synthetic capture of 10,005 frames (several Pass 1 slices, sampled trees) is added.
 //!
 //! Use a tshark built from unpatched sources (`build.sh --tshark`) so a change the M0
@@ -83,9 +87,24 @@ const FILTERS: &[&str] = &[
     "sip || rtp",
     "frame.len - 14 > 100",
     "tcp.srcport == tcp.dstport",
+    "frame.interface_id",
+    "frame.interface_id == 0",
+    "frame.interface_id != 0",
+    "frame.number == 010",
+    "frame.number == 0b11 || frame.number == 0x5",
+    "frame.len == 4294967296",
     "frame.coloring_rule.name == \"TCP\"",
     "frame.coloring_rule.name == \"HTTP\" || frame.coloring_rule.name == \"UDP\"",
 ];
+
+/// Filters about the selected packet: the one in the middle of the file.
+const REFERENCES: &[&str] = &[
+    "ip.src == ${ip.src}",
+    "frame.len == ${frame.len} || tcp.stream == ${tcp.stream}",
+];
+/// Filters after which the frame layer of the first packets shown is compared.
+const DISPLAYED: &[&str] = &["tcp", "udp", "frame.number > 1 && frame.len > 100"];
+const DISPLAYED_FRAMES: usize = 20;
 
 /// Filter applied while Pass 1 is still running: its result must still be `tshark -2`'s.
 const FILTER_DURING_PASS1: &str = "tcp.reassembled_in || ip.reassembled_in || tcp.analysis";
@@ -290,6 +309,13 @@ pub fn run(o: Options) -> io::Result<bool> {
         let p = scratch.join(SYNTHETIC_RECORDS);
         std::fs::write(&p, synthetic_records())?;
         files.push(p);
+    }
+    for (n, bytes) in damaged_captures() {
+        if o.only.as_ref().is_none_or(|s| n.contains(s.as_str())) {
+            let p = scratch.join(n);
+            std::fs::write(&p, bytes)?;
+            files.push(p);
+        }
     }
     let (excluded, files): (Vec<PathBuf>, Vec<PathBuf>) = files
         .into_iter()
@@ -559,6 +585,8 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             "frame.len",
             "-e",
             "frame.time_epoch",
+            "-e",
+            "_ws.col.cls_time",
         ],
     )?;
     let tshark_error = err
@@ -579,17 +607,17 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
         ));
         return Ok(out);
     }
-    let mut timing: Vec<(String, String)> = Vec::new();
+    let mut timing: Vec<[String; 3]> = Vec::new();
     let theirs: Vec<[String; 4]> = match serde_json::from_str::<serde_json::Value>(&cols_json) {
         Ok(v) => v
             .as_array()
             .map(|a| {
                 a.iter()
                     .map(|p| {
-                        timing.push((
-                            json_field(p, "frame.len"),
-                            json_field(p, "frame.time_epoch"),
-                        ));
+                        timing.push(
+                            ["frame.len", "frame.time_epoch", "_ws.col.cls_time"]
+                                .map(|k| json_field(p, k)),
+                        );
                         json_cols(p)
                     })
                     .collect()
@@ -759,7 +787,7 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     if ctx.filters {
         out.filters += 1;
         let early = filter_during_pass1(ctx, file, &dir.join("early"), &prefs);
-        let (_, theirs) = tshark_filter(ctx, &prefs, &path, FILTER_DURING_PASS1)?;
+        let (_, theirs) = tshark_filter(ctx, &prefs, &path, FILTER_DURING_PASS1, None)?;
         out.filters_nonempty += usize::from(!theirs.is_empty());
         match early {
             Err(e) => out
@@ -780,7 +808,7 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             .enumerate()
         {
             out.filters += 1;
-            let (d, nonempty) = check_filter(ctx, &engine, &prefs, &path, f)?;
+            let (d, nonempty) = check_filter(ctx, &engine, &prefs, &path, f, None)?;
             out.filters_nonempty += usize::from(nonempty);
             if i >= fixed {
                 out.derived.0 += 1;
@@ -789,6 +817,31 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             if let Some(d) = d {
                 out.failures.push((format!("filter `{f}`"), d));
             }
+        }
+        for f in REFERENCES.iter().filter(|_| frames > 0) {
+            let selected = frames.div_ceil(2);
+            out.filters += 1;
+            let (d, nonempty) = check_filter(ctx, &engine, &prefs, &path, f, Some(selected))?;
+            out.filters_nonempty += usize::from(nonempty);
+            if let Some(d) = d {
+                out.failures
+                    .push((format!("filter `{f}`, frame {selected} selected"), d));
+            }
+        }
+        if frames <= TREE_ALL {
+            for f in DISPLAYED {
+                if let Some(d) = check_displayed(ctx, &engine, &prefs, &path, f, &mut out)? {
+                    out.failures.push((format!("frame layer under `{f}`"), d));
+                }
+            }
+        }
+        // As the app does when the filter is cleared: every packet counts as displayed.
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine.apply_filter("", 0, None, move |ev| {
+            let _ = tx.send(ev);
+        });
+        if let Err(e) = collect_filter(&rx) {
+            out.failures.push(("clearing the filter".into(), e));
         }
     }
     // The app's default view, hidden items hidden, against tshark's text tree.
@@ -987,8 +1040,18 @@ fn check_final_rows(
 }
 
 /// tshark's matches for `f` after both passes; `None` if tshark rejects the filter.
-fn tshark_filter(ctx: &Ctx, prefs: &[String], path: &str, f: &str) -> io::Result<(bool, Vec<u64>)> {
+fn tshark_filter(
+    ctx: &Ctx,
+    prefs: &[String],
+    path: &str,
+    f: &str,
+    selected: Option<u64>,
+) -> io::Result<(bool, Vec<u64>)> {
     let mut args = vec!["-2", "-R", FIRST_PASS_TREE, "-r", path, "-Y", f];
+    let selected = selected.map(|n| n.to_string());
+    if let Some(n) = &selected {
+        args.extend(["--selected-frame", n]);
+    }
     // tshark applies the coloring rules, which these fields show, only with --color.
     if f.contains("coloring_rule") {
         args.push("--color");
@@ -1019,7 +1082,7 @@ fn filter_during_pass1(
     cfg.start_paused = true;
     let engine = Engine::start(cfg, || {}).map_err(|e| e.to_string())?;
     let (tx, rx) = std::sync::mpsc::channel();
-    engine.apply_filter(FILTER_DURING_PASS1, 0, move |ev| {
+    engine.apply_filter(FILTER_DURING_PASS1, 0, None, move |ev| {
         let _ = tx.send(ev);
     });
     engine.run_to_end();
@@ -1032,6 +1095,7 @@ fn collect_filter(rx: &std::sync::mpsc::Receiver<FilterEvent>) -> Result<Vec<u64
     loop {
         match rx.recv_timeout(TIMEOUT) {
             Ok(FilterEvent::Matches(m)) => ours.extend(m.into_iter().map(|f| f + 1)),
+            Ok(FilterEvent::Progress { .. }) => {}
             Ok(FilterEvent::Done { error: Some(e), .. }) => {
                 return Err(format!("worker error: {e}"));
             }
@@ -1074,8 +1138,9 @@ fn check_filter(
     prefs: &[String],
     path: &str,
     f: &str,
+    selected: Option<u64>,
 ) -> io::Result<(Option<String>, bool)> {
-    let (compile_error, theirs) = tshark_filter(ctx, prefs, path, f)?;
+    let (compile_error, theirs) = tshark_filter(ctx, prefs, path, f, selected)?;
     let check = engine.check_filter(f, TIMEOUT)?;
     if compile_error {
         return Ok((
@@ -1095,7 +1160,7 @@ fn check_filter(
         ));
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    engine.apply_filter(f, 0, move |ev| {
+    engine.apply_filter(f, 0, selected.map(|n| n - 1), move |ev| {
         let _ = tx.send(ev);
     });
     let d = match collect_filter(&rx) {
@@ -1105,15 +1170,105 @@ fn check_filter(
     Ok((d, !theirs.is_empty()))
 }
 
+/// Applies `f` and compares the "Frame" layer of the first packets it shows, which says how
+/// long after the previous displayed packet each one came.
+fn check_displayed(
+    ctx: &Ctx,
+    engine: &Engine,
+    prefs: &[String],
+    path: &str,
+    f: &str,
+    out: &mut Outcome,
+) -> io::Result<Option<String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    engine.apply_filter(f, 0, None, move |ev| {
+        let _ = tx.send(ev);
+    });
+    let shown = match collect_filter(&rx) {
+        Ok(m) => m,
+        Err(e) => return Ok(Some(e)),
+    };
+    let args = [
+        "-2",
+        "-R",
+        FIRST_PASS_TREE,
+        "--color",
+        "-r",
+        path,
+        "-T",
+        "pdml",
+        "-Y",
+        f,
+    ];
+    let (_, pdml, _) = tshark(ctx, prefs, &args)?;
+    let frame_layer = |t: Flat| -> Flat {
+        let end = t.iter().skip(1).position(|n| n.0 == 0);
+        t[..end.map_or(t.len(), |e| e + 1)].to_vec()
+    };
+    for (frame, theirs) in shown.iter().zip(parse_pdml(&pdml)?).take(DISPLAYED_FRAMES) {
+        out.trees += 1;
+        let mut mine = Vec::new();
+        our_tree(engine, frame - 1, 0, None, 0, &mut mine)?;
+        if let Some(d) = diff_tree(&frame_layer(mine), &frame_layer(theirs)) {
+            return Ok(Some(format!("frame {frame}: {d}")));
+        }
+    }
+    Ok(None)
+}
+
+/// Captures with one thing wrong each.
+fn damaged_captures() -> Vec<(&'static str, Vec<u8>)> {
+    let good = synthetic_capture(6);
+    let with = |more: &[u8]| [&good[..], more].concat();
+    let record = |len: u32| {
+        let mut r = Vec::new();
+        for v in [1_700_000_100, 0, len, len] {
+            r.extend(v.to_le_bytes());
+        }
+        r.resize(16 + len as usize, 0);
+        r
+    };
+    let ng = synthetic_records();
+    // Where each pcapng block starts.
+    let mut blocks = Vec::new();
+    let mut at = 0;
+    while at < ng.len() {
+        blocks.push(at);
+        at += u32::from_le_bytes(ng[at + 4..at + 8].try_into().unwrap()) as usize;
+    }
+    let last = blocks[blocks.len() - 1];
+    let mut trailer = ng.clone();
+    *trailer.last_mut().unwrap() = 1;
+    let mut iface = ng.clone();
+    iface[last + 8] = 77;
+    let mut length = ng.clone();
+    length[last + 4] = 9;
+    let mut caplen = ng.clone();
+    caplen[last + 20..last + 24].copy_from_slice(&5000u32.to_le_bytes());
+    vec![
+        ("damaged-garbage.pcap", with(&[0xff; 100])),
+        ("damaged-cut.pcap", good[..good.len() - 7].to_vec()),
+        ("damaged-twice.pcap", with(&good)),
+        ("damaged-zeros.pcap", with(&[0; 8192])),
+        ("damaged-huge.pcap", with(&record(300_000))),
+        ("damaged-largest.pcap", with(&record(262_144))),
+        ("damaged-trailer.pcapng", trailer),
+        ("damaged-interface.pcapng", iface),
+        ("damaged-length.pcapng", length),
+        ("damaged-caplen.pcapng", caplen),
+        ("damaged-cut.pcapng", ng[..ng.len() - 9].to_vec()),
+    ]
+}
+
 /// No., Time and Length come from Pass 0's index: compare them with tshark's.
 fn check_timing(
     ctx: &Ctx,
     file: &Path,
     dir: &Path,
-    theirs: &[(String, String)],
+    theirs: &[[String; 3]],
     out: &mut Outcome,
 ) -> Option<String> {
-    use packetide_core::{cache, frames::FrameIndex, pass0};
+    use packetide_core::{cache, frames::FrameIndex, pass0, reltime::RelTime};
     // Opened exactly as the app opens it (Pass 0 through its cache, decompressing first if
     // need be), and twice: the second open must reuse the index and agree.
     let root = dir.join("pass0");
@@ -1147,7 +1302,8 @@ fn check_timing(
         Ok(b) => b,
         Err(e) => return Some(format!("packet bytes: {e}")),
     };
-    for (i, (len, time)) in theirs.iter().enumerate() {
+    let mut first = None;
+    for (i, [len, time, shown]) in theirs.iter().enumerate() {
         let e = match idx.get(i as u64) {
             Ok(e) => e,
             Err(err) => return Some(format!("frames.idx entry {}: {err}", i + 1)),
@@ -1174,6 +1330,22 @@ fn check_timing(
         }
         if ours_time != *time {
             return Some(format!("frame {} time {ours_time}, tshark {time}", i + 1));
+        }
+        // The Time column as the app shows it. For a record without a time (the app shows
+        // "-") tshark prints what its buffer held before.
+        if !e.has_ts() {
+            continue;
+        }
+        let ours_shown = {
+            let first = *first.get_or_insert((e.ts_secs, e.nsecs()));
+            let digits = e.time_digits(&r.sections).unwrap_or(6);
+            RelTime::between(first, &e, digits).to_string()
+        };
+        if ours_shown != *shown {
+            return Some(format!(
+                "frame {} Time column {ours_shown}, tshark {shown}",
+                i + 1
+            ));
         }
     }
     None
@@ -1213,7 +1385,7 @@ fn check_bytes(
     for (frame, theirs) in frames.iter().zip(&theirs) {
         out.bytes += 1;
         let ours: Vec<Vec<u8>> = engine
-            .bytes(frame - 1, 0, TIMEOUT)?
+            .bytes(frame - 1, Some(0), TIMEOUT)?
             .sources
             .into_iter()
             .map(|s| s.data)
@@ -1657,7 +1829,7 @@ fn text_tree(
     depth: usize,
     out: &mut Vec<String>,
 ) -> io::Result<()> {
-    for n in engine.tree(frame0, 0, parent, TIMEOUT)?.nodes {
+    for n in engine.tree(frame0, Some(0), parent, TIMEOUT)?.nodes {
         out.push(format!("{}{}", "    ".repeat(depth), n.label));
         if n.has_children {
             text_tree(engine, frame0, n.id, depth + 1, out)?;
@@ -1679,7 +1851,7 @@ fn our_tree(
     depth: usize,
     out: &mut Flat,
 ) -> io::Result<()> {
-    let t = engine.tree(frame0, 0, parent, TIMEOUT)?;
+    let t = engine.tree(frame0, Some(0), parent, TIMEOUT)?;
     for n in t.nodes {
         let label = if n.generated {
             n.label

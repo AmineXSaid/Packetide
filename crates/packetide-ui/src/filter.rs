@@ -1,7 +1,8 @@
-//! Display-filter subset that M1 can run honestly: fields that live in `frames.idx`.
+//! What filters can do without the dissection worker: fields that live in `frames.idx`. With
+//! the worker, every filter goes to libwireshark.
 //!
 //! The syntax is Wireshark's (`&&`/`and`, `||`/`or`, `!`/`not`, `==`/`eq`, ...). Any other field
-//! parses but is reported as needing the dissection engine (M2) and is never run.
+//! parses but is reported as needing the worker and is never run.
 
 use std::ops::Range;
 
@@ -52,7 +53,7 @@ pub enum Op {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
-    /// A bare `frame.*` field: always present in M1.
+    /// A bare field.
     Exists(Field),
     Cmp(Field, Op, u64),
     Not(Box<Expr>),
@@ -114,15 +115,31 @@ pub fn check(src: &str) -> Check {
     }
 }
 
-pub fn eval(e: &Expr, frame_no: u64, entry: &FrameIndexEntry) -> bool {
+impl Expr {
+    /// Whether it needs to know the packets' interfaces.
+    pub fn uses_interface(&self) -> bool {
+        match self {
+            Expr::Exists(f) | Expr::Cmp(f, _, _) => *f == Field::InterfaceId,
+            Expr::Not(a) => a.uses_interface(),
+            Expr::And(a, b) | Expr::Or(a, b) => a.uses_interface() || b.uses_interface(),
+        }
+    }
+}
+
+/// `iface` is the packet's `frame.interface_id`, which a classic pcap's packets don't have.
+/// As in Wireshark, no comparison with a missing field is true, `!=` included.
+pub fn eval(e: &Expr, frame_no: u64, entry: &FrameIndexEntry, iface: Option<u32>) -> bool {
     match e {
-        Expr::Exists(_) => true,
+        Expr::Exists(f) => *f != Field::InterfaceId || iface.is_some(),
         Expr::Cmp(f, op, v) => {
             let x = match f {
                 Field::Number => frame_no,
                 Field::Len => entry.orig_len as u64,
                 Field::CapLen => entry.cap_len as u64,
-                Field::InterfaceId => entry.global_iface_id() as u64,
+                Field::InterfaceId => match iface {
+                    Some(i) => i as u64,
+                    None => return false,
+                },
             };
             match op {
                 Op::Eq => x == *v,
@@ -133,9 +150,9 @@ pub fn eval(e: &Expr, frame_no: u64, entry: &FrameIndexEntry) -> bool {
                 Op::Ge => x >= *v,
             }
         }
-        Expr::Not(a) => !eval(a, frame_no, entry),
-        Expr::And(a, b) => eval(a, frame_no, entry) && eval(b, frame_no, entry),
-        Expr::Or(a, b) => eval(a, frame_no, entry) || eval(b, frame_no, entry),
+        Expr::Not(a) => !eval(a, frame_no, entry, iface),
+        Expr::And(a, b) => eval(a, frame_no, entry, iface) && eval(b, frame_no, entry, iface),
+        Expr::Or(a, b) => eval(a, frame_no, entry, iface) || eval(b, frame_no, entry, iface),
     }
 }
 
@@ -349,14 +366,9 @@ fn lex(src: &str) -> Result<Vec<Token>, (String, Range<usize>)> {
                         j += 1;
                     }
                     let s = &src[i..j];
-                    let v = if let Some(h) = s.strip_prefix("0x") {
-                        u64::from_str_radix(h, 16)
-                    } else {
-                        s.parse()
-                    };
-                    match v {
-                        Ok(v) => (Tok::Num(v), j - i),
-                        Err(_) => (Tok::Lit(s.to_string()), j - i),
+                    match number(s) {
+                        Some(v) => (Tok::Num(v), j - i),
+                        None => (Tok::Lit(s.to_string()), j - i),
                     }
                 }
                 c if c.is_ascii_alphabetic() || c == b'_' => {
@@ -400,6 +412,20 @@ fn lex(src: &str) -> Result<Vec<Token>, (String, Range<usize>)> {
         });
     }
     Ok(out)
+}
+
+/// A whole number as C writes it: 0x…, 0b…, 0… (octal) or decimal.
+fn number(s: &str) -> Option<u64> {
+    let (digits, radix) = if let Some(d) = s.strip_prefix("0x").or(s.strip_prefix("0X")) {
+        (d, 16)
+    } else if let Some(d) = s.strip_prefix("0b").or(s.strip_prefix("0B")) {
+        (d, 2)
+    } else if let Some(d) = s.strip_prefix('0').filter(|d| !d.is_empty()) {
+        (d, 8)
+    } else {
+        (s, 10)
+    };
+    u64::from_str_radix(digits, radix).ok()
 }
 
 struct Parser<'a> {
@@ -484,7 +510,14 @@ impl Parser<'_> {
                     let v = match self.toks.get(self.pos) {
                         Some(Token {
                             tok: Tok::Num(v), ..
-                        }) => *v,
+                        }) if field.is_none() || *v <= u32::MAX as u64 => *v,
+                        Some(
+                            t @ Token {
+                                tok: Tok::Num(v), ..
+                            },
+                        ) => {
+                            return Err((format!("{v} is too large for {name}"), t.span.clone()));
+                        }
                         // Addresses, names and floats only belong to M2 fields.
                         Some(Token {
                             tok: Tok::Ident(_) | Tok::Lit(_),
@@ -588,7 +621,7 @@ mod tests {
 
     fn run(src: &str, no: u64, e: &FrameIndexEntry) -> bool {
         match check(src) {
-            Check::Valid(x) => eval(&x, no, e),
+            Check::Valid(x) => eval(&x, no, e, Some(2)),
             other => panic!("{src}: {other:?}"),
         }
     }
@@ -601,9 +634,27 @@ mod tests {
         assert!(run("frame.number ge 10 and frame.number le 20", 15, &e));
         assert!(!run("!(frame.number == 15)", 15, &e));
         assert!(run("frame.number == 3 || frame.len == 0x5ea", 9, &e));
-        assert!(run("frame.interface_id == 0", 1, &e));
+        assert!(run("frame.interface_id == 2", 1, &e));
+        assert!(run("frame.number == 010", 8, &e) && run("frame.number == 0b11", 3, &e));
         assert!(run("frame.len", 1, &e));
         assert!(run("not frame.len < 60 and (frame.cap_len >= 96)", 1, &e));
+    }
+
+    #[test]
+    fn a_missing_interface_id_matches_nothing() {
+        let on = |src: &str| match check(src) {
+            Check::Valid(x) => eval(&x, 1, &entry(60, 60), None),
+            o => panic!("{o:?}"),
+        };
+        for src in [
+            "frame.interface_id",
+            "frame.interface_id == 0",
+            "frame.interface_id != 0",
+            "frame.interface_id >= 0",
+        ] {
+            assert!(!on(src), "{src}");
+        }
+        assert!(on("!(frame.interface_id == 0)"));
     }
 
     #[test]
@@ -612,7 +663,10 @@ mod tests {
         assert!(matches!(check("frame.len >"), Check::Invalid { .. }));
         assert!(matches!(check("(frame.len > 3"), Check::Invalid { .. }));
         assert!(matches!(check("frame.len > 3 )"), Check::Invalid { .. }));
-        assert!(matches!(check("frame.len == 12x"), Check::Invalid { .. }));
+        for bad in ["12x", "4294967296", "08", "0x100000000"] {
+            let c = check(&format!("frame.len == {bad}"));
+            assert!(matches!(c, Check::Invalid { .. }), "{bad}: {c:?}");
+        }
         match check("frame.len @ 3") {
             Check::Invalid { span, .. } => assert_eq!(span, 10..11),
             o => panic!("{o:?}"),

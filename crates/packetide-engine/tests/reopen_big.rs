@@ -87,7 +87,7 @@ fn reopening_a_dissected_capture_is_instant() {
     // Until the worker has rebuilt its session, a far tree comes from the peek worker
     // right away, and a filter follows the rebuild to the end of the file.
     let t = Instant::now();
-    let tree = e.tree(frames - 1, last_off, 0, Duration::from_secs(60));
+    let tree = e.tree(frames - 1, Some(last_off), 0, Duration::from_secs(60));
     let tree_took = t.elapsed();
     let tree = tree.unwrap();
     println!(
@@ -101,7 +101,9 @@ fn reopening_a_dissected_capture_is_instant() {
     );
     // A frame a sixth of the way in: the rebuild hasn't reached it yet either.
     let t = Instant::now();
-    let tree = e.tree(near, near_off, 0, Duration::from_secs(60)).unwrap();
+    let tree = e
+        .tree(near, Some(near_off), 0, Duration::from_secs(60))
+        .unwrap();
     let took = t.elapsed();
     println!(
         "tree of frame {near} after reopen: {} ms (provisional: {})",
@@ -112,7 +114,7 @@ fn reopening_a_dissected_capture_is_instant() {
     assert!(tree.provisional);
     let t = Instant::now();
     let (tx, rx) = std::sync::mpsc::channel();
-    e.apply_filter("frame", 0, move |ev| {
+    e.apply_filter("frame", 0, None, move |ev| {
         if let FilterEvent::Done {
             scanned_to,
             matched,

@@ -19,6 +19,16 @@ pub struct Pass0Progress {
     pub hashed_bytes: AtomicU64,
     pub frames: Arc<AtomicU64>,
     pub cancel: AtomicBool,
+    /// Where the rows counted by `frames` are, once there can be any.
+    pub files: std::sync::Mutex<Option<IndexFiles>>,
+}
+
+/// The files behind a capture's rows.
+#[derive(Debug, Clone)]
+pub struct IndexFiles {
+    pub frames_idx: PathBuf,
+    /// Packet bytes are read from here: the capture, or its decompressed copy.
+    pub source: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -31,6 +41,8 @@ pub struct Pass0Result {
     pub format: CaptureFormat,
     pub sections: SectionsIndexSnapshot,
     pub blake3: [u8; 32],
+    /// The file is damaged from here on: `frames` are the good ones before it.
+    pub damage: Option<String>,
     pub elapsed: Duration,
 }
 
@@ -156,6 +168,11 @@ pub fn run(capture: &Path, index_dir: &Path, progress: &Pass0Progress) -> io::Re
     run_with(capture, index_dir, progress, HASH_CHUNK, MAX_READ_LEAD)
 }
 
+/// `e` is damage inside a capture whose start was fine, not a file of another kind.
+fn is_damage(tailer: &CaptureTailer, e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::InvalidData && tailer.has_section()
+}
+
 pub(crate) fn run_with(
     capture: &Path,
     index_dir: &Path,
@@ -181,23 +198,36 @@ pub(crate) fn run_with(
 
     let (index, hash) = std::thread::scope(|s| {
         let hasher = s.spawn(|| hash_paced(capture, progress, chunk, &pacing));
-        let index = (|| -> io::Result<(CaptureTailer, u64)> {
+        let index = (|| -> io::Result<(CaptureTailer, u64, Option<String>)> {
             let reader = crate::positional_io::SlabCacheReader::open(capture)?
                 .with_len_limit(Arc::clone(&pacing.read));
             let _ = reader.set_io_priority_low();
             let mut tailer =
                 CaptureTailer::with_reader(Arc::new(reader), &sections_idx_path, &frames_idx_path)?;
+            tailer.set_finished();
             progress.frames.store(0, Ordering::Release);
+            *progress.files.lock().unwrap() = Some(IndexFiles {
+                frames_idx: frames_idx_path.clone(),
+                source: capture.to_path_buf(),
+            });
             tailer.set_progress_counters(
                 Arc::clone(&progress.frames),
                 Arc::clone(&progress.indexed_bytes),
             );
+            let mut damage = None;
             loop {
                 if progress.cancel.load(Ordering::Relaxed) {
                     return Err(cancelled());
                 }
                 let seen = pacing.read.load(Ordering::Acquire);
-                let stats = tailer.poll()?;
+                let stats = match tailer.poll() {
+                    Ok(s) => s,
+                    Err(e) if is_damage(&tailer, &e) => {
+                        damage = Some(e.to_string());
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
                 progress
                     .indexed_bytes
                     .store(stats.cursor, Ordering::Release);
@@ -220,20 +250,28 @@ pub(crate) fn run_with(
                     pacing.indexer_starved.store(false, Ordering::Release);
                 }
             }
-            match tailer.poll_final() {
-                // Cut short in the middle of a packet (a capture stopped abruptly): the
-                // complete packets before it are indexed, as tshark shows them; Pass 1
-                // reports the cut.
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
-                r => {
-                    r?;
+            if damage.is_none() {
+                match tailer.poll_final() {
+                    // Cut short in the middle of a packet (a capture stopped abruptly): the
+                    // complete packets before it are indexed, as tshark shows them; Pass 1
+                    // reports the cut.
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                    Err(e) if is_damage(&tailer, &e) => damage = Some(e.to_string()),
+                    r => {
+                        r?;
+                    }
                 }
+            }
+            if damage.is_some() {
+                // The frames before the damage are good. The rest is still read, for the hash.
+                tailer.commit_parsed()?;
+                pacing.indexer_starved.store(true, Ordering::Release);
             }
             let n = tailer.committed_count();
             progress
                 .indexed_bytes
                 .store(tailer.cursor(), Ordering::Relaxed);
-            Ok((tailer, n))
+            Ok((tailer, n, damage))
         })();
         if index.is_err() {
             pacing.indexer_failed.store(true, Ordering::Relaxed);
@@ -245,7 +283,7 @@ pub(crate) fn run_with(
         (Err(_), Err(e)) if pacing.reader_failed.load(Ordering::Acquire) => return Err(e),
         (_, h) => h,
     };
-    let (tailer, frames) = index?;
+    let (tailer, frames, damage) = index?;
     let blake3 = blake3?;
     Ok(Pass0Result {
         capture_path: capture.to_path_buf(),
@@ -256,6 +294,7 @@ pub(crate) fn run_with(
         format: tailer.format(),
         sections: tailer.snapshot_sections(),
         blake3,
+        damage,
         elapsed: started.elapsed(),
     })
 }

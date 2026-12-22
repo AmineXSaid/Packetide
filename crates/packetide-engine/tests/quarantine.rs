@@ -29,12 +29,22 @@ fn a_crashing_frame_is_quarantined_and_pass1_completes() {
     assert!(rows[4].5, "frame 5 is marked quarantined");
     assert_eq!(rows[4].3, "[Worker fault quarantined on frame #5]");
     assert!(rows.iter().enumerate().all(|(i, r)| i == 4 || !r.5));
-    let t = e.tree(4, 0, 0, Duration::from_secs(20)).unwrap();
+    let t = e.tree(4, Some(0), 0, Duration::from_secs(20)).unwrap();
     assert_eq!(t.nodes.len(), 1);
     assert!(t.nodes[0].label.contains("skipped"));
+    // Its bytes are still there to look at.
+    let b = e.bytes(4, Some(0), Duration::from_secs(20)).unwrap();
+    assert_eq!(b.sources.len(), 1);
+    let p = packetide_core::pass0::Pass0Progress::default();
+    let r = packetide_core::pass0::run(&cap2, &dir.join("raw"), &p).unwrap();
+    let idx = packetide_core::frames::FrameIndex::open(&r.frames_idx_path).unwrap();
+    let f = idx.get(4).unwrap();
+    let at = f.packet_offset() as usize;
+    let file = std::fs::read(&cap2).unwrap();
+    assert_eq!(b.sources[0].data, file[at..at + f.cap_len as usize]);
     // Neighbours dissect normally after the restart.
     assert!(
-        e.tree(5, 0, 0, Duration::from_secs(20))
+        e.tree(5, Some(0), 0, Duration::from_secs(20))
             .unwrap()
             .nodes
             .len()

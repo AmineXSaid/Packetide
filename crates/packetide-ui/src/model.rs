@@ -15,12 +15,13 @@ use std::time::Instant;
 use packetide_capture::dumpcap::{DumpcapController, DumpcapSpawnConfig, SyncPipeMessage};
 use packetide_core::cache::{self, Opened};
 use packetide_core::frames::FrameIndex;
-use packetide_core::pass0::Pass0Progress;
+use packetide_core::pass0::{IndexFiles, Pass0Progress};
 use packetide_core::pcapng::CaptureTailer;
 use packetide_core::pcapng::{
     FrameBlockKind, FrameIndexEntry, InterfaceRecord, SectionsIndexSnapshot,
 };
 use packetide_core::positional_io::PositionalReader;
+use packetide_core::reltime::RelTime;
 
 use crate::dissect::{self, Dissection};
 
@@ -33,17 +34,77 @@ pub struct Block {
     pub entries: Vec<FrameIndexEntry>,
 }
 
-#[derive(Default)]
+/// Blocks kept by when they were last on screen. What the last two frames painted is never
+/// dropped, however many blocks a sparse filter spreads its rows over: dropping it would leave
+/// blank rows and load them again for ever.
+pub struct BlockCache<T> {
+    blocks: HashMap<u64, (Arc<T>, u64)>,
+    now: u64,
+    max: usize,
+}
+
+impl<T> BlockCache<T> {
+    pub fn new(max: usize) -> Self {
+        Self {
+            blocks: HashMap::new(),
+            now: 0,
+            max,
+        }
+    }
+
+    /// Another frame is being painted.
+    pub fn next_frame(&mut self) {
+        self.now += 1;
+    }
+
+    pub fn get(&mut self, k: u64) -> Option<Arc<T>> {
+        let (b, used) = self.blocks.get_mut(&k)?;
+        *used = self.now;
+        Some(Arc::clone(b))
+    }
+
+    pub fn insert(&mut self, k: u64, b: Arc<T>) {
+        self.blocks.insert(k, (b, self.now));
+        while self.blocks.len() > self.max {
+            let Some((&old, _)) = self
+                .blocks
+                .iter()
+                .filter(|(_, (_, used))| used + 1 < self.now)
+                .min_by_key(|(_, (_, used))| *used)
+            else {
+                return;
+            };
+            self.blocks.remove(&old);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+    }
+}
+
 struct BlockTable {
-    blocks: HashMap<u64, Arc<Block>>,
+    blocks: BlockCache<Block>,
     pending: HashSet<u64>,
     /// Blocks whose last read failed, with the committed frame count at that time. They are
     /// not asked for again until more frames are committed, so a bad read can't loop.
     failed: HashMap<u64, u64>,
     /// The most recent row-load failure, shown in the status bar.
     last_error: Option<String>,
-    /// Block nearest the viewport, used to pick what to evict.
-    focus: u64,
+    /// Bumped when blocks read before are of no use.
+    epoch: u64,
+}
+
+impl Default for BlockTable {
+    fn default() -> Self {
+        Self {
+            blocks: BlockCache::new(MAX_BLOCKS),
+            pending: HashSet::new(),
+            failed: HashMap::new(),
+            last_error: None,
+            epoch: 0,
+        }
+    }
 }
 
 enum LoaderMsg {
@@ -54,15 +115,27 @@ enum LoaderMsg {
 struct Shared {
     table: Mutex<BlockTable>,
     frames: Arc<AtomicU64>,
-    frames_idx: PathBuf,
+    /// Pass 0 says where the rows and the packet bytes are.
+    progress: Arc<Pass0Progress>,
     index: Mutex<Option<Arc<FrameIndex>>>,
+    /// Keeps the index folder while the capture is open.
+    hold: Mutex<Option<std::fs::File>>,
 }
 
 impl Shared {
+    fn files(&self) -> std::io::Result<IndexFiles> {
+        self.progress.files.lock().unwrap().clone().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the capture isn't indexed yet",
+            )
+        })
+    }
+
     fn index(&self) -> std::io::Result<Arc<FrameIndex>> {
         let mut g = self.index.lock().unwrap();
         if g.is_none() {
-            *g = Some(Arc::new(FrameIndex::open(&self.frames_idx)?));
+            *g = Some(Arc::new(FrameIndex::open(&self.files()?.frames_idx)?));
         }
         Ok(g.clone().unwrap())
     }
@@ -101,20 +174,26 @@ pub struct Capture {
     tx: mpsc::Sender<LoaderMsg>,
     /// Opened on first use: a live capture file may not exist yet.
     bytes: Mutex<Option<Arc<PositionalReader>>>,
-    /// The file packet bytes are read from: `path`, or a compressed capture's
-    /// decompressed copy (which Pass 0 indexed).
-    bytes_path: PathBuf,
     /// False for a format only libwiretap reads: its packet bytes come from the worker.
     raw_bytes: Arc<AtomicBool>,
     pub live: Option<LiveInfo>,
-    /// Timestamp of frame 1, once its block is loaded.
-    first_ts: Mutex<Option<(i64, u32)>>,
+    /// The first time in the file, which the Time column counts from.
+    first_ts: Mutex<FirstTime>,
+    /// The file is damaged after the packets listed.
+    pub damage: Arc<Mutex<Option<String>>>,
     done_flag: Arc<AtomicBool>,
     /// Pass 1 and everything the worker answers; None until started (live: once the file
     /// exists) or if there is no worker.
     dissect: Arc<Mutex<Option<Arc<Dissection>>>>,
     /// Why there is no dissection, for the status bar.
     pub dissect_error: Arc<Mutex<Option<String>>>,
+}
+
+#[derive(Default)]
+struct FirstTime {
+    at: Option<(i64, u32)>,
+    /// Frames before this one have no time.
+    searched: u64,
 }
 
 /// Starts the engine into `slot`, or records why it couldn't start.
@@ -148,14 +227,14 @@ impl Capture {
         let file_len = std::fs::metadata(&path)?.len();
         let root = cache::default_cache_root();
         let dir = cache::index_dir_for(&root, &path)?;
-        let bytes_path = cache::packet_source(&path, &root)?;
         let progress = Arc::new(Pass0Progress::default());
         progress.total_bytes.store(file_len, Ordering::Relaxed);
         let shared = Arc::new(Shared {
             table: Mutex::new(BlockTable::default()),
             frames: Arc::clone(&progress.frames),
-            frames_idx: dir.join("frames.idx"),
+            progress: Arc::clone(&progress),
             index: Mutex::new(None),
+            hold: Mutex::new(None),
         });
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let (tx, rx) = mpsc::channel();
@@ -170,8 +249,10 @@ impl Capture {
         let sections = Arc::new(Mutex::new(SectionsIndexSnapshot::default()));
         let done_flag = Arc::new(AtomicBool::new(false));
         let raw_bytes = Arc::new(AtomicBool::new(true));
+        let damage = Arc::new(Mutex::new(None));
         {
             let raw_bytes = Arc::clone(&raw_bytes);
+            let (damage, dslot) = (Arc::clone(&damage), Arc::clone(&dissect_slot));
             let (path, progress, state, sections, shared, wake, done_flag) = (
                 path.clone(),
                 Arc::clone(&progress),
@@ -184,29 +265,39 @@ impl Capture {
             std::thread::Builder::new()
                 .name("pass0".into())
                 .spawn(move || {
-                    let t = Instant::now();
+                    let started = Instant::now();
                     let worker = dissect::worker().ok();
                     let r = cache::open_or_scan_with(&path, &root, &progress, worker.as_deref());
                     let next = match r {
-                        Ok(Opened { result, reused }) => {
+                        Ok(Opened {
+                            result,
+                            reused,
+                            hold,
+                        }) => {
+                            *shared.hold.lock().unwrap() = Some(hold);
+                            *damage.lock().unwrap() = result.damage;
+                            let d: Option<Arc<Dissection>> = dslot.lock().unwrap().clone();
+                            if let Some(d) = d {
+                                d.engine.pass0_done();
+                            }
                             // Before any row shows: decides where its bytes come from.
                             raw_bytes.store(
                                 result.format != packetide_core::pcapng::CaptureFormat::Unknown,
                                 Ordering::Release,
                             );
-                            progress.frames.store(result.frames, Ordering::Release);
                             *sections.lock().unwrap() = result.sections;
-                            // A fresh scan rewrote frames.idx: drop the handle and any short blocks.
+                            // The worker may have indexed the file again (damage): drop the
+                            // handle and the blocks read so far, under the table's lock so that
+                            // no old block lands afterwards.
+                            let mut t = shared.table.lock().unwrap();
                             *shared.index.lock().unwrap() = None;
-                            shared
-                                .table
-                                .lock()
-                                .unwrap()
-                                .blocks
-                                .retain(|_, b| b.entries.len() as u64 == BLOCK_ROWS);
+                            t.epoch += 1;
+                            t.blocks.clear();
+                            progress.frames.store(result.frames, Ordering::Release);
+                            drop(t);
                             OpenState::Ready {
                                 reused,
-                                elapsed_ms: t.elapsed().as_millis(),
+                                elapsed_ms: started.elapsed().as_millis(),
                             }
                         }
                         Err(e) if progress.cancel.load(Ordering::Relaxed) => {
@@ -230,10 +321,10 @@ impl Capture {
             shared,
             tx,
             bytes: Mutex::new(None),
-            bytes_path,
             raw_bytes,
             live: None,
-            first_ts: Mutex::new(None),
+            first_ts: Mutex::default(),
+            damage,
             done_flag,
             dissect: dissect_slot,
             dissect_error,
@@ -260,8 +351,13 @@ impl Capture {
         let shared = Arc::new(Shared {
             table: Mutex::new(BlockTable::default()),
             frames: Arc::clone(&progress.frames),
-            frames_idx: dir.join("frames.idx"),
+            progress: Arc::clone(&progress),
             index: Mutex::new(None),
+            hold: Mutex::new(None),
+        });
+        *progress.files.lock().unwrap() = Some(IndexFiles {
+            frames_idx: dir.join("frames.idx"),
+            source: path.clone(),
         });
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let (tx, rx) = mpsc::channel();
@@ -431,7 +527,6 @@ impl Capture {
         }
 
         Ok(Arc::new(Self {
-            bytes_path: path.clone(),
             raw_bytes: Arc::new(AtomicBool::new(true)),
             path,
             file_len: 0,
@@ -442,11 +537,20 @@ impl Capture {
             tx,
             bytes: Mutex::new(None),
             live: Some(info),
-            first_ts: Mutex::new(None),
+            first_ts: Mutex::default(),
+            damage: Arc::default(),
             done_flag,
             dissect: dissect_slot,
             dissect_error,
         }))
+    }
+
+    /// The dissection starts later: a live capture's does with its first packets.
+    pub fn dissection_pending(&self) -> bool {
+        self.live.is_some()
+            && self.is_indexing()
+            && self.dissection().is_none()
+            && self.dissect_error.lock().unwrap().is_none()
     }
 
     pub fn dissection(&self) -> Option<Arc<Dissection>> {
@@ -497,9 +601,9 @@ impl Capture {
         self.progress.cancel.store(true, Ordering::Relaxed);
     }
 
-    /// Tells the loader which block the viewport is on, so eviction keeps nearby blocks.
-    pub fn set_focus_block(&self, block: u64) {
-        self.shared.table.lock().unwrap().focus = block;
+    /// The packet list is about to paint: blocks it doesn't ask for again may be dropped.
+    pub fn next_frame(&self) {
+        self.shared.table.lock().unwrap().blocks.next_frame();
     }
 
     /// Returns the entry for `frame` (0-based) if its block is loaded; otherwise asks for it.
@@ -540,7 +644,7 @@ impl Capture {
         }
         let want = (committed - start).min(BLOCK_ROWS) as usize;
         let mut t = self.shared.table.lock().unwrap();
-        let have = t.blocks.get(&block).cloned();
+        let have = t.blocks.get(block);
         let stale = have.as_ref().is_none_or(|b| b.entries.len() < want);
         let gave_up = t.failed.get(&block).is_some_and(|&at| at == committed);
         if stale && !gave_up && t.pending.insert(block) {
@@ -554,20 +658,51 @@ impl Capture {
         self.shared.table.lock().unwrap().last_error.clone()
     }
 
-    /// Seconds since frame 1, Wireshark's default Time column.
-    pub fn relative_time(&self, e: &FrameIndexEntry) -> Option<f64> {
+    /// Time since the first packet that has one, Wireshark's default Time column.
+    pub fn relative_time(&self, e: &FrameIndexEntry) -> Option<RelTime> {
         if !e.has_ts() {
             return None;
         }
         let mut first = self.first_ts.lock().unwrap();
-        if first.is_none()
-            && let Some(f) = self.entry(0)
-            && f.has_ts()
-        {
-            *first = Some((f.ts_secs, f.nsecs()));
+        while first.at.is_none() {
+            let block = self.block(first.searched / BLOCK_ROWS)?;
+            let from = (first.searched % BLOCK_ROWS) as usize;
+            let rest = block.entries.get(from..).unwrap_or_default();
+            match rest.iter().find(|e| e.has_ts()) {
+                Some(f) => first.at = Some((f.ts_secs, f.nsecs())),
+                None if rest.is_empty() => return None,
+                None => first.searched += rest.len() as u64,
+            }
         }
-        let (s0, n0) = (*first)?;
-        Some((e.ts_secs - s0) as f64 + (e.nsecs() as f64 - n0 as f64) * 1e-9)
+        let (s0, n0) = first.at?;
+        Some(RelTime::between((s0, n0), e, self.time_digits(e)))
+    }
+
+    /// Digits after the point in `e`'s time: as many as its clock had, as in Wireshark.
+    fn time_digits(&self, e: &FrameIndexEntry) -> usize {
+        // While Pass 0 runs its interfaces aren't here yet; most clocks count microseconds.
+        e.time_digits(&self.sections.lock().unwrap()).unwrap_or(6)
+    }
+
+    /// Where the preview worker can read `e` on its own: None if the file describes its
+    /// interface only after the first packet, which that worker hasn't read.
+    pub fn peek_offset(&self, e: &FrameIndexEntry) -> Option<u64> {
+        let off = Some(e.block_offset());
+        if e.section_id() == 0 && e.global_iface_id() == 0 {
+            return off;
+        }
+        let first = self.entry(0)?.block_offset();
+        let i = self.interface(e.global_iface_id())?;
+        (i.section_id == 0 && i.file_offset <= first).then_some(off?)
+    }
+
+    /// `frame.interface_id`: only pcapng packets have one, counted from 0 in each section.
+    pub fn interface_id(&self, e: &FrameIndexEntry) -> Option<u32> {
+        if e.is_non_packet() || e.block_kind() == FrameBlockKind::ClassicPcap {
+            return None;
+        }
+        let i = self.interface(e.global_iface_id())?;
+        (i.local_iface_id != packetide_core::wiretap_index::NO_IFACE).then_some(i.local_iface_id)
     }
 
     pub fn interface(&self, global_id: u16) -> Option<InterfaceRecord> {
@@ -591,7 +726,9 @@ impl Capture {
         let reader = {
             let mut g = self.bytes.lock().unwrap();
             if g.is_none() {
-                *g = Some(Arc::new(PositionalReader::open(&self.bytes_path)?));
+                *g = Some(Arc::new(PositionalReader::open(
+                    &self.shared.files()?.source,
+                )?));
             }
             Arc::clone(g.as_ref().unwrap())
         };
@@ -601,18 +738,19 @@ impl Capture {
         Ok(buf)
     }
 
-    /// Reads every committed entry in order, for filters. Call from a background task.
+    /// Reads the committed entries from frame `at` on in order, for filters, and returns the
+    /// frame after the last one. Call from a background task.
     pub fn scan_entries(
         &self,
+        mut at: u64,
         mut f: impl FnMut(u64, &FrameIndexEntry) -> bool,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<u64> {
         let total = self.frame_count();
-        if total == 0 {
-            return Ok(());
+        if at >= total {
+            return Ok(at);
         }
         let index = self.shared.index()?;
         let mut buf = Vec::with_capacity(BLOCK_ROWS as usize);
-        let mut at = 0;
         while at < total {
             let n = index.read_range(at, (total - at).min(BLOCK_ROWS) as usize, &mut buf)?;
             if n == 0 {
@@ -620,12 +758,12 @@ impl Capture {
             }
             for (i, e) in buf.iter().enumerate() {
                 if !f(at + i as u64, e) {
-                    return Ok(());
+                    return Ok(at + i as u64);
                 }
             }
             at += n as u64;
         }
-        Ok(())
+        Ok(at)
     }
 }
 
@@ -646,6 +784,7 @@ fn spawn_loader(
         .spawn(move || {
             let mut buf = Vec::new();
             while let Ok(LoaderMsg::Block(block)) = rx.recv() {
+                let epoch = shared.table.lock().unwrap().epoch;
                 let committed = shared.frames.load(Ordering::Acquire);
                 let start = block * BLOCK_ROWS;
                 let want = committed.saturating_sub(start).min(BLOCK_ROWS) as usize;
@@ -671,6 +810,12 @@ fn spawn_loader(
                 };
                 let mut t = shared.table.lock().unwrap();
                 t.pending.remove(&block);
+                if t.epoch != epoch {
+                    // Read from an index that has been replaced since: ask again.
+                    drop(t);
+                    wake();
+                    continue;
+                }
                 if let Err(e) = &loaded {
                     t.failed.insert(block, committed);
                     t.last_error = Some(e.clone());
@@ -679,11 +824,6 @@ fn spawn_loader(
                 }
                 if let Ok(Some(b)) = loaded {
                     t.blocks.insert(block, b);
-                    while t.blocks.len() > MAX_BLOCKS {
-                        let focus = t.focus;
-                        let far = *t.blocks.keys().max_by_key(|k| k.abs_diff(focus)).unwrap();
-                        t.blocks.remove(&far);
-                    }
                 }
                 drop(t);
                 wake();
@@ -796,13 +936,12 @@ mod tests {
         assert_eq!(e.orig_len, 60 + 9_999 % 7);
         let first = wait_entry(&c, 0);
         let _ = c.relative_time(&first);
-        let rel = c.relative_time(&e).unwrap();
-        assert!((rel - 9.999).abs() < 1e-6, "{rel}");
+        assert_eq!(c.relative_time(&e).unwrap().to_string(), "9.999000");
         let bytes = c.read_packet(&e).unwrap();
         assert_eq!(bytes[0], (9_999u32 as u8));
         assert_eq!(c.interface(0).map(|i| i.link_type), Some(1));
         let mut n = 0;
-        c.scan_entries(|_, _| {
+        c.scan_entries(0, |_, _| {
             n += 1;
             true
         })
@@ -815,7 +954,7 @@ mod tests {
         std::fs::copy(&p, &p2).unwrap();
         let c2 = Capture::open(&p2, || {}).unwrap();
         wait_ready(&c2);
-        std::fs::remove_file(&c2.shared.frames_idx).unwrap();
+        std::fs::remove_file(c2.shared.files().unwrap().frames_idx).unwrap();
         assert!(c2.entry(0).is_none());
         let t0 = Instant::now();
         while c2.load_error().is_none() {

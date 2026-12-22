@@ -191,8 +191,9 @@ static gpointer reader_thread(gpointer data _U_)
 			break;
 		}
 		case PI_REQ_APPLY_FILTER: {
-			NEED(12); r->req = rd_u32(p); r->frame = rd_u32(p + 4); uint32_t n = rd_u32(p + 8); NEED(12 + (size_t)n);
-			r->expr = g_strndup((const char *)p + 12, n);
+			NEED(16); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->node = rd_u32(p + 8);
+			uint32_t n = rd_u32(p + 12); NEED(16 + (size_t)n);
+			r->expr = g_strndup((const char *)p + 16, n);
 			break;
 		}
 		case PI_REQ_ROWS: NEED(12); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->node = rd_u32(p + 8); break;
@@ -732,7 +733,21 @@ static void serve_bytes(const request_t *r)
 	put_u32(b, r->req);
 	put_u32(b, r->frame);
 	if (sel.quarantined || sel.edt == NULL) {
-		put_u16(b, 0);
+		/* Not dissected, but the packet's own bytes are still there to look at. */
+		frame_data *fd = frame_data_sequence_find(cf.provider.frames, r->frame);
+		int err = 0;
+		char *err_info = NULL;
+		if (fd && wtap_seek_read(cf.provider.wth, fd->file_off, &sel.rec, &err, &err_info)) {
+			const uint32_t len = (uint32_t)ws_buffer_length(&sel.rec.data);
+			char *name = g_strdup_printf("Frame (%u byte%s)", len, len == 1 ? "" : "s");
+			put_u16(b, 1);
+			put_str(b, name);
+			put_bytes(b, len ? ws_buffer_start_ptr(&sel.rec.data) : NULL, len);
+			g_free(name);
+		} else {
+			g_free(err_info);
+			put_u16(b, 0);
+		}
 		msg_send(b);
 		return;
 	}
@@ -856,18 +871,19 @@ static void serve_fields(const request_t *r)
 	msg_send(b);
 }
 
-static void filter_flush(uint32_t req, GArray *matches)
+static void filter_flush(uint32_t req, GArray *matches, uint32_t scanned_to, bool caught_up)
 {
-	if (matches->len == 0) return;
 	buf_t *b = msg_begin(PI_MSG_FILTER_MATCHES);
 	put_u32(b, req);
+	put_u32(b, scanned_to);
+	put_u8(b, caught_up ? 1 : 0);
 	put_u32(b, matches->len);
 	for (unsigned i = 0; i < matches->len; i++) put_u32(b, g_array_index(matches, uint32_t, i));
 	msg_send(b);
 	g_array_set_size(matches, 0);
 }
 
-static void filter_done(uint32_t req, uint32_t scanned_to, uint32_t matched, bool cancelled, const char *error)
+static void filter_done(uint32_t req, uint32_t scanned_to, uint32_t matched, bool cancelled, bool one_pass, const char *error)
 {
 	buf_t *b = msg_begin(PI_MSG_FILTER_DONE);
 	put_u32(b, req);
@@ -875,7 +891,7 @@ static void filter_done(uint32_t req, uint32_t scanned_to, uint32_t matched, boo
 	put_u32(b, matched);
 	/* bit0 cancelled; bit1 one pass: the file wasn't fully read yet (live capture), so
 	 * frames were filtered without knowing what comes after them. */
-	put_u8(b, (cancelled ? 1 : 0) | (g_pass1_done ? 0 : 2));
+	put_u8(b, (cancelled ? 1 : 0) | (one_pass ? 2 : 0));
 	put_str(b, error);
 	msg_send(b);
 }
@@ -883,8 +899,14 @@ static void filter_done(uint32_t req, uint32_t scanned_to, uint32_t matched, boo
 /*
  * A display filter run. Mirrors tshark -2 -Y: frames are visited in order; only frames
  * that pass update prev_dis / cum_bytes. It follows Pass 1: frames are filtered as soon
- * as they are dissected, and the run finishes when Pass 1 has read the whole file (or,
- * for a live capture, has caught up with what is written).
+ * as they are dissected, and the run finishes when Pass 1 has read the whole file. In a
+ * live capture it keeps following new packets until then; those were filtered in one pass,
+ * so at the end the app runs the filter again over the finished file.
+ *
+ * What the run found out about each frame (the displayed frame before it, the bytes
+ * displayed so far) goes into the frame list once the run is over, so that the packet
+ * details agree with the filtered list, as in Wireshark: "Time delta from previous
+ * displayed frame" is about this. An unfinished run leaves the list as it was.
  */
 typedef struct {
 	uint32_t req;
@@ -902,11 +924,43 @@ typedef struct {
 	frame_data *prev_dis;
 	uint32_t cum;
 	uint32_t next; /* next frame to check */
+	uint32_t selected; /* the packet ${field} references read, until they are loaded */
+	bool one_pass; /* some frames were checked before the whole file was read */
+	bool caught_up; /* the app knows every frame so far was checked */
+	GArray *prev_nums, *cums; /* prev_dis_num and cum_bytes of frames 1.. under this filter */
+	uint32_t committed; /* how many of those are in the frame list */
 	uint32_t matched;
 	GArray *matches;
 } fjob_t;
 
 static fjob_t *g_job;
+static bool g_view_filtered; /* the frame list has a filter's prev_dis_num / cum_bytes */
+
+/* Puts what the run knows about the frames it checked into the frame list. */
+static void job_commit(fjob_t *j)
+{
+	if (j->df == NULL) {
+		if (!g_view_filtered) return;
+		uint32_t cum = 0;
+		for (uint32_t fn = 1; fn <= cf.count; fn++) {
+			frame_data *fd = frame_data_sequence_find(cf.provider.frames, fn);
+			if (!fd) continue;
+			if (fd->has_ts) fd->prev_dis_num = fn - 1;
+			frame_data_set_after_dissect(fd, &cum);
+		}
+		g_view_filtered = false;
+	} else {
+		if (j->prev_nums == NULL || j->committed == j->prev_nums->len) return;
+		for (; j->committed < j->prev_nums->len; j->committed++) {
+			frame_data *fd = frame_data_sequence_find(cf.provider.frames, j->committed + 1);
+			if (!fd) continue;
+			fd->prev_dis_num = g_array_index(j->prev_nums, uint32_t, j->committed);
+			fd->cum_bytes = g_array_index(j->cums, uint32_t, j->committed);
+		}
+		g_view_filtered = true;
+	}
+	sel_clear(); /* the open packet's tree may show it */
+}
 
 static void job_free(fjob_t *j)
 {
@@ -914,14 +968,17 @@ static void job_free(fjob_t *j)
 	wtap_rec_cleanup(&j->rec);
 	g_free(j->upper);
 	g_array_free(j->matches, TRUE);
+	if (j->prev_nums) g_array_free(j->prev_nums, TRUE);
+	if (j->cums) g_array_free(j->cums, TRUE);
 	if (j->df) dfilter_free(j->df);
 	g_free(j);
 }
 
 static void job_finish(fjob_t *j, bool cancelled, const char *error)
 {
-	filter_flush(j->req, j->matches);
-	filter_done(j->req, j->next - 1, j->matched, cancelled, error ? error : "");
+	if (!cancelled && !error) job_commit(j);
+	if (j->matches->len) filter_flush(j->req, j->matches, j->next - 1, false);
+	filter_done(j->req, j->next - 1, j->matched, cancelled, j->one_pass, error ? error : "");
 	job_free(j);
 }
 
@@ -934,7 +991,7 @@ static void serve_apply(const request_t *r)
 	dfilter_t *df = NULL;
 	df_error_t *derr = NULL;
 	if (!dfilter_compile(r->expr, &df, &derr)) {
-		filter_done(r->req, 0, 0, false, derr && derr->msg ? derr->msg : "invalid filter");
+		filter_done(r->req, 0, 0, false, false, derr && derr->msg ? derr->msg : "invalid filter");
 		df_error_free(&derr);
 		return;
 	}
@@ -942,6 +999,11 @@ static void serve_apply(const request_t *r)
 	j->req = r->req;
 	j->df = df;
 	j->next = r->frame ? r->frame : 1;
+	j->selected = r->node;
+	if (df && j->next == 1) {
+		j->prev_nums = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+		j->cums = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+	}
 	j->matches = g_array_new(FALSE, FALSE, sizeof(uint32_t));
 	nstime_set_zero(&j->elapsed);
 	if (df) {
@@ -963,9 +1025,45 @@ static void serve_apply(const request_t *r)
 	g_job = j;
 }
 
-/* Filters up to `budget` more dissected frames. Returns false once the run is over. */
-static bool job_step(fjob_t *j, uint32_t budget, bool more_coming)
+/* Gives ${field} references the values they have in the selected packet, as Wireshark does
+ * when a filter is applied (cf_filter_packets) and tshark with --selected-frame. */
+static void load_references(fjob_t *j)
 {
+	const uint32_t fn = j->selected;
+	j->selected = 0;
+	if (j->df == NULL || fn == 0 || fn > cf.count || skipped_visited(fn)) return;
+	frame_data *fd = frame_data_sequence_find(cf.provider.frames, fn);
+	int err = 0;
+	char *err_info = NULL;
+	if (!fd || !wtap_seek_read(cf.provider.wth, fd->file_off, &j->rec, &err, &err_info)) {
+		g_free(err_info);
+		return;
+	}
+	breadcrumb(3, fn);
+	epan_dissect_prime_with_dfilter(j->edt, j->df);
+	epan_dissect_run(j->edt, cf.cd_t, &j->rec, fd, j->need_cols ? &cf.cinfo : NULL);
+	dfilter_load_field_references(j->df, j->edt->tree);
+	epan_dissect_reset(j->edt);
+	breadcrumb(0, 0);
+}
+
+static void job_note(fjob_t *j, uint32_t prev, uint32_t cum)
+{
+	if (j->prev_nums == NULL) return;
+	g_array_append_val(j->prev_nums, prev);
+	g_array_append_val(j->cums, cum);
+}
+
+/* Filters up to `budget` more dissected frames. Returns false once the run is over. */
+static bool job_step(fjob_t *j, uint32_t budget)
+{
+	if (j->one_pass && g_pass1_done) {
+		/* The capture has ended: the app starts over with the whole file known. */
+		job_finish(j, false, NULL);
+		return false;
+	}
+	if (j->selected) load_references(j);
+	if (!g_pass1_done && j->next <= cf.count) j->one_pass = true;
 	const uint32_t total = cf.count;
 	if (j->df == NULL) { /* empty filter: everything matches */
 		if ((uint32_t)g_atomic_int_get(&g_cancel_req) == j->req) {
@@ -975,7 +1073,7 @@ static bool job_step(fjob_t *j, uint32_t budget, bool more_coming)
 		for (; j->next <= total && budget > 0; j->next++, budget--) {
 			g_array_append_val(j->matches, j->next);
 			j->matched++;
-			if (j->matches->len >= 65536) filter_flush(j->req, j->matches);
+			if (j->matches->len >= 65536) filter_flush(j->req, j->matches, j->next, false);
 		}
 	}
 	if (!j->ref) {
@@ -995,10 +1093,15 @@ static bool job_step(fjob_t *j, uint32_t budget, bool more_coming)
 			cancelled = true;
 			break;
 		}
-		if (j->upper && fn <= j->upper_frames && !((j->upper[idx >> 6] >> (idx & 63)) & 1)) continue;
-		if (skipped_visited(fn)) continue;
-		frame_data *fd = frame_data_sequence_find(cf.provider.frames, fn);
-		if (!fd) continue;
+		if (j->upper && fn <= j->upper_frames && !((j->upper[idx >> 6] >> (idx & 63)) & 1)) {
+			job_note(j, j->prev_dis ? j->prev_dis->num : 0, j->cum);
+			continue;
+		}
+		frame_data *fd = skipped_visited(fn) ? NULL : frame_data_sequence_find(cf.provider.frames, fn);
+		if (!fd) {
+			job_note(j, j->prev_dis ? j->prev_dis->num : 0, j->cum);
+			continue;
+		}
 		int err = 0;
 		char *err_info = NULL;
 		breadcrumb(4, fn);
@@ -1015,6 +1118,7 @@ static bool job_step(fjob_t *j, uint32_t budget, bool more_coming)
 		const uint32_t keep_prev_dis = fd->prev_dis_num, keep_ref = fd->frame_ref_num;
 		const uint32_t keep_cum = fd->cum_bytes;
 		frame_data_set_before_dissect(fd, &j->elapsed, &j->ref, j->prev_dis);
+		const uint32_t prev = fd->prev_dis_num;
 		if (j->ref == fd) { j->ref_frame = *fd; j->ref = &j->ref_frame; }
 		epan_dissect_run(j->edt, cf.cd_t, &j->rec, fd, j->need_cols ? &cf.cinfo : NULL);
 		if (dfilter_apply_edt(j->df, j->edt)) {
@@ -1022,8 +1126,9 @@ static bool job_step(fjob_t *j, uint32_t budget, bool more_coming)
 			j->prev_dis = fd;
 			g_array_append_val(j->matches, fn);
 			j->matched++;
-			if (j->matches->len >= FILTER_FLUSH_FRAMES) filter_flush(j->req, j->matches);
+			if (j->matches->len >= FILTER_FLUSH_FRAMES) filter_flush(j->req, j->matches, fn, false);
 		}
+		job_note(j, prev, j->cum);
 		epan_dissect_reset(j->edt);
 		fd->prev_dis_num = keep_prev_dis;
 		fd->frame_ref_num = keep_ref;
@@ -1031,12 +1136,15 @@ static bool job_step(fjob_t *j, uint32_t budget, bool more_coming)
 	}
 	breadcrumb(0, 0);
 	cf.provider.prev_cap = keep_prev_cap;
-	if (cancelled || error || (j->next > cf.count && !more_coming)) {
+	if (cancelled || error || (j->next > cf.count && g_pass1_done)) {
 		job_finish(j, cancelled, error);
 		g_free(error);
 		return false;
 	}
-	filter_flush(j->req, j->matches);
+	const bool caught_up = j->next > cf.count;
+	if (caught_up) job_commit(j);
+	filter_flush(j->req, j->matches, j->next - 1, caught_up);
+	j->caught_up = caught_up;
 	return true;
 }
 
@@ -1055,6 +1163,25 @@ static void serve_cmdarg_err_cont(const char *fmt, va_list ap)
 	fprintf(stderr, "\n");
 }
 
+/* kind: 0 the files in a folder, 1 everything below a folder, 2 one file */
+typedef struct { uint8_t kind; const char *path; } config_input_t;
+
+static unsigned pref_input(pref_t *pref, void *data)
+{
+	const int type = prefs_get_type(pref);
+	if (type == PREF_OPEN_FILENAME || type == PREF_DIRNAME) {
+		config_input_t c = { type == PREF_DIRNAME ? 0 : 2, prefs_get_string_value(pref, pref_current) };
+		g_array_append_val((GArray *)data, c);
+	}
+	return 0;
+}
+
+static unsigned module_inputs(module_t *module, void *data)
+{
+	prefs_pref_foreach(module, pref_input, data);
+	return 0;
+}
+
 static void send_hello(void)
 {
 	buf_t *b = msg_begin(PI_MSG_HELLO);
@@ -1069,27 +1196,31 @@ static void send_hello(void)
 	 * these for the cache key. */
 	const char *env = application_configuration_environment_prefix();
 	char *profile = get_profile_dir(env, get_profile_name(), false);
-	const char *keylog = NULL;
-	module_t *tls = prefs_find_module("tls");
-	pref_t *kp = tls ? prefs_find_preference(tls, "keylog_file") : NULL;
-	if (kp) keylog = prefs_get_string_value(kp, pref_current);
-	struct { uint8_t kind; const char *path; } in[] = {
+	config_input_t in[] = {
 		/* The worker and its libraries: a rebuild invalidates the cache. */
 		{ 0, get_progfile_dir() },
 		{ 0, profile },
 		{ 0, get_datafile_dir(env) },
 		{ 1, get_plugins_pers_dir_with_version(env) },
 		{ 1, get_plugins_dir_with_version(env) },
-		{ 2, keylog },
 	};
+	GArray *all = g_array_new(FALSE, FALSE, sizeof(config_input_t));
+	g_array_append_vals(all, in, G_N_ELEMENTS(in));
+	/* Files and folders the preferences name: key logs (TLS, WireGuard, SSH), key tables,
+	 * dictionaries. */
+	prefs_modules_foreach(prefs_get_module_tree(), module_inputs, all);
+	const size_t n_pos = b->len;
+	put_u32(b, 0);
 	uint32_t n_in = 0;
-	for (size_t i = 0; i < G_N_ELEMENTS(in); i++) if (in[i].path && *in[i].path) n_in++;
-	put_u32(b, n_in);
-	for (size_t i = 0; i < G_N_ELEMENTS(in); i++) {
-		if (!in[i].path || !*in[i].path) continue;
-		put_u8(b, in[i].kind);
-		put_str(b, in[i].path);
+	for (unsigned i = 0; i < all->len; i++) {
+		const config_input_t *c = &g_array_index(all, config_input_t, i);
+		if (!c->path || !*c->path) continue;
+		put_u8(b, c->kind);
+		put_str(b, c->path);
+		n_in++;
 	}
+	b->data[n_pos] = (uint8_t)n_in; b->data[n_pos + 1] = (uint8_t)(n_in >> 8);
+	g_array_free(all, TRUE);
 	g_free(profile);
 	msg_send(b);
 }
@@ -1150,7 +1281,8 @@ static void le_u64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = 
  * libwiretap (packetide-core/src/wiretap_index.rs reads it). Writes "PIIDX001", then per
  * record 40 bytes, little-endian: u64 file offset (what wtap_seek_read takes), i64 secs,
  * u32 nsecs, u32 captured length, u32 length, u32 interface id, i32 link type (pcap
- * LINKTYPE_, -1 if none or not a packet), u8 flags (1 has time, 2 not a packet), 3 zero.
+ * LINKTYPE_, -1 if none or not a packet), u8 flags (1 has time, 2 not a packet, 4 has an
+ * interface id), u8 digits of its time's fraction, 2 zero.
  * Lengths and times are frame_data_init's, so they match what tshark shows. A read error
  * after some records ends the list with a message on stderr, as tshark keeps going.
  */
@@ -1178,7 +1310,7 @@ index_only(const char *path)
 	wtap *wth = wtap_open_offline(path, WTAP_TYPE_AUTO, &err, &err_info, true,
 				      application_configuration_environment_prefix());
 	if (wth == NULL) {
-		fprintf(stderr, "%s%s%s\n", wtap_strerror(err), err_info ? ": " : "", err_info ? err_info : "");
+		fprintf(stderr, "index error: %s%s%s\n", wtap_strerror(err), err_info ? ": " : "", err_info ? err_info : "");
 		g_free(err_info);
 		return deliberate_exit(WS_EXIT_INVALID_FILE);
 	}
@@ -1203,13 +1335,15 @@ index_only(const char *path)
 		le_u32(r + 24, fd.pkt_len);
 		le_u32(r + 28, iface);
 		le_u32(r + 32, (uint32_t)link);
-		r[36] = (uint8_t)((fd.has_ts ? 1 : 0) | (packet ? 0 : 2));
+		bool has_iface = packet && (rec.presence_flags & WTAP_HAS_INTERFACE_ID);
+		r[36] = (uint8_t)((fd.has_ts ? 1 : 0) | (packet ? 0 : 2) | (has_iface ? 4 : 0));
+		r[37] = (uint8_t)MIN(fd.tsprec, WS_TSPREC_MAX);
 		if (fwrite(r, 1, sizeof r, g_out) != sizeof r) return deliberate_exit(WS_EXIT_INVALID_FILE);
 		wtap_rec_reset(&rec);
 	}
 	wtap_rec_cleanup(&rec);
 	if (err != 0) {
-		fprintf(stderr, "%s%s%s\n", wtap_strerror(err), err_info ? ": " : "", err_info ? err_info : "");
+		fprintf(stderr, "index error: %s%s%s\n", wtap_strerror(err), err_info ? ": " : "", err_info ? err_info : "");
 		g_free(err_info);
 	}
 	wtap_close(wth);
@@ -1418,7 +1552,9 @@ packetide_serve_main(int argc, char *argv[])
 		 * Pass 1, unless the capture is live and Pass 1 can't go further now:
 		 * then it filters what there is and says it was one pass. */
 		const bool job_may_run = g_pass1_done || (g_live && !pass1_can_run);
-		if (g_job && job_may_run && !job_step(g_job, SLICE_FRAMES, false)) g_job = NULL;
+		/* A live run that has caught up has nothing to do until more frames come. */
+		const bool job_idle = g_job && g_job->caught_up && g_job->next > cf.count && !g_pass1_done;
+		if (g_job && job_may_run && !job_idle && !job_step(g_job, SLICE_FRAMES)) g_job = NULL;
 		if (g_job && job_may_run && g_job->next <= cf.count) continue; /* more to filter now */
 
 		if (pass1_can_run) {

@@ -4,12 +4,12 @@
 //! the worker seeks to; the packet bytes come from the worker, not from the file.
 
 use crate::pass0::{Pass0Progress, Pass0Result, hash_file};
-use crate::pcapng::NON_PACKET_IFACE;
 use crate::pcapng::{
     CaptureFormat, Endianness, FrameBlockKind, FrameIndexEntry, InterfaceRecord,
     SECTIONS_IDX_MAGIC, SectionRecord, SectionsIndexSnapshot, encode_interface_record,
     encode_section_record,
 };
+use crate::pcapng::{NON_PACKET_IFACE, NON_PACKET_NS_IFACE};
 use std::collections::HashMap;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
@@ -19,13 +19,17 @@ use std::time::Instant;
 
 const MAGIC: &[u8; 8] = b"PIIDX001";
 const RECORD: usize = 40;
+/// [`InterfaceRecord::local_iface_id`] of packets that name no interface.
+pub const NO_IFACE: u32 = u32::MAX;
 
-/// Indexes `capture` with `worker` into `index_dir` (`frames.idx`, `sections.idx`).
+/// Indexes `capture` with `worker` into `index_dir` (`frames.idx`, `sections.idx`). `hash`
+/// is the file's BLAKE3 if it is known already.
 pub fn run(
     worker: &Path,
     capture: &Path,
     index_dir: &Path,
     progress: &Pass0Progress,
+    hash: Option<[u8; 32]>,
 ) -> io::Result<Pass0Result> {
     let started = Instant::now();
     std::fs::create_dir_all(index_dir)?;
@@ -72,7 +76,7 @@ pub fn run(
             1 << 20,
             std::fs::File::create(index_dir.join("frames.idx"))?,
         );
-        let mut ifaces: HashMap<(u32, i32), u16> = HashMap::new();
+        let mut ifaces: HashMap<(u32, i32, u8), u16> = HashMap::new();
         let mut records = Vec::new();
         let mut n = 0u64;
         let mut r = [0u8; RECORD];
@@ -91,19 +95,32 @@ pub fn run(
             let u32_at = |i: usize| u32::from_le_bytes(r[i..i + 4].try_into().unwrap());
             let offset = u64::from_le_bytes(r[0..8].try_into().unwrap());
             let secs = i64::from_le_bytes(r[8..16].try_into().unwrap());
-            let (nsecs, cap, len, iface) = (u32_at(16), u32_at(20), u32_at(24), u32_at(28));
+            let (nsecs, cap, len, iface) = (
+                u32_at(16),
+                u32_at(20),
+                u32_at(24),
+                if r[36] & 4 != 0 { u32_at(28) } else { NO_IFACE },
+            );
             let link = u32_at(32) as i32;
             let (has_ts, packet) = (r[36] & 1 != 0, r[36] & 2 == 0);
             let global = if packet {
                 let next = ifaces.len();
-                *ifaces.entry((iface, link)).or_insert_with(|| {
+                if next >= NON_PACKET_NS_IFACE as usize
+                    && !ifaces.contains_key(&(iface, link, r[37]))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "the capture has too many interfaces",
+                    ));
+                }
+                *ifaces.entry((iface, link, r[37])).or_insert_with(|| {
                     records.push(InterfaceRecord {
                         global_iface_id: next as u16,
                         section_id: 0,
                         local_iface_id: iface,
                         link_type: u16::try_from(link).unwrap_or(u16::MAX),
                         raw_link_type_flags: 0,
-                        ts_resol_raw: 9,
+                        ts_resol_raw: r[37],
                         snaplen: 0,
                         ts_offset: 0,
                         file_offset: 0,
@@ -112,7 +129,10 @@ pub fn run(
                     next as u16
                 })
             } else {
-                NON_PACKET_IFACE
+                match r[37] {
+                    0..=6 => NON_PACKET_IFACE,
+                    _ => NON_PACKET_NS_IFACE,
+                }
             };
             let e = FrameIndexEntry::new(
                 offset,
@@ -144,15 +164,22 @@ pub fn run(
     }
     let status = child.wait()?;
     let message = errors.join().unwrap_or_default();
-    let message = message
+    // The read error, if any; the rest of the worker's log only matters if nothing was read.
+    let mut damage = message
         .lines()
-        .rfind(|l| !l.trim().is_empty() && !l.starts_with("Running as user"))
-        .unwrap_or("")
-        .trim()
-        .to_string();
+        .find_map(|l| l.strip_prefix("index error: "))
+        .map(str::to_string);
+    let message = damage.clone().unwrap_or_else(|| {
+        message
+            .lines()
+            .rfind(|l| !l.trim().is_empty() && !l.starts_with("Running as user"))
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    });
     let (frames, interfaces) = result?;
     // Like tshark: a read error after some records keeps them; none means no capture.
-    if frames == 0 && (!status.success() || !message.is_empty()) {
+    if frames == 0 && (!status.success() || damage.is_some()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             if message.is_empty() {
@@ -161,6 +188,9 @@ pub fn run(
                 message
             },
         ));
+    }
+    if !status.success() && damage.is_none() {
+        damage = Some(format!("the worker stopped reading the file ({status})"));
     }
     let sections = SectionsIndexSnapshot {
         sections: vec![SectionRecord {
@@ -181,7 +211,10 @@ pub fn run(
         s.extend(encode_interface_record(i));
     }
     std::fs::write(index_dir.join("sections.idx"), s)?;
-    let blake3 = hash_file(capture, progress)?;
+    let blake3 = match hash {
+        Some(h) => h,
+        None => hash_file(capture, progress)?,
+    };
     progress.indexed_bytes.store(file_len, Ordering::Relaxed);
     Ok(Pass0Result {
         capture_path: capture.to_path_buf(),
@@ -192,6 +225,7 @@ pub fn run(
         format: CaptureFormat::Unknown,
         sections,
         blake3,
+        damage,
         elapsed: started.elapsed(),
     })
 }

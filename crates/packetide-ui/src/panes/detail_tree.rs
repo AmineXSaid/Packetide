@@ -21,12 +21,15 @@ use crate::panes::focus_line;
 use crate::panes::hex_view::Span;
 use crate::theme::{self, BODY, LABEL, palette};
 use crate::{assets, settings};
+use packetide_core::reltime::RelTime;
 
 pub struct Selected {
     pub frame: u64,
     pub entry: FrameIndexEntry,
     pub iface: Option<InterfaceRecord>,
-    pub rel_time: Option<f64>,
+    pub rel_time: Option<RelTime>,
+    /// Where the preview worker can read the packet, if it can.
+    pub peek: Option<u64>,
 }
 
 struct Node {
@@ -262,6 +265,20 @@ impl DetailTree {
         }
     }
 
+    /// The details couldn't be had, or not all of them.
+    pub fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
+
+    pub fn has_packet(&self) -> bool {
+        self.selected.is_some()
+    }
+
+    /// `field` is among the loaded ones.
+    pub fn has_field(&self, field: &str) -> bool {
+        self.kids.values().flatten().any(|k| k.abbrev == field)
+    }
+
     pub fn is_provisional(&self) -> bool {
         self.provisional
     }
@@ -350,7 +367,7 @@ impl DetailTree {
         if self.kids.contains_key(&parent) || !self.loading.insert(parent) {
             return;
         }
-        let (frame, off, g) = (sel.frame, sel.entry.block_offset(), self.sel_gen);
+        let (frame, off, g) = (sel.frame, sel.peek, self.sel_gen);
         self.tasks.push(cx.spawn(async move |this, cx| {
             let r = cx
                 .background_spawn(async move { d.engine.tree(frame, off, parent, TREE_TIMEOUT) })

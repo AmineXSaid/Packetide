@@ -303,6 +303,63 @@ impl TableState {
                 self.scroll_y = 0.0;
             }
         }
+        self.restart_unseen();
+    }
+
+    /// The rows are other ones now: "new packets" counts from here.
+    fn restart_unseen(&mut self) {
+        if self.live && !self.follow_tail {
+            self.unseen_from = Some(self.row_count());
+        }
+    }
+
+    /// Shows the first matches of a filter that is still running. The selection stays, though
+    /// its packet may not have come up yet.
+    pub fn begin_rows(&mut self, rows: Vec<u64>) {
+        self.rows = Some(Arc::new(rows));
+        self.scroll_y = 0.0;
+        self.restart_unseen();
+    }
+
+    /// More matches of the filter shown: nothing on screen moves.
+    pub fn extend_rows(&mut self, more: Vec<u64>) {
+        if let Some(rows) = self.rows.as_mut().filter(|_| !more.is_empty()) {
+            Arc::make_mut(rows).extend(more);
+        }
+    }
+
+    /// The filter has checked every packet: goes to the selected one, unless the user has
+    /// moved on, or lets go of it if the filter hides it.
+    pub fn settle_rows(&mut self) {
+        let Some(f) = self.selected else { return };
+        match self.row_of_frame(f) {
+            None => self.selected = None,
+            Some(_) if self.scroll_y == 0.0 && !(self.live && self.follow_tail) => {
+                self.go_to_frame(f);
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Replaces the rows with a newer result of the same filter, keeping what is on screen
+    /// where it is.
+    pub fn refresh_rows(&mut self, rows: Vec<u64>) {
+        let rh = self.row_h();
+        let top = (self.scroll_y / rh).floor();
+        let anchor = self.frame_at(top as u64);
+        let into = self.scroll_y - top * rh;
+        self.rows = Some(Arc::new(rows));
+        if let (Some(a), Some(r)) = (anchor, &self.rows) {
+            let at = r.partition_point(|f| *f < a);
+            self.scroll_y = (at as f64 * rh + into).clamp(0.0, self.max_scroll());
+        }
+        if self
+            .selected
+            .is_some_and(|f| self.row_of_frame(f).is_none())
+        {
+            self.selected = None;
+        }
+        self.restart_unseen();
     }
 
     fn select_row(&mut self, row: u64) -> Option<u64> {
@@ -675,11 +732,9 @@ impl Element for TableElement {
         let visible = ((f32::from(body.size.height) / row_h).ceil() as u64 + 2)
             .min(count - a.global_first_row);
         let dissect = capture.dissection();
-        if let Some(f) = s.frame_at(a.global_first_row) {
-            capture.set_focus_block(f / BLOCK_ROWS);
-            if let Some(d) = &dissect {
-                d.set_focus_block(f / BLOCK_ROWS);
-            }
+        capture.next_frame();
+        if let Some(d) = &dissect {
+            d.next_frame();
         }
         // Rows about to scroll into view: asked for early, so they rarely change on screen.
         if let Some(d) = &dissect {
@@ -740,7 +795,7 @@ impl Element for TableElement {
                     s_time.clear();
                     match capture.relative_time(&e) {
                         Some(t) => {
-                            let _ = write!(s_time, "{t:.6}");
+                            let _ = write!(s_time, "{t}");
                         }
                         None => s_time.push('-'),
                     }

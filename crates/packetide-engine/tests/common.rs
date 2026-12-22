@@ -5,21 +5,25 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// The worker and Wireshark's test/captures folder, from PACKETIDE_WORKER and
-/// PACKETIDE_CORPUS. Without them the test is skipped (it says so), unless
-/// PACKETIDE_REQUIRE_WORKER is set, as CI does: then it fails.
+/// PACKETIDE_CORPUS. Without them the test fails, so that a run that tested nothing can't
+/// pass for one that did; PACKETIDE_SKIP_WORKER_TESTS=1 skips it instead.
 pub fn setup() -> Option<(PathBuf, PathBuf)> {
     let w = std::env::var_os("PACKETIDE_WORKER").map(PathBuf::from);
     let c = std::env::var_os("PACKETIDE_CORPUS").map(PathBuf::from);
     match (w, c) {
         (Some(w), Some(c)) => Some((w, c)),
-        _ if std::env::var_os("PACKETIDE_REQUIRE_WORKER").is_some() => {
-            panic!("PACKETIDE_REQUIRE_WORKER is set but PACKETIDE_WORKER or PACKETIDE_CORPUS isn't")
-        }
-        _ => {
-            eprintln!("skipped: set PACKETIDE_WORKER and PACKETIDE_CORPUS");
-            None
-        }
+        _ => skip("PACKETIDE_WORKER and PACKETIDE_CORPUS aren't set"),
     }
+}
+
+fn skip<T>(why: &str) -> Option<T> {
+    assert!(
+        std::env::var_os("PACKETIDE_SKIP_WORKER_TESTS").is_some(),
+        "{why}. Build the worker (worker/packetide-worker/build.sh) and set them, or set \
+         PACKETIDE_SKIP_WORKER_TESTS=1 to leave these tests out."
+    );
+    eprintln!("skipped: {why}");
+    None
 }
 
 /// The test build of the worker (`packetide-worker-test`, built next to the worker; it
@@ -35,14 +39,7 @@ pub fn setup_test_worker() -> Option<(PathBuf, PathBuf)> {
     if t.is_file() {
         return Some((t, c));
     }
-    if std::env::var_os("PACKETIDE_REQUIRE_WORKER").is_some() {
-        panic!(
-            "PACKETIDE_REQUIRE_WORKER is set but {} doesn't exist",
-            t.display()
-        );
-    }
-    eprintln!("skipped: no {} (build.sh builds it)", t.display());
-    None
+    skip(&format!("{} doesn't exist", t.display()))
 }
 
 /// Pass 0 into `dir`, as the app runs it before reopening: the engine reuses sidecars
@@ -112,15 +109,25 @@ pub fn all_rows(e: &Engine) -> Vec<(String, String, String, String, bool, bool)>
 
 /// Runs `apply_filter` to completion: (matches, scanned_to, error).
 pub fn run_filter(e: &Engine, expr: &str) -> (Vec<u64>, u64, Option<String>) {
+    run_filter_at(e, expr, None)
+}
+
+/// As [`run_filter`], with `selected` as the packet `${field}` refers to.
+pub fn run_filter_at(
+    e: &Engine,
+    expr: &str,
+    selected: Option<u64>,
+) -> (Vec<u64>, u64, Option<String>) {
     let w = Waker::default();
     let got = Arc::new(Mutex::new((Vec::new(), None)));
     let g2 = got.clone();
     let wk = w.callback();
-    e.apply_filter(expr, 0, move |ev| {
+    e.apply_filter(expr, 0, selected, move |ev| {
         {
             let mut g = g2.lock().unwrap();
             match ev {
                 FilterEvent::Matches(f) => g.0.extend(f),
+                FilterEvent::Progress { .. } => {}
                 FilterEvent::Done {
                     scanned_to, error, ..
                 } => g.1 = Some((scanned_to, error)),

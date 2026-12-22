@@ -12,7 +12,7 @@ use std::time::Duration;
 use packetide_core::cols::ColBlock;
 use packetide_engine::{Engine, EngineConfig, FinalRow, Pass1State};
 
-use crate::model::BLOCK_ROWS;
+use crate::model::{BLOCK_ROWS, BlockCache};
 
 /// 64 blocks x 4096 rows of column text: a few tens of MiB at most.
 const MAX_BLOCKS: usize = 64;
@@ -64,12 +64,10 @@ struct OverviewSlot {
     done: Option<Arc<Overview>>,
 }
 
-#[derive(Default)]
 struct ColTable {
-    blocks: HashMap<u64, Arc<ColBlock>>,
+    blocks: BlockCache<ColBlock>,
     pending: HashSet<u64>,
     failed: HashMap<u64, u64>,
-    focus: u64,
     /// [`Engine::epoch`] the cached blocks belong to.
     epoch: u64,
 }
@@ -108,7 +106,12 @@ impl Dissection {
         cfg.start_paused = live;
         let w = Arc::clone(&wake);
         let engine = Engine::start(cfg, move || w())?;
-        let table = Arc::new(Mutex::new(ColTable::default()));
+        let table = Arc::new(Mutex::new(ColTable {
+            blocks: BlockCache::new(MAX_BLOCKS),
+            pending: HashSet::new(),
+            failed: HashMap::new(),
+            epoch: 0,
+        }));
         let (tx, rx) = mpsc::channel::<u64>();
         let (final_tx, final_rx) = mpsc::channel::<u64>();
         let me = Arc::new(Self {
@@ -146,12 +149,6 @@ impl Dissection {
                         Ok(Some(b)) => {
                             t.failed.remove(&block);
                             t.blocks.insert(block, Arc::new(b));
-                            while t.blocks.len() > MAX_BLOCKS {
-                                let focus = t.focus;
-                                let far =
-                                    *t.blocks.keys().max_by_key(|k| k.abs_diff(focus)).unwrap();
-                                t.blocks.remove(&far);
-                            }
                         }
                         Ok(None) => {}
                         Err(_) => {
@@ -193,8 +190,9 @@ impl Dissection {
         self.engine.advance(frames);
     }
 
-    pub fn set_focus_block(&self, block: u64) {
-        self.table.lock().unwrap().focus = block;
+    /// The packet list is about to paint: blocks it doesn't ask for again may be dropped.
+    pub fn next_frame(&self) {
+        self.table.lock().unwrap().blocks.next_frame();
     }
 
     /// The column block holding `frame`, if loaded; otherwise asks for it. A short (tail)
@@ -214,7 +212,7 @@ impl Dissection {
             t.failed.clear();
             t.epoch = epoch;
         }
-        let have = t.blocks.get(&block).cloned();
+        let have = t.blocks.get(block);
         let stale = have.as_ref().is_none_or(|b| b.len() < want);
         let gave_up = t.failed.get(&block).is_some_and(|&at| at == rows);
         if stale && !gave_up && t.pending.insert(block) {
@@ -226,7 +224,8 @@ impl Dissection {
     /// `frame`'s row with the whole file known, if loaded; otherwise asks for it once the
     /// worker has read the whole file. Until then the list shows Pass 1's row.
     pub fn final_row(&self, frame: u64) -> Option<Final> {
-        if !self.engine.session_done() {
+        // Nothing to ask for past the last packet the worker has.
+        if !self.engine.session_done() || frame >= self.engine.rows() {
             return None;
         }
         let chunk = frame / FINAL_ROWS;
@@ -363,9 +362,12 @@ fn final_loop(weak: Weak<Dissection>, rx: mpsc::Receiver<u64>, wake: Arc<dyn Fn(
         drop(t);
         drop(d);
         if failed {
+            // No repaint for nothing: that would ask again at once, over and over. The next
+            // one (the engine wakes the UI as it recovers) does.
             std::thread::sleep(Duration::from_millis(200));
+        } else {
+            wake();
         }
-        wake();
     }
 }
 

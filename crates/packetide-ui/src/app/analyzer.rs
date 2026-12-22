@@ -567,7 +567,10 @@ impl Shell {
                     .gap_3()
                     .items_center()
                     .child(with_code(
-                        &format!("No packets match `{}`.", f.trim().replace('`', "'")),
+                        &format!(
+                            "No packets match `{}`.",
+                            f.filter.text.trim().replace('`', "'")
+                        ),
                         p.secondary,
                         p.text,
                     ))
@@ -817,7 +820,11 @@ impl Shell {
         let Some(c) = self.capture.clone() else {
             return div();
         };
-        let total = c.frame_count();
+        // The dissection can be ahead of the index, and a filter's matches with it.
+        let total = match (&self.applied, c.dissection()) {
+            (Some(_), Some(d)) => c.frame_count().max(d.rows()),
+            _ => c.frame_count(),
+        };
         let (sel, shown) = {
             let s = self.table.read(cx).state.borrow();
             (s.selected, s.row_count())

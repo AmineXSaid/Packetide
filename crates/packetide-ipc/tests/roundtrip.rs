@@ -24,6 +24,7 @@ fn every_request_and_message_round_trips() {
         Request::ApplyFilter {
             req: 5,
             from: 10,
+            selected: 7,
             expr: "dns".into(),
         },
         Request::Cancel { req: 5 },
@@ -151,6 +152,8 @@ fn every_request_and_message_round_trips() {
         },
         Message::FilterMatches {
             req: 5,
+            scanned_to: 11,
+            caught_up: true,
             frames: vec![1, 5, 9],
         },
         Message::FilterDone {

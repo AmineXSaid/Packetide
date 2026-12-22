@@ -137,21 +137,113 @@ impl Rate {
     }
 }
 
+/// A filter to run.
+#[derive(Clone)]
+struct Filter {
+    text: String,
+    /// The packet selected when it was applied: what `${field}` in it refers to.
+    selected: Option<u64>,
+}
+
+/// The filter the packet list shows.
+struct Applied {
+    filter: Filter,
+    /// The run that made the list, and whether that was its last word: a capture still
+    /// growing, or a worker that was replaced, needs another one.
+    settled: bool,
+    /// The worker (its incarnation) that ran it last.
+    by: Option<u64>,
+}
+
 struct FilterJob {
     gen_: u64,
+    filter: Filter,
+    /// Renews the applied filter's result: the list stays as it is until that is there.
+    quiet: bool,
+    /// Its matches are in the packet list.
+    shown: bool,
+    /// The note that says what it waits for.
+    wait_gen: Option<u64>,
     cancel: Arc<AtomicBool>,
     scanned: Arc<AtomicU64>,
     /// A libwireshark filter running in the worker: cancelled there, not by `cancel`.
     engine: Option<(Arc<Dissection>, u32)>,
     /// It didn't finish within the grace period: show progress.
     slow: bool,
-    /// The rows shown before this filter's matches started to stream in.
-    before: Option<Option<Arc<Vec<u64>>>>,
+    /// What was shown before this filter's matches started to stream in: rows, scroll.
+    before: Option<(Option<Arc<Vec<u64>>>, f64)>,
     _task: Task<()>,
 }
 
 /// One completion: (field, description, runs without the worker).
 type Completion = (SharedString, SharedString, bool);
+
+/// The field of a `${field}` in a filter: its value in the selected packet. Not
+/// `${macro;arguments}`, nor a macro's bare name (fields worth comparing have a dot).
+fn referenced_field(text: &str) -> Option<&str> {
+    let (_, rest) = text.split_once("${")?;
+    let (name, _) = rest.split_once('}')?;
+    (name.contains('.') && !name.contains(';')).then_some(name)
+}
+
+/// Runs `expr` over the frame index, and over what is added to it while the capture grows.
+async fn scan_locally(
+    c: Arc<Capture>,
+    expr: filter::Expr,
+    cancel: Arc<AtomicBool>,
+    tx: async_channel::Sender<FilterEvent>,
+    executor: gpui::BackgroundExecutor,
+) {
+    let by_iface = expr.uses_interface();
+    let mut at = 0;
+    let mut matched = 0;
+    let error = loop {
+        // In this order: what was added before the end is still looked at.
+        let growing = c.is_indexing();
+        // A file's interfaces are known once it is read.
+        if !(growing && by_iface && c.interface(0).is_none()) {
+            let mut rows = Vec::new();
+            let r = c.scan_entries(at, |i, e| {
+                if i.is_multiple_of(4096) {
+                    let _ = tx.try_send(FilterEvent::Matches(std::mem::take(&mut rows)));
+                    let _ = tx.try_send(FilterEvent::Progress {
+                        scanned_to: i,
+                        caught_up: false,
+                    });
+                    if cancel.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                }
+                let iface = if by_iface { c.interface_id(e) } else { None };
+                if filter::eval(&expr, i + 1, e, iface) {
+                    rows.push(i);
+                    matched += 1;
+                }
+                true
+            });
+            match r {
+                Ok(to) => at = to,
+                Err(e) => break Some(e.to_string()),
+            }
+            let _ = tx.try_send(FilterEvent::Matches(rows));
+            let _ = tx.try_send(FilterEvent::Progress {
+                scanned_to: at,
+                caught_up: growing,
+            });
+        }
+        if !growing || cancel.load(Ordering::Relaxed) {
+            break None;
+        }
+        executor.timer(Duration::from_millis(200)).await;
+    };
+    let _ = tx.try_send(FilterEvent::Done {
+        scanned_to: at,
+        matched,
+        cancelled: cancel.load(Ordering::Relaxed),
+        one_pass: false,
+        error,
+    });
+}
 
 struct Autocomplete {
     items: Vec<Completion>,
@@ -181,9 +273,16 @@ pub struct Shell {
     check: Check,
     look: Look,
     note: Option<Note>,
+    /// The filter being run for the user.
     job: Option<FilterJob>,
-    /// Text of the filter the packet list shows.
-    applied: Option<String>,
+    /// The applied filter, going on as packets arrive or being run again.
+    follow: Option<FilterJob>,
+    /// Applied before the dissection could start, and the note that says so.
+    queued: Option<(Filter, u64)>,
+    applied: Option<Applied>,
+    /// The worker and its progress (see [`Shell::details_state`]) that couldn't give the
+    /// selected packet's details.
+    details_failed: Option<(u64, bool)>,
     ac: Option<Autocomplete>,
     /// libwireshark's verdict on the filter text it was asked about.
     wcheck: Option<(String, FilterCheck)>,
@@ -321,7 +420,10 @@ impl Shell {
             look: Look::Empty,
             note: None,
             job: None,
+            follow: None,
+            queued: None,
             applied: None,
+            details_failed: None,
             ac: None,
             wcheck: None,
             explained: None,
@@ -423,6 +525,11 @@ impl Shell {
             c.close_dissection();
         }
         self.job = None;
+        self.follow = None;
+        self.queued = None;
+        self.details_failed = None;
+        self.wcheck = None;
+        self._wcheck_task = None;
         self.note = None;
         self.applied = None;
         self.load_time = None;
@@ -524,6 +631,7 @@ impl Shell {
     fn tick(&mut self, c: &Arc<Capture>, cx: &mut Context<Self>) {
         if self.capture.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, c)) {
             self.check_loaded(c);
+            self.keep_filter_current(c, cx);
             cx.notify();
         }
     }
@@ -544,6 +652,17 @@ impl Shell {
             let state = std::mem::replace(&mut *c.state.lock().unwrap(), OpenState::Cancelled);
             match state {
                 OpenState::Ready { .. } => {
+                    // With the worker, the status bar has its word on a damaged file.
+                    if let Some(why) = c.damage.lock().unwrap().clone()
+                        && c.dissection().is_none()
+                    {
+                        self.say(
+                            NoteKind::Warn,
+                            format!(
+                                "The file is damaged: {why}. The packets before that are shown."
+                            ),
+                        );
+                    }
                     if c.live.is_some() {
                         self.pending_toast = Some(c.path.clone());
                     } else {
@@ -573,10 +692,20 @@ impl Shell {
         }
         // A provisional tree (from the peek worker) is replaced by the real one once the
         // stateful worker has caught up.
-        if self.details.read(cx).is_provisional() && c.dissection().is_some_and(|d| !d.is_busy()) {
-            let sel = self.table.read(cx).state.borrow().selected;
+        // Details that couldn't be had are asked for again once the worker is another one or
+        // has got to the packet.
+        let sel = self.table.read(cx).state.borrow().selected;
+        let state = self.details_state(sel);
+        if self.details_failed.is_none() && self.details.read(cx).has_error() {
+            self.details_failed = state;
+        }
+        let provisional =
+            self.details.read(cx).is_provisional() && c.dissection().is_some_and(|d| !d.is_busy());
+        let retry = self.details_failed.is_some() && self.details_failed != state;
+        if provisional || retry {
             self.on_select(sel, cx);
         }
+        self.keep_filter_current(&c, cx);
         cx.notify();
     }
 
@@ -637,7 +766,27 @@ impl Shell {
 
     // ---------------------------------------------------------------- selection
 
+    /// Which worker answers for packet `f`, and whether it has got to it.
+    fn details_state(&self, f: Option<u64>) -> Option<(u64, bool)> {
+        let d = self.dissection()?;
+        Some((d.engine.incarnation(), d.engine.reached(f?)))
+    }
+
+    /// The details say when the previous *displayed* packet was: another filter, other
+    /// details.
+    fn refresh_details(&mut self, cx: &mut Context<Self>) {
+        if self
+            .details
+            .read(cx)
+            .has_field("frame.time_delta_displayed")
+        {
+            let sel = self.table.read(cx).state.borrow().selected;
+            self.on_select(sel, cx);
+        }
+    }
+
     fn on_select(&mut self, frame: Option<u64>, cx: &mut Context<Self>) {
+        self.details_failed = None;
         let Some(c) = self.capture.clone() else {
             return;
         };
@@ -671,7 +820,10 @@ impl Shell {
             entry: e,
             iface: c.interface(e.global_iface_id()),
             rel_time: c.relative_time(&e),
+            peek: c.peek_offset(&e),
         };
+        let peek = sel.peek;
+        let state = self.details_state(frame);
         let dissect = c.dissection();
         self.details
             .update(cx, |d, cx| d.set_selected(Some(sel), dissect.clone(), cx));
@@ -691,12 +843,12 @@ impl Shell {
                 });
             }
             let Some(d) = dissect else { return };
-            let off = e.block_offset();
             let r = cx
-                .background_spawn(async move { d.engine.bytes(f, off, Duration::from_secs(60)) })
+                .background_spawn(async move { d.engine.bytes(f, peek, Duration::from_secs(60)) })
                 .await;
             let Ok(b) = r else {
                 let _ = this.update(cx, |this, cx| {
+                    this.details_failed = state;
                     this.hex.update(cx, |h, cx| {
                         if h.is_loading() {
                             h.set_bytes(None, cx)
@@ -705,20 +857,23 @@ impl Shell {
                 });
                 return;
             };
-            {
-                let sources = b
-                    .sources
-                    .into_iter()
-                    .map(|s| HexSource {
-                        name: s.name,
-                        data: Arc::new(s.data),
-                    })
-                    .collect();
-                let _ = this.update(cx, |this, cx| {
-                    this.hex.update(cx, |h, cx| h.set_sources(sources, cx));
-                    cx.notify();
+            let sources: Vec<_> = b
+                .sources
+                .into_iter()
+                .map(|s| HexSource {
+                    name: s.name,
+                    data: Arc::new(s.data),
+                })
+                .collect();
+            let _ = this.update(cx, |this, cx| {
+                this.hex.update(cx, |h, cx| {
+                    // No sources: the raw bytes, if there are any, are all there is.
+                    if !sources.is_empty() || h.is_loading() {
+                        h.set_sources(sources, cx)
+                    }
                 });
-            }
+                cx.notify();
+            });
         }));
         cx.notify();
     }
@@ -727,16 +882,15 @@ impl Shell {
 
     /// How the bar looks for `text`; None while libwireshark is still checking it.
     fn filter_look(&self, text: &str) -> Option<Look> {
-        if self.applied.as_deref() == Some(text) && self.job.is_none() {
+        if self.applied.as_ref().is_some_and(|a| a.filter.text == text) && self.job.is_none() {
             return Some(Look::Applied);
         }
-        match &self.check {
-            Check::Empty => return Some(Look::Empty),
-            Check::Valid(_) => return Some(Look::Valid),
-            _ => {}
+        if self.check == Check::Empty {
+            return Some(Look::Empty);
         }
-        if self.dissection().is_none() {
+        if self.filter_engine().is_none() && !self.engine_pending() {
             return Some(match &self.check {
+                Check::Valid(_) => Look::Valid,
                 Check::NeedsDissector { .. } => Look::Warn,
                 _ => Look::Invalid,
             });
@@ -757,7 +911,7 @@ impl Shell {
         if self.note.is_some() {
             return self.note.clone();
         }
-        if matches!(self.check, Check::Empty | Check::Valid(_)) {
+        if self.check == Check::Empty {
             return None;
         }
         let (_, check) = self.wcheck.as_ref().filter(|(t, _)| t == text)?;
@@ -798,12 +952,48 @@ impl Shell {
         self.capture.as_ref().and_then(|c| c.dissection())
     }
 
+    /// The dissection, if it can run filters. libwireshark then decides what they mean; the
+    /// few fields this process knows are for doing without it.
+    fn filter_engine(&self) -> Option<Arc<Dissection>> {
+        self.dissection().filter(|d| {
+            !matches!(d.state(), packetide_engine::Pass1State::Failed(_)) || d.engine.session_done()
+        })
+    }
+
+    fn engine_pending(&self) -> bool {
+        self.capture
+            .as_ref()
+            .is_some_and(|c| c.dissection_pending())
+    }
+
     fn on_filter_change(&mut self, text: &str, cx: &mut Context<Self>) {
         self.check = filter::check(text);
         // Messages describe the last Apply; editing clears them.
         self.note = None;
-        if let Some(d) = self.dissection()
-            && !matches!(self.check, Check::Empty | Check::Valid(_))
+        self.check_with_engine(text, cx);
+        self.ensure_fields(cx);
+        let (_, word) = filter::word_at_end(text);
+        let items = self.completions(word);
+        self.ac = if items.is_empty() {
+            None
+        } else {
+            let gen_ = match &self.ac {
+                Some(a) => a.gen_,
+                None => self.next_gen(),
+            };
+            Some(Autocomplete {
+                items,
+                sel: 0,
+                gen_,
+            })
+        };
+        cx.notify();
+    }
+
+    /// Asks libwireshark about `text`, unless it has said already.
+    fn check_with_engine(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(d) = self.filter_engine()
+            && self.check != Check::Empty
             && self.wcheck.as_ref().is_none_or(|(t, _)| t != text)
         {
             let t = text.to_string();
@@ -827,23 +1017,6 @@ impl Shell {
                 });
             }));
         }
-        self.ensure_fields(cx);
-        let (_, word) = filter::word_at_end(text);
-        let items = self.completions(word);
-        self.ac = if items.is_empty() {
-            None
-        } else {
-            let gen_ = match &self.ac {
-                Some(a) => a.gen_,
-                None => self.next_gen(),
-            };
-            Some(Autocomplete {
-                items,
-                sel: 0,
-                gen_,
-            })
-        };
-        cx.notify();
     }
 
     /// Loads libwireshark's field list once per capture, for autocomplete.
@@ -939,43 +1112,84 @@ impl Shell {
         }
     }
 
-    /// Esc while a filter runs: back to the previous view at once (0 ms).
+    /// Esc while a filter runs or waits: back to the previous view at once (0 ms).
     fn cancel_filter(&mut self, cx: &mut Context<Self>) {
+        let mut waited = self.queued.take().map(|(_, gen_)| gen_);
         if let Some(job) = self.job.take() {
-            job.cancel.store(true, Ordering::Relaxed);
-            if let Some((d, req)) = &job.engine {
-                d.engine.cancel_filter(*req);
-            }
-            // Matches that streamed in are not a result: back to what was applied before.
-            if let Some(rows) = job.before {
-                self.table
-                    .update(cx, |t, _| t.state.borrow_mut().set_rows(rows));
-            }
-            cx.notify();
+            waited = waited.or(job.wait_gen);
+            self.drop_job(job, cx);
+        } else if waited.is_none() {
+            return;
+        }
+        if waited.is_some() && self.note.as_ref().map(|n| n.gen_) == waited {
+            self.note = None;
+        }
+        // Its predecessor stopped following new packets when this one took over.
+        if let Some(c) = self.capture.clone() {
+            self.keep_filter_current(&c, cx);
+        }
+        cx.notify();
+    }
+
+    /// Stops `job` and takes back what it showed.
+    fn drop_job(&mut self, job: FilterJob, cx: &mut Context<Self>) {
+        job.cancel.store(true, Ordering::Relaxed);
+        if let Some((d, req)) = &job.engine {
+            d.engine.cancel_filter(*req);
+        }
+        // Matches that streamed in are not a result: back to what was applied before.
+        if let Some((rows, scroll)) = job.before {
+            self.table.update(cx, |t, cx| {
+                let mut s = t.state.borrow_mut();
+                s.set_rows(rows);
+                let back = scroll - s.scroll_y;
+                s.scroll_by(back);
+                cx.notify();
+            });
         }
     }
 
     fn apply_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(c) = self.capture.clone() else {
-            return;
-        };
         let text = self.filter.read(cx).value().to_string();
-        self.cancel_filter(cx);
         self.ac = None;
-        let local = filter::check(&text);
-        if !matches!(local, Check::Empty | Check::Valid(_))
-            && let Some(d) = c.dissection()
-        {
-            match self.wcheck.clone() {
-                // The bar already says what is wrong.
-                Some((t, FilterCheck::Invalid { .. })) if t == text => self.note = None,
-                _ => self.apply_engine_filter(d, text, cx),
-            }
-            cx.notify();
+        if filter::check(&text) == Check::Empty {
+            self.clear_filter(window, cx);
+        } else if self.capture.is_some() {
+            self.cancel_filter(cx);
+            self.note = None;
+            let selected = self.table.read(cx).state.borrow().selected;
+            self.run_filter(Filter { text, selected }, cx);
+        }
+        cx.notify();
+    }
+
+    /// Applies `f` for the user.
+    fn run_filter(&mut self, f: Filter, cx: &mut Context<Self>) {
+        if self.engine_pending() {
+            let gen_ = self.say(
+                NoteKind::Info,
+                "The filter is applied when the first packets arrive.",
+            );
+            self.queued = Some((f, gen_));
             return;
         }
-        match local {
-            Check::Empty => self.clear_filter(window, cx),
+        if let Some(d) = self.filter_engine() {
+            // The bar already says what is wrong.
+            if !matches!(&self.wcheck, Some((t, FilterCheck::Invalid { .. })) if *t == f.text) {
+                if f.selected.is_none()
+                    && let Some(field) = referenced_field(&f.text)
+                {
+                    let text = format!(
+                        "`${{{field}}}` is the value in the selected packet. Select one, then apply the filter again."
+                    );
+                    self.say(NoteKind::Warn, text);
+                }
+                self.start_filter(f, Some(d), None, false, cx);
+            }
+            return;
+        }
+        match filter::check(&f.text) {
+            Check::Empty => {}
             Check::Invalid { message, span } => {
                 self.say(NoteKind::Error, format!("{message}."));
                 if let Some(n) = &mut self.note {
@@ -988,62 +1202,78 @@ impl Shell {
                     format!("`{field}` needs the dissection worker, which isn't running. Without it, filters can use frame.number, frame.len, frame.cap_len and frame.interface_id."),
                 );
             }
-            Check::Valid(expr) => {
-                let gen_ = self.next_gen();
-                let cancel = Arc::new(AtomicBool::new(false));
-                let scanned = Arc::new(AtomicU64::new(0));
-                let (cancel2, scanned2) = (cancel.clone(), scanned.clone());
-                let task = cx.spawn(async move |this, cx| {
-                    let job = cx.background_spawn(async move {
-                        let mut rows = Vec::new();
-                        let r = c.scan_entries(|i, e| {
-                            if i.is_multiple_of(4096) {
-                                scanned2.store(i, Ordering::Relaxed);
-                                if cancel2.load(Ordering::Relaxed) {
-                                    return false;
-                                }
-                            }
-                            if filter::eval(&expr, i + 1, e) {
-                                rows.push(i);
-                            }
-                            true
-                        });
-                        (!cancel2.load(Ordering::Relaxed)).then_some(r.map(|_| rows))
-                    });
-                    // Only show progress if the result isn't back within the grace period.
-                    let grace = cx.background_executor().timer(LOADING_GRACE);
-                    let mut job = std::pin::pin!(job);
-                    let mut grace = std::pin::pin!(grace);
-                    let out = futures_lite_select(&mut job, &mut grace).await;
-                    let out = match out {
-                        Some(o) => o,
-                        None => {
-                            let _ = this.update(cx, |this, cx| this.filter_is_slow(gen_, cx));
-                            job.await
-                        }
-                    };
-                    let _ = this.update(cx, |this, cx| this.finish_filter(gen_, text, out, cx));
-                });
-                self.job = Some(FilterJob {
-                    gen_,
-                    cancel,
-                    scanned,
-                    engine: None,
-                    slow: false,
-                    before: None,
-                    _task: task,
-                });
-            }
+            Check::Valid(expr) => self.start_filter(f, None, Some(expr), false, cx),
         }
-        cx.notify();
     }
 
-    /// Runs `text` in the worker, showing matches as they stream in once the grace period
-    /// has passed. The worker filters only once the whole file is dissected (as Wireshark
-    /// does), so while it still is, say what the wait is for.
-    fn apply_engine_filter(&mut self, d: Arc<Dissection>, text: String, cx: &mut Context<Self>) {
+    /// Runs the applied filter again if its result is out of date (the capture has ended, or
+    /// the worker is a new one), and a queued one once it can run.
+    fn keep_filter_current(&mut self, c: &Arc<Capture>, cx: &mut Context<Self>) {
+        if let Some((f, note)) = self.queued.take_if(|_| !c.dissection_pending()) {
+            if self.note.as_ref().is_some_and(|n| n.gen_ == note) {
+                self.note = None;
+            }
+            self.run_filter(f, cx);
+        }
+        if self.wcheck.is_none() && self._wcheck_task.is_none() {
+            // Typed before there was a worker to ask.
+            let text = self.filter.read(cx).value().to_string();
+            self.check_with_engine(&text, cx);
+        }
+        if self.job.is_some() || self.follow.is_some() {
+            return;
+        }
+        let Some(a) = &self.applied else { return };
+        let engine = self.filter_engine();
+        let now = engine.as_ref().map(|d| d.engine.incarnation());
+        if a.settled && a.by == now {
+            return;
+        }
+        let f = a.filter.clone();
+        match (engine, filter::check(&f.text)) {
+            (Some(d), _) => self.start_filter(f, Some(d), None, true, cx),
+            (None, Check::Valid(expr)) if a.by.is_none() => {
+                self.start_filter(f, None, Some(expr), true, cx)
+            }
+            _ => {}
+        }
+    }
+
+    /// Runs `f` in the worker, or without one (`expr`) over the frame index. Matches show as
+    /// they come in once the grace period has passed. While the capture still grows, the run
+    /// goes on after it has caught up. A `quiet` run renews the applied filter's result.
+    ///
+    /// The worker filters a file only once all of it is dissected (as Wireshark does), so
+    /// until then a note says what the wait is for.
+    fn start_filter(
+        &mut self,
+        f: Filter,
+        engine: Option<Arc<Dissection>>,
+        expr: Option<filter::Expr>,
+        quiet: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(c) = self.capture.clone() else {
+            return;
+        };
+        // One run at a time; `applied` remembers that its follower was stopped.
+        if let Some(old) = self.follow.take() {
+            self.drop_job(old, cx);
+            if let Some(a) = &mut self.applied {
+                a.settled = false;
+            }
+        }
+        if let Some(a) = self.applied.as_mut().filter(|_| quiet) {
+            a.settled = true;
+            a.by = engine.as_ref().map(|d| d.engine.incarnation());
+        }
         let mut wait_gen = None;
-        if d.is_busy() && !d.engine.is_live() {
+        if !quiet
+            && self.note.is_none()
+            && engine
+                .as_ref()
+                .is_some_and(|d| d.is_busy() && !d.engine.is_live())
+        {
             wait_gen = Some(self.say(
                 NoteKind::Info,
                 "Filtering starts once every packet is dissected; a packet can match because of packets after it.",
@@ -1051,16 +1281,32 @@ impl Shell {
         }
         let gen_ = self.next_gen();
         let scanned = Arc::new(AtomicU64::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = async_channel::unbounded::<FilterEvent>();
-        let req = d.engine.apply_filter(&text, 0, move |ev| {
-            let _ = tx.try_send(ev);
-        });
-        let scanned2 = scanned.clone();
+        let engine = match (engine, expr) {
+            (Some(d), _) => {
+                let selected = f.selected.filter(|_| f.text.contains("${"));
+                let req = d.engine.apply_filter(&f.text, 0, selected, move |ev| {
+                    let _ = tx.try_send(ev);
+                });
+                Some((d, req))
+            }
+            (None, Some(expr)) => {
+                let (cancel, timer) = (cancel.clone(), cx.background_executor().clone());
+                cx.background_spawn(scan_locally(c, expr, cancel, tx, timer))
+                    .detach();
+                None
+            }
+            (None, None) => return,
+        };
+        let progress = scanned.clone();
         let task = cx.spawn(async move |this, cx| {
+            // Matches not in the packet list yet.
             let mut rows: Vec<u64> = Vec::new();
             let mut shown_at: Option<Instant> = None;
             let mut grace = std::pin::pin!(cx.background_executor().timer(LOADING_GRACE));
             let mut slow = false;
+            let mut caught_up = false;
             loop {
                 let mut next = std::pin::pin!(rx.recv());
                 let ev = if slow {
@@ -1076,85 +1322,69 @@ impl Shell {
                     }
                 };
                 match ev {
-                    Some(FilterEvent::Matches(m)) => {
-                        if let Some(&last) = m.last() {
-                            scanned2.store(last + 1, Ordering::Relaxed);
-                        }
-                        rows.extend(m);
+                    Some(FilterEvent::Matches(m)) => rows.extend(m),
+                    Some(FilterEvent::Progress {
+                        scanned_to,
+                        caught_up: all,
+                    }) => {
+                        progress.store(scanned_to, Ordering::Relaxed);
+                        caught_up |= all;
                         // A slow filter shows what it has found so far, a few times a second.
-                        if slow && shown_at.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
+                        let due = slow
+                            && shown_at.is_none_or(|t| t.elapsed() > Duration::from_millis(250));
+                        if (due && !rows.is_empty()) || caught_up {
                             shown_at = Some(Instant::now());
-                            let snap = Arc::new(rows.clone());
-                            let _ = this.update(cx, |this, cx| {
-                                let Some(job) = this.job.as_mut().filter(|j| j.gen_ == gen_) else {
-                                    return;
-                                };
-                                let table = this.table.clone();
-                                table.update(cx, |t, cx| {
-                                    let mut s = t.state.borrow_mut();
-                                    if job.before.is_none() {
-                                        job.before = Some(s.rows.clone());
-                                    }
-                                    s.set_rows(Some(snap));
-                                    cx.notify();
-                                });
-                                cx.notify();
+                            let more = std::mem::take(&mut rows);
+                            let r = this.update(cx, |this, cx| {
+                                this.show_matches(gen_, more, caught_up, cx)
                             });
+                            // A quiet run holds them back until it has all.
+                            if let Ok(Some(back)) = r {
+                                rows = back;
+                            }
                         }
                     }
-                    Some(FilterEvent::Done { scanned_to, cancelled, one_pass, error, .. }) => {
+                    Some(FilterEvent::Done {
+                        cancelled,
+                        one_pass,
+                        error,
+                        ..
+                    }) => {
                         let out = match (cancelled, error) {
                             (true, _) => None,
-                            (_, Some(e)) => Some(Err(std::io::Error::other(e))),
-                            _ => Some(Ok(std::mem::take(&mut rows))),
+                            (_, Some(e)) => Some(Err(e)),
+                            _ => Some(Ok(rows)),
                         };
-                        let _ = this.update(cx, |this, cx| {
-                            let total = this.capture.as_ref().map_or(0, |c| c.frame_count());
-                            this.finish_filter(gen_, text.clone(), out, cx);
-                            if this.note.as_ref().is_some_and(|m| Some(m.gen_) == wait_gen) {
-                                this.note = None;
-                            }
-                            if one_pass && !cancelled && this.note.is_none() {
-                                this.say(
-                                    NoteKind::Info,
-                                    "Filtered as packets arrived. A packet can match differently once later packets are known; apply again after the capture stops.",
-                                );
-                            } else if scanned_to < total && !cancelled && this.note.is_none() {
-                                this.say(
-                                    NoteKind::Info,
-                                    format!(
-                                        "Filtered the first {} of {} packets; the rest are still being dissected. Apply again when dissection finishes.",
-                                        thousands(scanned_to),
-                                        thousands(total)
-                                    ),
-                                );
-                            }
-                        });
+                        let _ =
+                            this.update(cx, |this, cx| this.finish_filter(gen_, out, one_pass, cx));
                         break;
                     }
                     None => {
-                        let _ = this.update(cx, |this, cx| {
-                            this.finish_filter(
-                                gen_,
-                                text.clone(),
-                                Some(Err(std::io::Error::other("the dissection engine stopped"))),
-                                cx,
-                            )
-                        });
+                        let e = Some(Err("the dissection engine stopped".into()));
+                        let _ = this.update(cx, |this, cx| this.finish_filter(gen_, e, false, cx));
                         break;
                     }
                 }
             }
         });
-        self.job = Some(FilterJob {
+        let job = FilterJob {
             gen_,
-            cancel: Arc::new(AtomicBool::new(false)),
+            filter: f,
+            quiet,
+            shown: false,
+            wait_gen,
+            cancel,
             scanned,
-            engine: Some((d, req)),
+            engine,
             slow: false,
             before: None,
             _task: task,
-        });
+        };
+        if quiet {
+            self.follow = Some(job);
+        } else {
+            self.job = Some(job);
+        }
     }
 
     /// The filter outlived the grace period: its progress shows from now on.
@@ -1165,33 +1395,125 @@ impl Shell {
         }
     }
 
+    /// Adds matches of run `gen_` to the packet list. `caught_up`: every packet so far was
+    /// checked, so this is the filter's result until more arrive. Gives the matches back if
+    /// they aren't to be shown yet.
+    fn show_matches(
+        &mut self,
+        gen_: u64,
+        more: Vec<u64>,
+        caught_up: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<Vec<u64>> {
+        let running = self.job.as_ref().is_some_and(|j| j.gen_ == gen_);
+        let job = if running {
+            &mut self.job
+        } else {
+            &mut self.follow
+        };
+        let job = job.as_mut().filter(|j| j.gen_ == gen_)?;
+        if job.quiet && !job.shown && !caught_up {
+            return Some(more);
+        }
+        let first = !std::mem::replace(&mut job.shown, true);
+        let quiet = job.quiet;
+        let settle = running && caught_up;
+        let before = self.table.update(cx, |t, cx| {
+            cx.notify();
+            let mut s = t.state.borrow_mut();
+            let mut before = None;
+            match (first, quiet) {
+                (false, _) => s.extend_rows(more),
+                (true, true) => s.refresh_rows(more),
+                (true, false) => {
+                    before = Some((s.rows.clone(), s.scroll_y));
+                    s.begin_rows(more);
+                }
+            }
+            if settle {
+                s.settle_rows();
+            }
+            before
+        });
+        if before.is_some() {
+            job.before = before;
+        }
+        if settle && let Some(mut job) = self.job.take() {
+            // It has a result; from here on it follows the capture.
+            job.before = None;
+            job.quiet = true;
+            self.applied_by(&job, false, cx);
+            self.follow = Some(job);
+        } else if quiet && first {
+            self.sync_selection(cx);
+        }
+        cx.notify();
+        None
+    }
+
+    /// The packet list now shows `job`'s result.
+    fn applied_by(&mut self, job: &FilterJob, settled: bool, cx: &mut Context<Self>) {
+        self.applied = Some(Applied {
+            filter: job.filter.clone(),
+            settled,
+            by: job.engine.as_ref().map(|(d, _)| d.engine.incarnation()),
+        });
+        if self
+            .note
+            .as_ref()
+            .is_some_and(|n| Some(n.gen_) == job.wait_gen)
+        {
+            self.note = None;
+        }
+        self.sync_selection(cx);
+        self.refresh_details(cx);
+    }
+
     fn finish_filter(
         &mut self,
         gen_: u64,
-        text: String,
-        rows: Option<std::io::Result<Vec<u64>>>,
+        rest: Option<Result<Vec<u64>, String>>,
+        one_pass: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(job) = self.job.take_if(|j| j.gen_ == gen_) else {
+        let job = self.job.take_if(|j| j.gen_ == gen_);
+        let Some(mut job) = job.or_else(|| self.follow.take_if(|j| j.gen_ == gen_)) else {
             return;
         };
-        let show = |this: &mut Self, rows, cx: &mut Context<Self>| {
-            this.table
-                .update(cx, |t, _| t.state.borrow_mut().set_rows(rows));
-        };
-        match rows {
-            Some(Ok(rows)) => {
-                show(self, Some(Arc::new(rows)), cx);
-                self.applied = Some(text);
-                self.sync_selection(cx);
+        match rest {
+            Some(Ok(rest)) => {
+                self.table.update(cx, |t, cx| {
+                    let mut s = t.state.borrow_mut();
+                    match (job.shown, job.quiet) {
+                        (true, _) => {
+                            s.extend_rows(rest);
+                            if !job.quiet {
+                                s.settle_rows();
+                            }
+                        }
+                        (false, true) => s.refresh_rows(rest),
+                        (false, false) => s.set_rows(Some(Arc::new(rest))),
+                    }
+                    cx.notify();
+                });
+                // Matches found as packets arrived can change now that all are known.
+                self.applied_by(&job, !one_pass, cx);
+                if let Some(c) = self.capture.clone().filter(|_| one_pass) {
+                    self.keep_filter_current(&c, cx);
+                }
             }
             stopped => {
-                if let Some(before) = job.before {
-                    show(self, before, cx);
+                let failed = stopped.and_then(|r| r.err());
+                if !job.quiet {
+                    if let Some(e) = &failed {
+                        self.say(NoteKind::Error, format!("The filter stopped: {e}"));
+                    }
+                    if let Some(a) = &mut self.applied {
+                        a.settled = false;
+                    }
                 }
-                if let Some(Err(e)) = stopped {
-                    self.say(NoteKind::Error, format!("The filter stopped: {e}"));
-                }
+                job.wait_gen = None;
+                self.drop_job(job, cx);
             }
         }
         cx.notify();
@@ -1201,18 +1523,47 @@ impl Shell {
         self.cancel_filter(cx);
         self.filter.update(cx, |f, cx| f.set_value("", window, cx));
         self.on_filter_change("", cx);
-        self.applied = None;
+        if let Some(job) = self.follow.take() {
+            self.drop_job(job, cx);
+        }
+        let was = self.applied.take();
         if self.table.read(cx).state.borrow().rows.is_some() {
             self.table
                 .update(cx, |t, _| t.state.borrow_mut().set_rows(None));
             self.sync_selection(cx);
+        }
+        // The worker's details go back to counting every packet as displayed.
+        if let Some(d) = self.filter_engine().filter(|_| was.is_some()) {
+            let (tx, rx) = async_channel::unbounded::<()>();
+            let req = d.engine.apply_filter("", 0, None, move |ev| {
+                if !matches!(
+                    ev,
+                    FilterEvent::Matches(_)
+                        | FilterEvent::Progress {
+                            caught_up: false,
+                            ..
+                        }
+                ) {
+                    let _ = tx.try_send(());
+                }
+            });
+            cx.spawn(async move |this, cx| {
+                let _ = rx.recv().await;
+                d.engine.cancel_filter(req);
+                let _ = this.update(cx, |this, cx| {
+                    if this.applied.is_none() {
+                        this.refresh_details(cx);
+                    }
+                });
+            })
+            .detach();
         }
         cx.notify();
     }
 
     fn sync_selection(&mut self, cx: &mut Context<Self>) {
         let sel = self.table.read(cx).state.borrow().selected;
-        if sel.is_none() {
+        if sel.is_none() && self.details.read(cx).has_packet() {
             self.on_select(None, cx);
         }
     }

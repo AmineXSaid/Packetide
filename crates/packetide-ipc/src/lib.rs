@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 6;
+pub const IPC_VERSION: u32 = 7;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -68,6 +68,8 @@ pub enum Request {
     ApplyFilter {
         req: u32,
         from: u32,
+        /// The packet `${field}` references read (0 = none).
+        selected: u32,
         expr: String,
     },
     Cancel {
@@ -208,6 +210,10 @@ pub enum Message {
     },
     FilterMatches {
         req: u32,
+        /// Frames up to this one were checked.
+        scanned_to: u32,
+        /// A live capture: that is every packet so far; the run follows new ones.
+        caught_up: bool,
         frames: Vec<u32>,
     },
     FilterDone {
@@ -324,9 +330,14 @@ impl Request {
                 w.u32(*req);
                 w
             }
-            Request::ApplyFilter { req, from, expr } => {
+            Request::ApplyFilter {
+                req,
+                from,
+                selected,
+                expr,
+            } => {
                 let mut w = W::new(tag::APPLY_FILTER);
-                w.u32(*req).u32(*from).str(expr);
+                w.u32(*req).u32(*from).u32(*selected).str(expr);
                 w
             }
             Request::Cancel { req } => {
@@ -377,6 +388,7 @@ impl Request {
             tag::APPLY_FILTER => Request::ApplyFilter {
                 req: c.u32()?,
                 from: c.u32()?,
+                selected: c.u32()?,
                 expr: c.str()?,
             },
             tag::CANCEL => Request::Cancel { req: c.u32()? },
@@ -492,9 +504,17 @@ impl Message {
                 }
                 w
             }
-            Message::FilterMatches { req, frames } => {
+            Message::FilterMatches {
+                req,
+                scanned_to,
+                caught_up,
+                frames,
+            } => {
                 let mut w = W::new(tag::FILTER_MATCHES);
-                w.u32(*req).u32(frames.len() as u32);
+                w.u32(*req)
+                    .u32(*scanned_to)
+                    .u8(*caught_up as u8)
+                    .u32(frames.len() as u32);
                 for f in frames {
                     w.u32(*f);
                 }
@@ -687,13 +707,18 @@ impl Message {
                 Message::Fields { req, fields }
             }
             tag::FILTER_MATCHES => {
-                let req = c.u32()?;
+                let (req, scanned_to, caught_up) = (c.u32()?, c.u32()?, c.u8()? != 0);
                 let n = c.count(4)?;
                 let mut frames = Vec::with_capacity(n);
                 for _ in 0..n {
                     frames.push(c.u32()?);
                 }
-                Message::FilterMatches { req, frames }
+                Message::FilterMatches {
+                    req,
+                    scanned_to,
+                    caught_up,
+                    frames,
+                }
             }
             tag::FILTER_DONE => {
                 let (req, scanned_to, matched, flags) = (c.u32()?, c.u32()?, c.u32()?, c.u8()?);

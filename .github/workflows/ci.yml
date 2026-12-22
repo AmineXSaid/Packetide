@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  worker:
+    name: Worker and reference tshark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          # What the tests and the oracle run; both find their libraries beside them.
+          path: |
+            target/wireshark/build/run
+            target/wireshark/vanilla/build/run
+            target/wireshark/wireshark-5.0.1/test
+          key: &worker-key worker-${{ runner.os }}-${{ hashFiles('worker/**') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build gcc g++ flex bison perl python3 \
+            libglib2.0-dev libpcre2-dev zlib1g-dev libgcrypt20-dev libc-ares-dev libpcap-dev \
+            libgnutls28-dev libxml2-dev liblz4-dev libzstd-dev libnghttp2-dev libbrotli-dev \
+            libspeexdsp-dev libnl-3-dev libnl-route-3-dev libicu-dev
+          worker/packetide-worker/build.sh
+
+  linux:
+    name: Format, lints, tests and oracle
+    needs: worker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PACKETIDE_WORKER: ${{ github.workspace }}/target/wireshark/build/run/packetide-worker
+      PACKETIDE_TSHARK: ${{ github.workspace }}/target/wireshark/vanilla/build/run/tshark
+      PACKETIDE_CORPUS: ${{ github.workspace }}/target/wireshark/wireshark-5.0.1/test/captures
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-${{ hashFiles('Cargo.lock') }}
+      - uses: actions/cache/restore@v6
+        with:
+          path: |
+            target/wireshark/build/run
+            target/wireshark/vanilla/build/run
+            target/wireshark/wireshark-5.0.1/test
+          key: *worker-key
+          fail-on-cache-miss: true
+      # The -dev packages also bring the libraries the worker runs with.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libfontconfig-dev libfreetype-dev libssl-dev \
+            libglib2.0-dev libpcre2-dev libgcrypt20-dev libc-ares-dev libpcap-dev \
+            libgnutls28-dev libxml2-dev liblz4-dev libzstd-dev libnghttp2-dev libbrotli-dev \
+            libspeexdsp-dev libnl-3-dev libnl-route-3-dev libicu-dev
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+      - run: cargo xtask oracle
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: oracle-report
+          path: target/oracle/report.md
+          if-no-files-found: ignore
+
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # The worker isn't built for Windows yet.
+      PACKETIDE_SKIP_WORKER_TESTS: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-windows-${{ hashFiles('Cargo.lock') }}
+      - run: cargo test --workspace --exclude xtask

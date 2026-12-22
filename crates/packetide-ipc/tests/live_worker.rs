@@ -1,28 +1,29 @@
-//! Drives a real `packetide-worker --serve`. Skipped unless PACKETIDE_WORKER points at the
+//! Drives a real `packetide-worker --serve`. Needs PACKETIDE_WORKER to point at the
 //! worker and PACKETIDE_CORPUS at Wireshark's test/captures folder.
 
 use packetide_ipc::*;
 use std::io::BufReader;
 use std::process::{Command, Stdio};
 
-/// Skipped without PACKETIDE_WORKER and PACKETIDE_CORPUS, unless PACKETIDE_REQUIRE_WORKER
-/// is set (CI): then it fails.
+/// Fails without PACKETIDE_WORKER and PACKETIDE_CORPUS, unless PACKETIDE_SKIP_WORKER_TESTS
+/// is set.
 fn setup() -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let w = std::env::var_os("PACKETIDE_WORKER").map(std::path::PathBuf::from);
     let c = std::env::var_os("PACKETIDE_CORPUS").map(std::path::PathBuf::from);
     match (w, c) {
         (Some(w), Some(c)) => Some((w, c)),
-        _ if std::env::var_os("PACKETIDE_REQUIRE_WORKER").is_some() => {
-            panic!("PACKETIDE_REQUIRE_WORKER is set but PACKETIDE_WORKER or PACKETIDE_CORPUS isn't")
-        }
-        _ => None,
+        _ if std::env::var_os("PACKETIDE_SKIP_WORKER_TESTS").is_some() => None,
+        _ => panic!(
+            "set PACKETIDE_WORKER and PACKETIDE_CORPUS, or PACKETIDE_SKIP_WORKER_TESTS=1 to \
+             leave this test out"
+        ),
     }
 }
 
 #[test]
 fn serve_dissects_answers_and_filters() {
     let Some((worker, corpus)) = setup() else {
-        eprintln!("skipped: set PACKETIDE_WORKER and PACKETIDE_CORPUS");
+        eprintln!("skipped");
         return;
     };
     let cap = corpus.join("dhcp.pcap");
@@ -167,6 +168,7 @@ fn serve_dissects_answers_and_filters() {
     Request::ApplyFilter {
         req: 5,
         from: 1,
+        selected: 0,
         expr: "dhcp.option.dhcp == 3".into(),
     }
     .write_to(&mut tx)
@@ -174,7 +176,7 @@ fn serve_dissects_answers_and_filters() {
     let mut matches = Vec::new();
     loop {
         match Message::read_from(&mut rx).unwrap().unwrap() {
-            Message::FilterMatches { req: 5, frames } => matches.extend(frames),
+            Message::FilterMatches { req: 5, frames, .. } => matches.extend(frames),
             Message::FilterDone {
                 req: 5,
                 scanned_to,
