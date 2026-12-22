@@ -75,6 +75,11 @@ const FILTERS: &[&str] = &[
     "ip.ttl in {1..64}",
     "frame.number in {1, 3, 5..9}",
     "tcp.port in {80 443}",
+    "no.such.field == 1",
+    "ip.addr == 1.2.3.4 && tcp.port == abc",
+    "tcp.port ==",
+    "(tcp || udp",
+    "ip.src == \"é\" && foo",
     "eth.src[0] & 1 == 0",
     "tcp.flags.syn == 1 && tcp.flags.ack == 0",
     "udp.length > 100 || icmp",
@@ -147,15 +152,15 @@ const PLAIN_FRAMES: usize = 100;
 /// Packet separator for `tshark -V -S` (no label holds it).
 const PACKET_SEP: &str = "--packetide-oracle-packet--";
 /// Bytes are compared for this many of the sampled frames.
-const BYTES_FRAMES: usize = 200;
-/// Trees fetched again after the filters, to report dissectors that change on re-dissection.
+const BYTES_FRAMES: usize = 2000;
+/// Trees fetched again after the filters: dissecting a packet again must change nothing.
 const DRIFT_FRAMES: usize = 32;
 const SYNTHETIC: &str = "synthetic-multislice.pcap";
 const SYNTHETIC_RECORDS: &str = "synthetic-records.pcapng";
 
 /// Every frame's tree is compared in files up to this size. Bigger files compare the
 /// first `TREE_HEAD` frames, `TREE_SPREAD` evenly spaced ones and the last `TREE_TAIL`.
-const TREE_ALL: u64 = 5000;
+const TREE_ALL: u64 = 9000;
 /// A read filter that keeps every frame but makes tshark build a protocol tree in its first
 /// pass, as Wireshark's GUI does (its colouring rules need one) and so does the worker. A
 /// few dissectors keep different state depending on whether that tree exists
@@ -226,8 +231,8 @@ struct Outcome {
     keyed: bool,
     /// (check, first difference)
     failures: Vec<(String, String)>,
-    /// Not failures: dissectors whose tree changed when a frame was dissected again.
-    notes: Vec<(String, String)>,
+    /// Previews (trees without the packets before them) compared.
+    previews: usize,
 }
 
 pub fn run(o: Options) -> io::Result<bool> {
@@ -395,6 +400,7 @@ pub fn run(o: Options) -> io::Result<bool> {
     let nonempty: usize = checked.iter().map(|(_, o)| o.filters_nonempty).sum();
     let bytes: usize = checked.iter().map(|(_, o)| o.bytes).sum();
     let final_rows: usize = checked.iter().map(|(_, o)| o.final_rows).sum();
+    let previews: usize = checked.iter().map(|(_, o)| o.previews).sum();
     let timing = checked.iter().filter(|(_, o)| o.timing).count();
     let (derived_runs, derived_hit) = checked
         .iter()
@@ -427,7 +433,7 @@ pub fn run(o: Options) -> io::Result<bool> {
         r,
         "Coverage: {nonempty} of {filters} filter runs matched at least one frame in tshark \
          ({derived_hit} of the {derived_runs} made from each file's own field values); \
-         bytes compared for {bytes} frames; final rows (columns and color) for {final_rows} frames; No./Time/Length for {timing} files (the formats \
+         bytes compared for {bytes} frames; final rows (columns and color) for {final_rows} frames; {previews} previews; No./Time/Length for {timing} files (the formats \
          Pass 0 reads); {keyed} files dissected with keys.\n"
     );
     if !failed.is_empty() {
@@ -439,24 +445,6 @@ pub fn run(o: Options) -> io::Result<bool> {
             }
             let _ = writeln!(r);
         }
-    }
-    let noted: Vec<_> = checked
-        .iter()
-        .filter(|(_, o)| !o.notes.is_empty())
-        .collect();
-    if !noted.is_empty() {
-        let _ = writeln!(
-            r,
-            "## Re-dissection drift (not failures)\n\nThese trees changed when the frame was \
-             dissected again after the filter runs. Wireshark's GUI does the same: the \
-             dissector keeps state across visits.\n"
-        );
-        for (f, o) in &noted {
-            for (k, d) in &o.notes {
-                let _ = writeln!(r, "- {f} {k}: {}", d.replace('\n', " "));
-            }
-        }
-        let _ = writeln!(r);
     }
     if !excluded.is_empty() {
         let _ = writeln!(r, "## Excluded (xtask/oracle-exclusions.txt)\n");
@@ -589,11 +577,13 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             "_ws.col.cls_time",
         ],
     )?;
-    let tshark_error = err
-        .lines()
-        .find(|l| !l.trim().is_empty() && !l.starts_with("Running as user"))
-        .map(str::to_string)
-        .filter(|_| cols_code != 0 || err.contains("appears") || err.contains("cut short"));
+    let tshark_error = Some(
+        err.lines()
+            .filter(|l| !l.trim().is_empty() && !l.starts_with("Running as user"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+    .filter(|e| cols_code != 0 || e.contains("appears") || e.contains("cut short"));
     // tshark exits 0 (even with no packets), 3 for a file it can't open, or 14 for a read
     // error after some packets; anything else (a crash, a bad option) means there is
     // nothing to compare against.
@@ -660,36 +650,43 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     }
     let rows = engine.rows();
     let mut ours: Vec<[String; 4]> = Vec::with_capacity(rows as usize);
+    let mut ours_severity: Vec<u8> = Vec::with_capacity(rows as usize);
     let mut b = 0;
     while (ours.len() as u64) < rows {
         let Some(block) = engine.block(b)? else { break };
         for i in 0..block.len() {
             let r = block.row(i).unwrap();
+            ours_severity.push(r.severity);
             ours.push([r.src, r.dst, r.protocol, r.info].map(str::to_string));
         }
         b += 1;
     }
     out.frames = ours.len() as u64;
-    if let Pass1State::Failed(why) = engine.state() {
-        if ours.len() != theirs.len() || tshark_error.is_none() {
-            out.failures.push((
-                "pass1".into(),
-                format!(
-                    "stopped: {why}; tshark: {}",
-                    tshark_error.as_deref().unwrap_or("no error")
-                ),
-            ));
-        }
-    } else if let Some(e) = &tshark_error
-        && ours.len() == theirs.len()
-        && !e.contains("isn't a capture")
-    {
-        // tshark reported a read error the worker didn't: fine only if no frame is lost.
-        let _ = e;
+    // How the read ended: both without an error, or both with the same one.
+    let why = match engine.state() {
+        Pass1State::Failed(why) => Some(why),
+        _ => None,
+    };
+    if !same_read_error(why.as_deref(), tshark_error.as_deref()) {
+        out.failures.push((
+            "read error".into(),
+            format!(
+                "ours: {}; tshark: {}",
+                why.as_deref().unwrap_or("none"),
+                tshark_error.as_deref().unwrap_or("none")
+            ),
+        ));
     }
-    if let Some(d) = check_timing(ctx, file, &dir, &timing, &mut out) {
+    if let Some(d) = check_timing(ctx, &engine, file, &dir, &timing, &mut out) {
         out.failures.push(("no/time/length".into(), d));
     }
+    // Both refuse the file: nothing more to ask.
+    if cols_code == 3 && engine.file_packets() == Some(Err(())) && theirs.is_empty() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Ok(out);
+    }
+    // Pass 1's record is written once the file's hash is known.
+    engine.pass0_done();
     if !engine.quarantined().is_empty() {
         out.failures.push((
             "quarantine".into(),
@@ -701,6 +698,10 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     }
     if let Some(d) = diff_cols(&ours, &theirs) {
         out.failures.push(("columns".into(), d));
+    }
+    let severities = tshark_severity(ctx, &prefs, &path, false)?;
+    if let Some(d) = diff_severity(&ours_severity, &severities) {
+        out.failures.push(("severity".into(), d));
     }
     let frames = theirs.len().min(ours.len()) as u64;
     let mut tree_seen: Vec<(u64, Flat)> = Vec::new();
@@ -860,21 +861,219 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     for d in check_final_rows(ctx, &engine, &prefs, &path, &mut out.final_rows)? {
         out.failures.push(("final rows".into(), d));
     }
-    // Trees once more, after every filter pass: a difference now is the dissector keeping
-    // state across visits, which Wireshark's GUI shows too. Reported, not failed.
+    // Trees once more, after every filter pass: they must not have changed.
     if ctx.tree && !tree_seen.is_empty() {
         for (frame, before) in tree_seen.iter().take(DRIFT_FRAMES) {
             let mut again = Vec::new();
             our_tree(&engine, frame - 1, 0, None, 0, &mut again)?;
             mask(&mut again, sampled);
             if let Some(d) = diff_tree(&again, before) {
-                out.notes.push((format!("#{frame}"), d));
+                out.failures.push((format!("tree #{frame}, again"), d));
+                break;
             }
         }
     }
+    let finished = engine.state() == Pass1State::Done;
     drop(engine);
+    if finished && let Some(d) = check_reopen(ctx, file, &dir, &prefs, &ours)? {
+        out.failures.push(("reopen".into(), d));
+    }
+    if ctx.filters {
+        out.filters += 1;
+        if let Some(d) = check_live(ctx, file, &dir.join("live"), &prefs, &path, frames)? {
+            out.failures
+                .push((format!("live filter `{FILTER_DURING_PASS1}`"), d));
+        }
+    }
+    if ctx.tree && frames > 0 {
+        for d in check_previews(ctx, file, &dir, &prefs, &path, frames, &mut out.previews)? {
+            out.failures.push(("preview".into(), d));
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
     Ok(out)
+}
+
+/// Opening a dissected file again: every row is there at once, from the cache, unchanged.
+fn check_reopen(
+    ctx: &Ctx,
+    file: &Path,
+    dir: &Path,
+    prefs: &[String],
+    before: &[[String; 4]],
+) -> io::Result<Option<String>> {
+    let mut cfg = EngineConfig::new(ctx.worker.clone(), file.to_path_buf(), dir.to_path_buf());
+    cfg.prefs = prefs.to_vec();
+    let engine = Engine::start(cfg, || {})?;
+    if engine.state() != Pass1State::Done || engine.rows() != before.len() as u64 {
+        return Ok(Some(format!(
+            "{:?} with {} rows of {}",
+            engine.state(),
+            engine.rows(),
+            before.len()
+        )));
+    }
+    let mut rows = Vec::new();
+    let mut b = 0;
+    while let Some(block) = engine.block(b)?.filter(|b| !b.is_empty()) {
+        for i in 0..block.len() {
+            let r = block.row(i).unwrap();
+            rows.push([r.src, r.dst, r.protocol, r.info].map(str::to_string));
+        }
+        b += 1;
+    }
+    Ok(diff_cols(&rows, before))
+}
+
+/// A filter over a capture that is still growing: what it has matched when the capture ends
+/// is at least what tshark matches reading the packets one at a time, and at most that and
+/// what it matches knowing the whole file: a packet is checked with those that have come.
+/// (The app then runs the filter again over the finished file.)
+fn check_live(
+    ctx: &Ctx,
+    file: &Path,
+    dir: &Path,
+    prefs: &[String],
+    path: &str,
+    frames: u64,
+) -> io::Result<Option<String>> {
+    let mut cfg = EngineConfig::new(ctx.worker.clone(), file.to_path_buf(), dir.to_path_buf());
+    cfg.prefs = prefs.to_vec();
+    cfg.live = true;
+    cfg.start_paused = true;
+    let engine = Engine::start(cfg, || {})?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let at = |step: u64| (frames * step).div_ceil(3);
+    engine.advance(at(1));
+    engine.apply_filter(FILTER_DURING_PASS1, 0, None, move |ev| {
+        let _ = tx.send(ev);
+    });
+    let mut ours = Vec::new();
+    if frames == 0 {
+        engine.run_to_end();
+    }
+    // Three steps, each after the filter has caught up with the one before.
+    let mut step = 1;
+    loop {
+        match rx.recv_timeout(TIMEOUT) {
+            Ok(FilterEvent::Matches(m)) => ours.extend(m.into_iter().map(|f| f + 1)),
+            Ok(FilterEvent::Progress {
+                caught_up: true,
+                scanned_to,
+            }) => {
+                while step <= 3 && scanned_to >= at(step) {
+                    step += 1;
+                }
+                if step > 3 {
+                    engine.run_to_end();
+                } else {
+                    engine.advance(at(step));
+                }
+            }
+            Ok(FilterEvent::Progress { .. }) => {}
+            Ok(FilterEvent::Done { error: Some(e), .. }) => return Ok(Some(e)),
+            Ok(FilterEvent::Done { .. }) => break,
+            Err(_) => return Ok(Some(format!("no answer after {} matches", ours.len()))),
+        }
+    }
+    let args = [
+        "-r",
+        path,
+        "--color",
+        "-Y",
+        FILTER_DURING_PASS1,
+        "-T",
+        "fields",
+        "-e",
+        "_ws.col.number",
+    ];
+    let (_, text, _) = tshark(ctx, prefs, &args)?;
+    let one: Vec<u64> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
+    let (_, two) = tshark_filter(ctx, prefs, path, FILTER_DURING_PASS1, None)?;
+    let missing = one.iter().find(|n| !ours.contains(n) && two.contains(n));
+    let extra = ours.iter().find(|n| !one.contains(n) && !two.contains(n));
+    Ok(match (missing, extra) {
+        (None, None) => None,
+        (Some(n), _) => Some(format!("frame {n} is missing")),
+        (_, Some(n)) => Some(format!("frame {n} matches in neither of tshark's passes")),
+    })
+}
+
+/// Trees shown before Pass 1 reaches their packets, dissected without the packets before
+/// them, against tshark's for a file with only that packet. The "Frame" layer is left out: it
+/// counts packets and time from the start of the file.
+fn check_previews(
+    ctx: &Ctx,
+    file: &Path,
+    dir: &Path,
+    prefs: &[String],
+    path: &str,
+    frames: u64,
+    compared: &mut usize,
+) -> io::Result<Vec<String>> {
+    use packetide_core::{cache, frames::FrameIndex};
+    let mut failures = Vec::new();
+    let o = cache::open_or_scan_in(file, dir, &Default::default(), Some(&ctx.worker))?;
+    let idx = FrameIndex::open(&o.result.frames_idx_path)?;
+    let mut cfg = EngineConfig::new(ctx.worker.clone(), file.to_path_buf(), dir.join("preview"));
+    cfg.prefs = prefs.to_vec();
+    cfg.start_paused = true;
+    cfg.peek_distance = 0;
+    let engine = Engine::start(cfg, || {})?;
+    let mut sample = vec![1, frames.div_ceil(2), frames];
+    sample.dedup();
+    for frame in sample {
+        let entry = idx.get(frame - 1)?;
+        let one = dir.join("one.pcapng");
+        let filter = format!("frame.number == {frame}");
+        let _ = std::fs::remove_file(&one);
+        tshark(
+            ctx,
+            &[],
+            &["-r", path, "-Y", &filter, "-w", &one.to_string_lossy()],
+        )?;
+        let args = ["-r", &one.to_string_lossy(), "--color", "-T", "pdml"];
+        let (_, pdml, _) = tshark(ctx, prefs, &args)?;
+        // Some formats can't be written as pcapng.
+        let Some(mut theirs) = parse_pdml(&pdml)?.into_iter().next() else {
+            continue;
+        };
+        let mut mine = Vec::new();
+        let at = entry.block_offset();
+        if let Err(e) = tree_at(&engine, frame - 1, at, 0, None, 0, &mut mine) {
+            failures.push(format!("frame {frame}: {e}"));
+            continue;
+        }
+        let layers = |t: &mut Flat| {
+            let end = t.iter().skip(1).position(|n| n.0 == 0);
+            t.drain(..end.map_or(t.len(), |e| e + 1));
+            mask(t, true);
+        };
+        layers(&mut mine);
+        layers(&mut theirs);
+        *compared += 1;
+        if let Some(d) = diff_tree(&mine, &theirs) {
+            // Writing it as pcapng loses some of what a format says about a packet (the FCS
+            // length of a pcap file): then as a pcap file.
+            let one = dir.join("one.pcap");
+            let to = one.to_string_lossy();
+            tshark(
+                ctx,
+                &[],
+                &["-r", path, "-Y", &filter, "-F", "pcap", "-w", &to],
+            )?;
+            let args = ["-r", &to, "--color", "-T", "pdml"];
+            let (_, pdml, _) = tshark(ctx, prefs, &args)?;
+            let whole = parse_pdml(&pdml)?.into_iter().next().map(|mut t| {
+                layers(&mut t);
+                t
+            });
+            if whole.as_ref() != Some(&mine) {
+                failures.push(format!("frame {frame}: {d}"));
+            }
+        }
+    }
+    Ok(failures)
 }
 
 fn json_cols(pkt: &serde_json::Value) -> [String; 4] {
@@ -1035,18 +1234,53 @@ fn check_final_rows(
             });
         }
     }
+    let severities = ours.iter().map(|r| r.severity).collect::<Vec<_>>();
+    let theirs = tshark_severity(ctx, prefs, path, true)?;
+    out.extend(diff_severity(&severities, &theirs));
     out.extend(first.map(|f| format!("{diffs} rows' colors differ; first: {f}")));
     Ok(out)
 }
 
-/// tshark's matches for `f` after both passes; `None` if tshark rejects the filter.
+/// The highest severity of each packet's expert items, as rows keep it (`PI_SEVERITY >> 20`).
+/// Asked for alone: with a field of the frame layer in the list, that layer's items count too.
+fn tshark_severity(
+    ctx: &Ctx,
+    prefs: &[String],
+    path: &str,
+    two_passes: bool,
+) -> io::Result<Vec<u8>> {
+    let mut args = vec!["-r", path, "-T", "fields", "-e", "_ws.expert.severity"];
+    args.extend(["-e", "_ws.col.number"]);
+    if two_passes {
+        args.extend(["-2", "-R", FIRST_PASS_TREE]);
+    }
+    let (_, text, _) = tshark(ctx, prefs, &args)?;
+    let of = |l: &str| {
+        let all = l.split('\t').next().unwrap_or_default();
+        let all = all.split(',').filter_map(|v| v.parse::<u32>().ok());
+        all.max().map_or(0, |v| (v >> 20) as u8)
+    };
+    Ok(text.lines().map(of).collect())
+}
+
+fn diff_severity(ours: &[u8], theirs: &[u8]) -> Option<String> {
+    let i = ours.iter().zip(theirs).position(|(a, b)| a != b)?;
+    Some(format!(
+        "frame {}: severity {}, tshark {}",
+        i + 1,
+        ours[i],
+        theirs[i]
+    ))
+}
+
+/// tshark's matches for `f` after both passes, or why it rejects the filter.
 fn tshark_filter(
     ctx: &Ctx,
     prefs: &[String],
     path: &str,
     f: &str,
     selected: Option<u64>,
-) -> io::Result<(bool, Vec<u64>)> {
+) -> io::Result<(Option<Rejection>, Vec<u64>)> {
     let mut args = vec!["-2", "-R", FIRST_PASS_TREE, "-r", path, "-Y", f];
     let selected = selected.map(|n| n.to_string());
     if let Some(n) = &selected {
@@ -1056,17 +1290,48 @@ fn tshark_filter(
     if f.contains("coloring_rule") {
         args.push("--color");
     }
-    args.extend(["-T", "fields", "-e", "frame.number"]);
-    let (code, stdout, _) = tshark_code(ctx, prefs, &args)?;
+    // Not frame.number: asking for a field of the frame layer makes tshark build that layer,
+    // and then filters match expert items in it that they don't without.
+    args.extend(["-T", "fields", "-e", "_ws.col.number"]);
+    let (code, stdout, stderr) = tshark_code(ctx, prefs, &args)?;
     // WS_EXIT_INVALID_FILTER
-    let compile_error = code == 4 && stdout.trim().is_empty();
+    let rejected = (code == 4 && stdout.trim().is_empty()).then(|| Rejection::parse(&stderr, f));
     Ok((
-        compile_error,
+        rejected,
         stdout
             .lines()
             .filter_map(|l| l.trim().parse().ok())
             .collect(),
     ))
+}
+
+/// Why tshark refuses a filter, and which characters of it (start, end) it underlines.
+#[derive(Debug, PartialEq)]
+struct Rejection {
+    message: String,
+    span: Option<(usize, usize)>,
+}
+
+impl Rejection {
+    /// tshark prints the message, the filter indented by four, and `^~~` under the error.
+    fn parse(stderr: &str, filter: &str) -> Self {
+        let mut lines = stderr
+            .lines()
+            .filter(|l| !l.starts_with("Running as user"))
+            .skip_while(|l| l.trim().is_empty());
+        let first = lines.next().unwrap_or_default();
+        let message = first.strip_prefix("tshark: ").unwrap_or(first).to_string();
+        let marks = lines
+            .skip_while(|l| l.strip_prefix("    ") != Some(filter))
+            .nth(1);
+        Self {
+            message,
+            span: marks.and_then(|m| {
+                let start = m.find('^')?;
+                Some((start.checked_sub(4)?, m.trim_end().len() - 4))
+            }),
+        }
+    }
 }
 
 /// A filter applied before Pass 1 has read anything, as a user can, in its own session (an
@@ -1087,6 +1352,31 @@ fn filter_during_pass1(
     });
     engine.run_to_end();
     collect_filter(&rx)
+}
+
+/// Whether the worker and tshark give the same reason for stopping to read a file.
+fn same_read_error(ours: Option<&str>, theirs: Option<&str>) -> bool {
+    match (ours, theirs) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            // tshark: `tshark: The file "PATH" appears to be damaged or corrupt. (pcap: …)`;
+            // the worker: `reading frame 5 failed: The file appears to be …: pcap: …`.
+            let b = match b.split('"').collect::<Vec<_>>()[..] {
+                [_, _, ref rest @ ..] => rest.join("\""),
+                _ => b.to_string(),
+            };
+            let reason = b
+                .split_once(" (")
+                .map(|(_, d)| d.trim_end().trim_end_matches(')'));
+            match reason {
+                Some(reason) => a.ends_with(reason),
+                None => {
+                    b.contains("cut short") && a.ends_with("Less data was read than was expected")
+                }
+            }
+        }
+        _ => false,
+    }
 }
 
 /// Our matches (1-based), from a filter's event stream.
@@ -1140,18 +1430,19 @@ fn check_filter(
     f: &str,
     selected: Option<u64>,
 ) -> io::Result<(Option<String>, bool)> {
-    let (compile_error, theirs) = tshark_filter(ctx, prefs, path, f, selected)?;
+    let (rejected, theirs) = tshark_filter(ctx, prefs, path, f, selected)?;
     let check = engine.check_filter(f, TIMEOUT)?;
-    if compile_error {
-        return Ok((
-            match check {
-                FilterCheck::Invalid { .. } => None,
-                FilterCheck::Ok { .. } => {
-                    Some("tshark rejects this filter; the worker accepts it".into())
-                }
-            },
-            false,
-        ));
+    if let Some(theirs) = rejected {
+        let d = match check {
+            FilterCheck::Ok { .. } => {
+                Some("tshark rejects this filter; the worker accepts it".into())
+            }
+            FilterCheck::Invalid { message, span } => {
+                let ours = Rejection { message, span };
+                (ours != theirs).then(|| format!("rejected with {ours:?}, by tshark {theirs:?}"))
+            }
+        };
+        return Ok((d, false));
     }
     if let FilterCheck::Invalid { message, .. } = check {
         return Ok((
@@ -1245,7 +1536,106 @@ fn damaged_captures() -> Vec<(&'static str, Vec<u8>)> {
     length[last + 4] = 9;
     let mut caplen = ng.clone();
     caplen[last + 20..last + 24].copy_from_slice(&5000u32.to_le_bytes());
+    // One bad block in the middle of good ones.
+    let block = |kind: u32, body: &[u8]| {
+        let len = 12 + body.len() as u32;
+        let len = len.to_le_bytes();
+        [&kind.to_le_bytes()[..], &len, body, &len].concat()
+    };
+    let u16s = |v: &[u16]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
+    let insert = |b: Vec<u8>| [&ng[..last], &b, &ng[last..]].concat();
+    // The last packet, with options.
+    let option = |code: u16, len: u16, body: &[u8]| {
+        let old = &ng[last..];
+        let body = [&old[8..old.len() - 4], &u16s(&[code, len]), body].concat();
+        [&ng[..last], &block(6, &body), &ng[last..]].concat()
+    };
+    let mut version = good.clone();
+    version[6..8].copy_from_slice(&3u16.to_le_bytes());
+    let mut micros = good.clone();
+    micros[28..32].copy_from_slice(&1_500_000u32.to_le_bytes());
+    let mut section = ng.clone();
+    section[14] = 1;
+    // Two if_tsresol: libwiretap goes by the first.
+    let idb = |link: u16, options: &[u8]| {
+        let head = [&u16s(&[link, 0])[..], &0u32.to_le_bytes()].concat();
+        [&ng[..blocks[1]], &block(1, &[&head[..], options].concat())].concat()
+    };
+    let packet = &ng[blocks[3]..blocks[4]];
+    let resolution = [
+        &u16s(&[9, 1])[..],
+        &[6, 0, 0, 0],
+        &u16s(&[9, 1]),
+        &[9, 0, 0, 0],
+    ]
+    .concat();
+    let resolution = [&idb(1, &resolution)[..], packet].concat();
+    // ERF: its own clock, 100 s after the block's, and its own length.
+    let erf = {
+        let mut r = 0x8000_0000u32.to_le_bytes().to_vec();
+        r.extend(1_700_000_100u32.to_le_bytes());
+        r.extend([2, 4, 0, 18 + 44, 0, 0, 0, 60, 0, 0]);
+        r.extend([0x02; 12]);
+        r.extend([0x88, 0xb5]);
+        r.resize(18 + 44, 0);
+        r
+    };
+    let erf_pcap = {
+        let mut f = good[..24].to_vec();
+        f[20] = 197;
+        for v in [1_700_000_000, 0, erf.len() as u32, erf.len() as u32] {
+            f.extend(v.to_le_bytes());
+        }
+        f.extend(&erf);
+        f
+    };
+    let erf_ng = {
+        let us = 1_700_000_000_000_000u64;
+        let mut b = Vec::new();
+        for v in [
+            0,
+            (us >> 32) as u32,
+            us as u32,
+            erf.len() as u32,
+            erf.len() as u32,
+        ] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(&erf);
+        b.resize(b.len().next_multiple_of(4), 0);
+        [idb(197, &[]), block(6, &b)].concat()
+    };
     vec![
+        ("damaged-flags.pcapng", option(2, 2, &[0; 4])),
+        ("damaged-hash.pcapng", option(3, 0, &[])),
+        ("damaged-queue.pcapng", option(6, 8, &[0; 8])),
+        ("damaged-option.pcapng", option(1, 400, b"abcd")),
+        (
+            "damaged-names.pcapng",
+            insert(block(
+                4,
+                &[&u16s(&[1, 60])[..], &[10, 0, 0, 1], b"host"].concat(),
+            )),
+        ),
+        (
+            "damaged-secrets.pcapng",
+            insert(block(
+                10,
+                &[
+                    &0x544c_534bu32.to_le_bytes()[..],
+                    &9999u32.to_le_bytes(),
+                    b"CLIENT..",
+                ]
+                .concat(),
+            )),
+        ),
+        ("damaged-statistics.pcapng", insert(block(5, &[0; 4]))),
+        ("damaged-section.pcapng", section),
+        ("odd-version.pcap", version),
+        ("odd-microseconds.pcap", micros),
+        ("odd-resolution.pcapng", resolution),
+        ("erf.pcap", erf_pcap),
+        ("erf.pcapng", erf_ng),
         ("damaged-garbage.pcap", with(&[0xff; 100])),
         ("damaged-cut.pcap", good[..good.len() - 7].to_vec()),
         ("damaged-twice.pcap", with(&good)),
@@ -1263,6 +1653,7 @@ fn damaged_captures() -> Vec<(&'static str, Vec<u8>)> {
 /// No., Time and Length come from Pass 0's index: compare them with tshark's.
 fn check_timing(
     ctx: &Ctx,
+    engine: &Engine,
     file: &Path,
     dir: &Path,
     theirs: &[[String; 3]],
@@ -1271,16 +1662,25 @@ fn check_timing(
     use packetide_core::{cache, frames::FrameIndex, pass0, reltime::RelTime};
     // Opened exactly as the app opens it (Pass 0 through its cache, decompressing first if
     // need be), and twice: the second open must reuse the index and agree.
-    let root = dir.join("pass0");
     let p = pass0::Pass0Progress::default();
     let worker = Some(ctx.worker.as_path());
-    let r = match cache::open_or_scan_with(file, &root, &p, worker) {
+    let opened = cache::open_or_scan_in(file, dir, &p, worker).and_then(|o| {
+        // As the app does once the dissection has read the whole file.
+        match engine.file_packets() {
+            Some(n) if n != Ok(o.result.frames) => {
+                drop(o);
+                cache::reindex(file, dir, &Default::default(), &ctx.worker)
+            }
+            _ => Ok(o),
+        }
+    });
+    let r = match opened {
         Ok(o) => o.result,
         // tshark read no packet either (it reported a read error): both refuse the file.
         Err(_) if theirs.is_empty() => return None,
         Err(e) => return Some(format!("the app can't open it: {e}")),
     };
-    match cache::open_or_scan_with(file, &root, &pass0::Pass0Progress::default(), worker) {
+    match cache::open_or_scan_in(file, dir, &pass0::Pass0Progress::default(), worker) {
         Ok(o) if o.reused && o.result.frames == r.frames => {}
         Ok(o) => {
             return Some(format!(
@@ -1328,7 +1728,8 @@ fn check_timing(
         if ours_len != *len {
             return Some(format!("frame {} length {ours_len}, tshark {len}", i + 1));
         }
-        if ours_time != *time {
+        // A fraction of a second or more: tshark's text for it is garbled.
+        if ours_time != *time && !time.contains('(') {
             return Some(format!("frame {} time {ours_time}, tshark {time}", i + 1));
         }
         // The Time column as the app shows it. For a record without a time (the app shows
@@ -1341,7 +1742,7 @@ fn check_timing(
             let digits = e.time_digits(&r.sections).unwrap_or(6);
             RelTime::between(first, &e, digits).to_string()
         };
-        if ours_shown != *shown {
+        if ours_shown != *shown && !shown.contains('(') {
             return Some(format!(
                 "frame {} Time column {ours_shown}, tshark {shown}",
                 i + 1
@@ -1851,7 +2252,20 @@ fn our_tree(
     depth: usize,
     out: &mut Flat,
 ) -> io::Result<()> {
-    let t = engine.tree(frame0, Some(0), parent, TIMEOUT)?;
+    tree_at(engine, frame0, 0, parent, parent_start, depth, out)
+}
+
+/// The same for a packet Pass 1 may not have reached, `at` its offset in the file.
+fn tree_at(
+    engine: &Engine,
+    frame0: u64,
+    at: u64,
+    parent: u32,
+    parent_start: Option<u32>,
+    depth: usize,
+    out: &mut Flat,
+) -> io::Result<()> {
+    let t = engine.tree(frame0, Some(at), parent, TIMEOUT)?;
     for n in t.nodes {
         let label = if n.generated {
             n.label
@@ -1874,7 +2288,7 @@ fn our_tree(
         };
         out.push((depth, abbrev, label, pos, n.len));
         if n.has_children {
-            our_tree(engine, frame0, n.id, Some(n.start), depth + 1, out)?;
+            tree_at(engine, frame0, at, n.id, Some(n.start), depth + 1, out)?;
         }
     }
     Ok(())

@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 7;
+pub const IPC_VERSION: u32 = 8;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -24,6 +24,7 @@ mod tag {
     pub const CANCEL: u8 = 0x07;
     pub const QUIT: u8 = 0x08;
     pub const ROWS: u8 = 0x09;
+    pub const VALUE: u8 = 0x0A;
 
     pub const HELLO: u8 = 0x81;
     pub const SLICE: u8 = 0x82;
@@ -36,6 +37,7 @@ mod tag {
     pub const FILTER_DONE: u8 = 0x89;
     pub const ERROR: u8 = 0x8A;
     pub const ROWS_REPLY: u8 = 0x8B;
+    pub const VALUE_REPLY: u8 = 0x8C;
 }
 
 /// Frame numbers are 1-based, as in Wireshark.
@@ -80,6 +82,15 @@ pub enum Request {
         req: u32,
         first: u32,
         count: u32,
+    },
+    /// The whole value of one field of `frame`'s tree (a tree label is cut at 240
+    /// characters). `node` and `abbrev` as `parent` in [`Request::Tree`].
+    Value {
+        req: u32,
+        frame: u32,
+        file_off: u64,
+        node: u32,
+        abbrev: String,
     },
     Quit,
 }
@@ -232,6 +243,10 @@ pub enum Message {
         /// None: the frame couldn't be dissected again; keep Pass 1's row.
         rows: Vec<Option<FinalRow>>,
     },
+    Value {
+        req: u32,
+        value: String,
+    },
     /// `req` 0 means the error is about Pass 1 / the session itself.
     Error {
         req: u32,
@@ -350,6 +365,21 @@ impl Request {
                 w.u32(*req).u32(*first).u32(*count);
                 w
             }
+            Request::Value {
+                req,
+                frame,
+                file_off,
+                node,
+                abbrev,
+            } => {
+                let mut w = W::new(tag::VALUE);
+                w.u32(*req)
+                    .u32(*frame)
+                    .u64(*file_off)
+                    .u32(*node)
+                    .str(abbrev);
+                w
+            }
             Request::Quit => W::new(tag::QUIT),
         };
         w.finish()
@@ -396,6 +426,13 @@ impl Request {
                 req: c.u32()?,
                 first: c.u32()?,
                 count: c.u32()?,
+            },
+            tag::VALUE => Request::Value {
+                req: c.u32()?,
+                frame: c.u32()?,
+                file_off: c.u64()?,
+                node: c.u32()?,
+                abbrev: c.str()?,
             },
             tag::QUIT => Request::Quit,
             t => return Err(bad(format!("unknown request type {t:#x}"))),
@@ -548,6 +585,11 @@ impl Message {
                 }
                 w
             }
+            Message::Value { req, value } => {
+                let mut w = W::new(tag::VALUE_REPLY);
+                w.u32(*req).str(value);
+                w
+            }
             Message::Error { req, message } => {
                 let mut w = W::new(tag::ERROR);
                 w.u32(*req).str(message);
@@ -570,6 +612,15 @@ impl Message {
         Ok(match tag {
             tag::HELLO => {
                 let ipc_version = c.u32()?;
+                if ipc_version != IPC_VERSION {
+                    // Only the version is sure to be where we look for it.
+                    return Ok(Message::Hello {
+                        ipc_version,
+                        abi: String::new(),
+                        protos: Vec::new(),
+                        config: Vec::new(),
+                    });
+                }
                 let abi = c.str()?;
                 let n = c.count(4)?;
                 let mut protos = Vec::with_capacity(n);
@@ -751,6 +802,10 @@ impl Message {
                 }
                 Message::Rows { req, first, rows }
             }
+            tag::VALUE_REPLY => Message::Value {
+                req: c.u32()?,
+                value: c.str()?,
+            },
             tag::ERROR => Message::Error {
                 req: c.u32()?,
                 message: c.str()?,

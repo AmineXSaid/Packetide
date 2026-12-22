@@ -48,6 +48,10 @@ pub fn pseudo_header_len(link_type: u16) -> u32 {
         _ => 0,
     }
 }
+
+/// LINKTYPE_ERF: each packet begins with an ERF header, and libwiretap takes its time and
+/// lengths from that rather than from the block.
+pub const LINK_TYPE_ERF: u16 = 197;
 pub const WIRESHARK_CB_ENTRY_FILE_PREFERENCES: u32 = 1;
 pub const WIRESHARK_CB_ENTRY_DECRYPTION_KEY: u32 = 2;
 pub const WIRESHARK_CB_ENTRY_PROCESS_INFORMATION: u32 = 3;
@@ -789,6 +793,7 @@ pub struct CaptureTailer {
     /// The file is finished: zeros at the end of a pcap are empty records, as libwiretap
     /// reads them, not space a writer has yet to fill.
     finished: bool,
+    foreign: bool,
 }
 
 impl CaptureTailer {
@@ -862,6 +867,7 @@ impl CaptureTailer {
             dropped_noncritical_aux_blocks: 0,
             verified_zero_tail: None,
             finished: false,
+            foreign: false,
         })
     }
 
@@ -887,6 +893,13 @@ impl CaptureTailer {
     /// The capture isn't being written any more. Call before the first poll.
     pub fn set_finished(&mut self) {
         self.finished = true;
+    }
+
+    /// The file has something libwiretap reads in a way of its own (ERF records, versions of
+    /// pcap other than 2.4, repeated interface options, times out of range), so times,
+    /// lengths or even the packets here can differ from Wireshark's.
+    pub fn is_foreign(&self) -> bool {
+        self.foreign
     }
 
     /// The file's first header was read: it is a capture.
@@ -1191,6 +1204,7 @@ impl CaptureTailer {
                         };
                         let raw_network = endian.read_u32(&ghdr[20..24]);
                         let link_type = (raw_network & 0xFFFF) as u16;
+                        self.foreign |= (major, minor) != (2, 4) || link_type == LINK_TYPE_ERF;
 
                         let section_id = self.alloc_section_id()?;
                         self.current_section_id = section_id;
@@ -1277,6 +1291,7 @@ impl CaptureTailer {
                         break;
                     }
 
+                    self.foreign |= ts_subsec >= if is_ns { 1_000_000_000 } else { 1_000_000 };
                     let (ts_secs, nsecs) = if is_ns {
                         let extra_secs = (ts_subsec / 1_000_000_000) as i64;
                         let ns = ts_subsec % 1_000_000_000;
@@ -1453,6 +1468,7 @@ impl CaptureTailer {
                             self.reader.read_exact_at(offset, &mut shb_hdr)?;
                             let major = block_endian.read_u16(&shb_hdr[12..14]);
                             let minor = block_endian.read_u16(&shb_hdr[14..16]);
+                            self.foreign |= major != 1 || (minor != 0 && minor != 2);
 
                             let opts_total = (block_len as u64) - 28;
                             if opts_total > 0 {
@@ -1498,7 +1514,7 @@ impl CaptureTailer {
                             };
 
                             let opts_total = (block_len as u64) - 20;
-                            let (ts_resol, ts_offset, if_name) = if opts_total > 0 {
+                            let (ts_resol, ts_offset, if_name, repeated) = if opts_total > 0 {
                                 let idb_opts_off = offset.checked_add(16).ok_or_else(|| {
                                     io::Error::new(
                                         io::ErrorKind::InvalidData,
@@ -1512,8 +1528,9 @@ impl CaptureTailer {
                                     block_endian,
                                 )?
                             } else {
-                                (TsResol::Decimal(6), 0i64, None)
+                                (TsResol::Decimal(6), 0i64, None, false)
                             };
+                            self.foreign |= repeated || link_type == LINK_TYPE_ERF;
 
                             let local_iface_id = self.alloc_local_iface_id()?;
                             let global_iface_id = self.alloc_global_iface_id()?;
@@ -2670,7 +2687,8 @@ fn parse_idb_options_streaming(
     opts_start: u64,
     opts_total: u64,
     endian: Endianness,
-) -> io::Result<(TsResol, i64, Option<String>)> {
+) -> io::Result<(TsResol, i64, Option<String>, bool)> {
+    let (mut resols, mut offsets) = (0, 0);
     let mut ts_resol = TsResol::Decimal(6);
     let mut ts_offset = 0i64;
     let mut if_name: Option<String> = None;
@@ -2755,6 +2773,7 @@ fn parse_idb_options_streaming(
                 let mut b = [0u8; 1];
                 reader.read_exact_at(hdr_end, &mut b)?;
                 ts_resol = TsResol::from_raw(b[0]);
+                resols += 1;
             }
             14 => {
                 // OPT_IDB_TSOFFSET: validate opt_len == 8, read 8 bytes
@@ -2767,6 +2786,7 @@ fn parse_idb_options_streaming(
                 let mut b = [0u8; 8];
                 reader.read_exact_at(hdr_end, &mut b)?;
                 ts_offset = endian.read_i64(&b);
+                offsets += 1;
             }
             _ => {
                 // All other options (even >64 KiB if_description): skip without allocating
@@ -2776,7 +2796,7 @@ fn parse_idb_options_streaming(
         pos = next_pos;
     }
 
-    Ok((ts_resol, ts_offset, if_name))
+    Ok((ts_resol, ts_offset, if_name, resols > 1 || offsets > 1))
 }
 
 #[cfg(test)]

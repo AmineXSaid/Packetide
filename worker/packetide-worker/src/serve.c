@@ -53,6 +53,7 @@
 #include <epan/packet.h>
 #include <epan/prefs.h>
 #include <epan/prefs-int.h>
+#include <epan/print.h>
 #include <epan/proto.h>
 #include <epan/register.h>
 #include <epan/secrets.h>
@@ -176,7 +177,8 @@ static gpointer reader_thread(gpointer data _U_)
 #define NEED(n) do { if (left < (n)) goto bad; } while (0)
 		switch (r->type) {
 		case PI_REQ_ADVANCE: NEED(4); r->frame = rd_u32(p); break;
-		case PI_REQ_TREE: {
+		case PI_REQ_TREE:
+		case PI_REQ_VALUE: {
 			NEED(24); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->file_off = rd_u64(p + 8); r->node = rd_u32(p + 16);
 			uint32_t n = rd_u32(p + 20); NEED(24 + (size_t)n);
 			r->expr = g_strndup((const char *)p + 24, n); /* the parent's field name */
@@ -273,6 +275,8 @@ static bool g_live;
 static uint32_t g_test_crash_frame;
 /* PACKETIDE_TEST_CRASH_VISIT: crash when this frame is dissected again for a tree or row. */
 static uint32_t g_test_crash_visit;
+/* PACKETIDE_TEST_CRASH_FROM: crash in Pass 1 on this frame and every one after it. */
+static uint32_t g_test_crash_from;
 #endif
 
 static inline void breadcrumb(uint32_t phase, uint32_t frame)
@@ -282,7 +286,8 @@ static inline void breadcrumb(uint32_t phase, uint32_t frame)
 		g_crumb[1] = phase;
 	}
 #ifdef PACKETIDE_TEST_HOOKS
-	if (G_UNLIKELY(frame != 0 && ((phase == 1 && frame == g_test_crash_frame) ||
+	if (G_UNLIKELY(frame != 0 && ((phase == 1 && (frame == g_test_crash_frame ||
+						      (g_test_crash_from != 0 && frame >= g_test_crash_from))) ||
 				      (phase == 2 && frame == g_test_crash_visit)))) {
 		fprintf(stderr, "packetide-worker: test crash on frame %u\n", frame);
 		fflush(stderr);
@@ -313,6 +318,27 @@ static int hf_color[G_N_ELEMENTS(COLOR_FIELDS)];
 /* Makes the next dissection of `fd` with `edt` match the coloring rules again. A frame can
  * match another rule once the rest of the file is known (reassembly, protocols found later),
  * so Wireshark does this for the packet it shows (cf_select_packet). */
+/* Which fields a dissection must build ("primed" ones) is marked in libwireshark's global
+ * registry, and the mark of a field that no packet had stays there. Left alone, the fields one
+ * filter asked for are built for the next one too, which can then match items it wouldn't
+ * in a new process. So whoever dissects next starts with no marks. `who`: a filter's request
+ * number, or one of these (no request has them). */
+#define WANTS_PASS1 UINT32_MAX
+#define WANTS_ROWS (UINT32_MAX - 1)
+#define WANTS_TREE (UINT32_MAX - 2)
+
+static void want_afresh(uint32_t who)
+{
+	static uint32_t last;
+	if (who == last) return;
+	last = who;
+	const int n = proto_registrar_n();
+	for (int i = 0; i < n; i++) {
+		header_field_info *hf = proto_registrar_get_nth_or_null(i);
+		if (hf) hf->ref_type = HF_REF_TYPE_NONE;
+	}
+}
+
 static void recolor(epan_dissect_t *edt, frame_data *fd)
 {
 	if (!color_filters_used()) return;
@@ -343,6 +369,7 @@ static bool g_prune; /* --prune: skip frames Upper(F) rules out (see serve_apply
 static bool g_index_only; /* --index-only: list the file's records, then exit */
 static frame_data g_peek_fd;
 static uint32_t g_emit_from = 1;
+static uint32_t g_last_frame; /* --last-frame: the file ends here for us (0: at its end) */
 
 /* Per-protocol frame bitmaps for Upper(F) pruning. */
 static uint64_t **g_proto_bm;
@@ -436,6 +463,10 @@ static bool pass1_slice(uint32_t limit)
 	int64_t data_offset = 0;
 
 	for (uint32_t n = 0; n < limit; n++) {
+		if (g_last_frame != 0 && cf.count >= g_last_frame) {
+			more = false;
+			break;
+		}
 		/* A crash while reading isn't a frame's dissection: it can't be skipped. */
 		breadcrumb(4, cf.count + 1);
 		if (!wtap_read(cf.provider.wth, &g_p1_rec, &err, &err_info, &data_offset)) {
@@ -460,6 +491,7 @@ static bool pass1_slice(uint32_t limit)
 		memset(g_frame_bitset, 0, g_proto_words * sizeof(uint64_t));
 		if (!quarantined) {
 			breadcrumb(1, framenum);
+			want_afresh(WANTS_PASS1);
 			color_filters_prime_edt(g_p1_edt);
 			if (hf_expert_severity >= 0) epan_dissect_prime_with_hfid(g_p1_edt, hf_expert_severity);
 			fd.need_colorize = 1;
@@ -648,6 +680,7 @@ static char *sel_load(uint32_t frame, uint64_t file_off)
 		return read_error(frame, err, err_info);
 	}
 	breadcrumb(2, frame);
+	want_afresh(WANTS_TREE);
 	sel.edt = epan_dissect_new(cf.epan, true, true);
 	recolor(sel.edt, fd);
 	epan_dissect_run(sel.edt, cf.cd_t, &sel.rec, fd, NULL);
@@ -656,24 +689,56 @@ static char *sel_load(uint32_t frame, uint64_t file_off)
 	return NULL;
 }
 
+/* Node ids come from an earlier dissection of this frame. If dissecting it again numbered
+ * the tree differently, the id names another field now: say so rather than answer about the
+ * wrong one. */
+static bool same_node(const request_t *r)
+{
+	if (r->node == 0 || sel.quarantined || !r->expr || !r->expr[0]) return true;
+	const char *now = NULL;
+	if (r->node <= sel.nodes->len) {
+		field_info *pf = PNODE_FINFO(g_array_index(sel.nodes, tnode_t, r->node - 1).node);
+		now = pf && pf->hfinfo ? pf->hfinfo->abbrev : "";
+	}
+	if (now != NULL && strcmp(now, r->expr) == 0) return true;
+	send_error(r->req, "the packet's tree changed since it was shown; select the packet again");
+	return false;
+}
+
+/* The field's whole value, as Wireshark's Copy > Value gives it. A field that is only a
+ * label (FT_NONE, text) gives its text. */
+static void serve_value(const request_t *r)
+{
+	char *e = sel_load(r->frame, r->file_off);
+	if (e) { send_error(r->req, e); g_free(e); return; }
+	if (!same_node(r)) return;
+	if (sel.quarantined || r->node == 0 || r->node > sel.nodes->len) { send_error(r->req, "no such field"); return; }
+	field_info *fi = PNODE_FINFO(g_array_index(sel.nodes, tnode_t, r->node - 1).node);
+	char *v = NULL;
+	if (fi->hfinfo->type == FT_NONE) {
+		if (fi->rep) {
+			v = g_strdup(fi->rep->representation);
+		} else {
+			char label[ITEM_LABEL_LENGTH];
+			proto_item_fill_label(fi, label, NULL);
+			v = g_strdup(label);
+		}
+	} else {
+		v = get_node_field_value(fi, sel.edt);
+	}
+	if (v == NULL) { send_error(r->req, "the field has no value"); return; }
+	buf_t *b = msg_begin(PI_MSG_VALUE);
+	put_u32(b, r->req);
+	put_str(b, v);
+	msg_send(b);
+	g_free(v);
+}
+
 static void serve_tree(const request_t *r)
 {
 	char *e = sel_load(r->frame, r->file_off);
 	if (e) { send_error(r->req, e); g_free(e); return; }
-	/* Child ids come from an earlier dissection of this frame. If dissecting it again
-	 * numbered the tree differently, the id names another field now: say so rather than
-	 * answer with the wrong subtree. */
-	if (r->node != 0 && !sel.quarantined && r->expr && r->expr[0]) {
-		const char *now = NULL;
-		if (r->node <= sel.nodes->len) {
-			field_info *pf = PNODE_FINFO(g_array_index(sel.nodes, tnode_t, r->node - 1).node);
-			now = pf && pf->hfinfo ? pf->hfinfo->abbrev : "";
-		}
-		if (now == NULL || strcmp(now, r->expr) != 0) {
-			send_error(r->req, "the packet's tree changed since it was shown; select the packet again");
-			return;
-		}
-	}
+	if (!same_node(r)) return;
 	buf_t *b = msg_begin(PI_MSG_TREE);
 	put_u32(b, r->req);
 	put_u32(b, r->frame);
@@ -793,6 +858,7 @@ static void serve_rows(const request_t *r)
 			continue;
 		}
 		breadcrumb(2, fn);
+		want_afresh(WANTS_ROWS);
 		recolor(edt, fd);
 		if (hf_expert_severity >= 0) epan_dissect_prime_with_hfid(edt, hf_expert_severity);
 		epan_dissect_run(edt, cf.cd_t, &rec, fd, &cf.cinfo);
@@ -814,6 +880,22 @@ static void serve_rows(const request_t *r)
 
 /* ---------- filters ---------- */
 
+/* The first name in `df` that is only an alias of another (bootp, ssl), as a message, or
+ * NULL. Wireshark shows such a filter in its "deprecated" state. */
+static char *deprecated_name(dfilter_t *df)
+{
+	GPtrArray *a = dfilter_deprecated_tokens(df);
+	if (a == NULL) return NULL;
+	char *token = g_strdup(g_ptr_array_index(a, 0));
+	char *dot = strchr(token, '.');
+	if (dot) *dot = '\0';
+	const header_field_info *hf = proto_registrar_get_byalias(token);
+	char *m = hf ? g_strdup_printf("\"%s\" is an old name for \"%s\"", token, hf->abbrev)
+		     : g_strdup_printf("\"%s\" is an old name", token);
+	g_free(token);
+	return m;
+}
+
 static void serve_check(const request_t *r)
 {
 	dfilter_t *df = NULL;
@@ -828,7 +910,9 @@ static void serve_check(const request_t *r)
 		const char *warn = NULL;
 		GSList *w = df ? dfilter_get_warnings(df) : NULL;
 		if (w) warn = w->data;
-		put_str(b, warn);
+		char *old = !warn && df ? deprecated_name(df) : NULL;
+		put_str(b, old ? old : warn);
+		g_free(old);
 	} else {
 		put_u8(b, 0);
 		put_str(b, err && err->msg ? err->msg : "invalid filter");
@@ -1062,6 +1146,7 @@ static bool job_step(fjob_t *j, uint32_t budget)
 		job_finish(j, false, NULL);
 		return false;
 	}
+	if (j->df) want_afresh(j->req);
 	if (j->selected) load_references(j);
 	if (!g_pass1_done && j->next <= cf.count) j->one_pass = true;
 	const uint32_t total = cf.count;
@@ -1236,6 +1321,7 @@ static bool handle(request_t *r, uint32_t *available)
 		break;
 	case PI_REQ_TREE:
 	case PI_REQ_BYTES:
+	case PI_REQ_VALUE:
 		if (!g_peek && (r->frame == 0 || r->frame > cf.count)) {
 			if (g_pass1_done || r->frame == 0) {
 				send_error(r->req, "no such frame");
@@ -1245,6 +1331,8 @@ static bool handle(request_t *r, uint32_t *available)
 			}
 		} else if (r->type == PI_REQ_TREE) {
 			serve_tree(r);
+		} else if (r->type == PI_REQ_VALUE) {
+			serve_value(r);
 		} else {
 			serve_bytes(r);
 		}
@@ -1385,6 +1473,8 @@ packetide_serve_main(int argc, char *argv[])
 			g_index_only = true;
 		} else if (strcmp(argv[i], "--emit-from") == 0 && i + 1 < argc) {
 			if (!ws_strtou32(argv[++i], NULL, &g_emit_from) || g_emit_from == 0) g_emit_from = 1;
+		} else if (strcmp(argv[i], "--last-frame") == 0 && i + 1 < argc) {
+			if (!ws_strtou32(argv[++i], NULL, &g_last_frame)) g_last_frame = 0;
 		} else if (strcmp(argv[i], "-o") == 0 && i + 1 < argc) {
 			prefs_o = g_slist_append(prefs_o, argv[++i]);
 		} else if (pcap_path == NULL && argv[i][0] != '-') {
@@ -1407,6 +1497,8 @@ packetide_serve_main(int argc, char *argv[])
 	if (crash) ws_strtou32(crash, NULL, &g_test_crash_frame);
 	const char *visit = g_getenv("PACKETIDE_TEST_CRASH_VISIT");
 	if (visit) ws_strtou32(visit, NULL, &g_test_crash_visit);
+	const char *from = g_getenv("PACKETIDE_TEST_CRASH_FROM");
+	if (from) ws_strtou32(from, NULL, &g_test_crash_from);
 #endif
 
 	/* Keep the protocol stream clean: stdout becomes a private fd, fd 1 -> stderr. */
@@ -1542,7 +1634,8 @@ packetide_serve_main(int argc, char *argv[])
 		while (running && (r = g_async_queue_try_pop(g_requests)) != NULL) running = handle(r, &available);
 		if (!running) break;
 
-		const bool pass1_can_run = !g_peek && !g_pass1_done && cf.count < available;
+		const bool at_last = g_last_frame != 0 && cf.count >= g_last_frame && available != UINT32_MAX;
+		const bool pass1_can_run = !g_peek && !g_pass1_done && cf.count < available && !at_last;
 		if (g_job && (uint32_t)g_atomic_int_get(&g_cancel_req) == g_job->req) {
 			job_finish(g_job, true, NULL);
 			g_job = NULL;

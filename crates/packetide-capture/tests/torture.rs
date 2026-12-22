@@ -922,13 +922,24 @@ fn gate4_mock_dumpcap_ring_rotation_and_clean_isb_shutdown() {
     let _ = acl_ctrl.stop();
 }
 
+/// Leaves a test out where dumpcap can't be used; CI sets PACKETIDE_REQUIRE_DUMPCAP so that
+/// none is left out there unseen.
+#[cfg(unix)]
+fn skip(why: &str) {
+    assert!(
+        std::env::var_os("PACKETIDE_REQUIRE_DUMPCAP").is_none(),
+        "{why}"
+    );
+    eprintln!("skipped: {why}");
+}
+
 /// Gate 5: Real `/usr/bin/dumpcap -v` and `/usr/bin/dumpcap -D -M` invocation test.
 #[cfg(unix)]
 #[test]
 fn gate5_real_dumpcap_version_and_interfaces() {
     let dumpcap = Path::new("/usr/bin/dumpcap");
     if !dumpcap.exists() {
-        eprintln!("skipped: no dumpcap");
+        skip("no dumpcap");
         return;
     }
 

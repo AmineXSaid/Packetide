@@ -46,6 +46,38 @@ pub fn compression(capture: &Path) -> io::Result<Option<Compression>> {
     })
 }
 
+fn decoder<'a>(
+    kind: Compression,
+    input: impl io::BufRead + 'a,
+) -> Result<Box<dyn io::Read + 'a>, String> {
+    Ok(match kind {
+        Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(input)),
+        Compression::Zstd => {
+            Box::new(ruzstd::decoding::StreamingDecoder::new(input).map_err(|e| e.to_string())?)
+        }
+        Compression::Lz4 => Box::new(lz4_flex::frame::FrameDecoder::new(input)),
+    })
+}
+
+/// Whether what `capture` unpacks to begins like a pcap or pcapng file. Anything else is the
+/// worker's to read, which unpacks as it goes: no need to write it all out first.
+fn holds_a_capture(capture: &Path, kind: Compression) -> io::Result<bool> {
+    use crate::pcapng::{PCAP_MAGIC_NS_BE, PCAP_MAGIC_NS_LE, PCAP_MAGIC_US_BE, PCAP_MAGIC_US_LE};
+    use std::io::Read;
+    let input = io::BufReader::new(std::fs::File::open(capture)?);
+    let mut m = [0u8; 4];
+    let read = decoder(kind, input).is_ok_and(|mut d| d.read_exact(&mut m).is_ok());
+    Ok(read
+        && [
+            [0x0A, 0x0D, 0x0D, 0x0A],
+            PCAP_MAGIC_US_LE,
+            PCAP_MAGIC_US_BE,
+            PCAP_MAGIC_NS_LE,
+            PCAP_MAGIC_NS_BE,
+        ]
+        .contains(&m))
+}
+
 /// Streams `capture` through its decompressor into `out` (written aside, then renamed).
 /// Returns the decompressed length, and what went wrong if the data stopped making sense: the
 /// part before it is kept.
@@ -77,16 +109,12 @@ fn decompress(
         .store(file.metadata()?.len(), Ordering::Relaxed);
     progress.indexed_bytes.store(0, Ordering::Relaxed);
     let input = io::BufReader::with_capacity(1 << 20, Counted(file, progress));
-    let mut dec: Box<dyn Read> = match kind {
-        Compression::Gzip => Box::new(flate2::read::MultiGzDecoder::new(input)),
-        Compression::Zstd => match ruzstd::decoding::StreamingDecoder::new(input) {
-            Ok(d) => Box::new(d),
-            Err(e) => {
-                std::fs::File::create(out)?;
-                return Ok((0, Some(e.to_string())));
-            }
-        },
-        Compression::Lz4 => Box::new(lz4_flex::frame::FrameDecoder::new(input)),
+    let mut dec = match decoder(kind, input) {
+        Ok(d) => d,
+        Err(e) => {
+            std::fs::File::create(out)?;
+            return Ok((0, Some(e)));
+        }
     };
     let tmp = out.with_extension("tmp");
     let (n, bad) = {
@@ -427,8 +455,10 @@ fn reuse(
             .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
     };
     let damage = value("damage").map(str::to_string);
-    // Damaged, and indexed without a worker: with one the index follows libwiretap's.
-    if damage.is_some() && format != CaptureFormat::Unknown && have_worker {
+    let foreign = value("foreign").is_some();
+    // Indexed without a worker though it is damaged or unusual: with one the index follows
+    // libwiretap's.
+    if (damage.is_some() || foreign) && format != CaptureFormat::Unknown && have_worker {
         return None;
     }
     let name = value("folder")?;
@@ -462,6 +492,7 @@ fn reuse(
             format,
             blake3,
             damage,
+            foreign,
             elapsed: started.elapsed(),
         },
         reused: true,
@@ -496,9 +527,39 @@ pub fn open_or_scan_in(
         return Ok(o);
     }
 
+    index(capture, dir, &stamp, progress, worker, false)
+}
+
+/// Indexes `capture` again, through `worker` alone: the dissection found other packets in it
+/// than Pass 0 did (damage Pass 0 doesn't notice), and the list must be the dissection's.
+/// `InvalidData`: libwiretap refuses the file.
+pub fn reindex(
+    capture: &Path,
+    dir: &Path,
+    progress: &Pass0Progress,
+    worker: &Path,
+) -> io::Result<Opened> {
+    index(
+        capture,
+        dir,
+        &file_stamp(capture)?,
+        progress,
+        Some(worker),
+        true,
+    )
+}
+
+fn index(
+    capture: &Path,
+    dir: &Path,
+    stamp: &FileStamp,
+    progress: &Pass0Progress,
+    worker: Option<&Path>,
+    by_worker: bool,
+) -> io::Result<Opened> {
     std::fs::create_dir_all(dir)?;
     let (folder, hold) = new_index_folder(dir)?;
-    let r = scan(capture, dir, &folder, &stamp, progress, worker);
+    let r = scan(capture, dir, &folder, stamp, progress, worker, by_worker);
     match r {
         Ok(result) => {
             remove_stale_folders(dir, &folder);
@@ -524,17 +585,29 @@ fn scan(
     stamp: &FileStamp,
     progress: &Pass0Progress,
     worker: Option<&Path>,
+    by_worker: bool,
 ) -> io::Result<Pass0Result> {
     let is_cancel = |e: &io::Error| e.kind() == io::ErrorKind::Interrupted;
     let copy = folder.join(DECOMPRESSED);
-    let unpacked = match compression(capture)? {
-        Some(kind) => Some(decompress(capture, kind, &copy, progress)?),
-        None => None,
+    let packed = compression(capture)?;
+    // Nothing for Pass 0 to do: the worker reads the file, packed or not.
+    let by_worker = by_worker
+        || match packed {
+            Some(kind) if worker.is_some() => !holds_a_capture(capture, kind)?,
+            _ => false,
+        };
+    let unpacked = match packed {
+        Some(kind) if !by_worker => Some(decompress(capture, kind, &copy, progress)?),
+        _ => None,
     };
     let source = if unpacked.is_some() { &copy } else { capture };
     // The compressed data itself is damaged, or in a variant only libwiretap reads.
     let bad_copy = unpacked.as_ref().and_then(|(_, e)| e.clone());
     let own = match (&bad_copy, worker) {
+        _ if by_worker => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a format this app reads by itself",
+        )),
         (Some(why), Some(_)) => Err(io::Error::new(io::ErrorKind::InvalidData, why.clone())),
         _ => pass0::run(source, folder, progress).map(|mut r| {
             r.damage = r.damage.or(bad_copy.clone());
@@ -543,15 +616,21 @@ fn scan(
     };
     let result = match (own, worker) {
         (Ok(r), None) => r,
-        (Ok(r), Some(_)) if r.damage.is_none() => r,
+        (Ok(r), Some(_)) if r.damage.is_none() && !r.foreign => r,
         (Err(e), _) if is_cancel(&e) => return Err(e),
         // Another format, or damage: libwiretap decides which packets there are, as it does
         // for the dissection. It reads the original (compressed or not) itself.
         (own, Some(worker)) => {
             let at = folder.join("wiretap");
-            let hash = own.as_ref().ok().filter(|_| unpacked.is_none());
-            match crate::wiretap_index::run(worker, capture, &at, progress, hash.map(|r| r.blake3))
-            {
+            let hash = match &own {
+                Ok(r) if unpacked.is_none() => Some(r.blake3),
+                // The hash an earlier index of the same file recorded.
+                _ => std::fs::read_to_string(dir.join("pass0.meta"))
+                    .ok()
+                    .and_then(|m| parse_meta(&m, stamp))
+                    .map(|(_, _, h)| h),
+            };
+            match crate::wiretap_index::run(worker, capture, &at, progress, hash) {
                 Ok(mut r) => {
                     // The rows shown so far were Pass 0's: replace the files only now.
                     for (f, p) in [
@@ -598,8 +677,165 @@ fn scan(
         if let Some(d) = &result.damage {
             writeln!(f, "damage={}", d.replace(['\n', '\r'], " "))?;
         }
+        if result.foreign {
+            writeln!(f, "foreign=1")?;
+        }
         f.sync_all()?;
     }
     std::fs::rename(&tmp, dir.join("pass0.meta"))?;
     Ok(result)
+}
+
+/// Written to a capture's folder each time it is opened, so that [`prune`] knows which were
+/// used last.
+const USED: &str = "used";
+/// Folders used more recently than this are left alone: an open that is just beginning
+/// hasn't locked its files yet.
+const RECENT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Notes that the folder of a capture is being used.
+pub fn mark_used(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(USED), b"");
+}
+
+fn size_of_tree(dir: &Path) -> u64 {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => size_of_tree(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// How long ago `dir` was used last.
+fn idle(dir: &Path) -> std::time::Duration {
+    [dir.join(USED), dir.join("pass0.meta"), dir.to_path_buf()]
+        .iter()
+        .find_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .unwrap_or_default()
+}
+
+/// Locks every index and session folder in `dir`; None if one is in use.
+fn lock_all(dir: &Path) -> Option<Vec<std::fs::File>> {
+    let mut held = Vec::new();
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        if let Ok(f) = std::fs::File::open(e.path().join("lock")) {
+            f.try_lock().ok()?;
+            held.push(f);
+        }
+    }
+    Some(held)
+}
+
+/// Keeps the cache at `root` under `limit` bytes: removes the folders of the captures opened
+/// longest ago (what is in them is made again when the capture is opened), and what is left
+/// of live captures' dissections. The live captures themselves are never touched: they may be
+/// the only copy. Best effort; folders in use stay.
+pub fn prune(root: &Path, limit: u64) {
+    prune_older(root, limit, RECENT)
+}
+
+fn prune_older(root: &Path, limit: u64, recent: std::time::Duration) {
+    let folders = |d: &Path| -> Vec<PathBuf> {
+        let entries = std::fs::read_dir(d).into_iter().flatten().flatten();
+        entries
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .map(|e| e.path())
+            .collect()
+    };
+    // A live capture is opened again as any other file, with a folder of its own.
+    for dir in folders(&root.join("live")) {
+        if idle(&dir) < recent {
+            continue;
+        }
+        let Some(held) = lock_all(&dir) else { continue };
+        // Windows won't delete an open file.
+        #[cfg(windows)]
+        drop(held);
+        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("session_") {
+                let _ = std::fs::remove_dir_all(&p);
+            } else if ["frames.idx", "sections.idx", "session", USED].contains(&&*name) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+        // Goes only if it is empty: a capture that never got a file.
+        let _ = std::fs::remove_dir(&dir);
+        #[cfg(not(windows))]
+        drop(held);
+    }
+    let mut dirs: Vec<(std::time::Duration, u64, PathBuf)> = folders(root)
+        .into_iter()
+        .filter(|d| {
+            // Only folders named as index_dir_for names them.
+            let n = d.file_name().unwrap_or_default().to_string_lossy();
+            n.len() == 20 && n.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .map(|d| (idle(&d), size_of_tree(&d), d))
+        .collect();
+    let mut total: u64 = dirs.iter().map(|d| d.1).sum();
+    dirs.sort_by_key(|d| std::cmp::Reverse(d.0));
+    for (age, size, dir) in dirs {
+        if total <= limit || age < recent {
+            break;
+        }
+        let Some(held) = lock_all(&dir) else { continue };
+        #[cfg(windows)]
+        drop(held);
+        if std::fs::remove_dir_all(&dir).is_ok() {
+            total -= size;
+        }
+        #[cfg(not(windows))]
+        drop(held);
+    }
+}
+
+#[cfg(test)]
+mod prune_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn the_oldest_folders_go_and_captures_stay() {
+        let root = std::env::temp_dir().join(format!("pi-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = |c: char| root.join(c.to_string().repeat(20));
+        for c in ['a', 'b', 'c', 'd'] {
+            let i = dir(c).join("index_1");
+            std::fs::create_dir_all(&i).unwrap();
+            std::fs::write(i.join("lock"), b"").unwrap();
+            std::fs::write(i.join("frames.idx"), [0; 1000]).unwrap();
+            mark_used(&dir(c));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::create_dir_all(root.join("mine")).unwrap();
+        let live = root.join("live").join("1");
+        std::fs::create_dir_all(live.join("session_1")).unwrap();
+        std::fs::write(live.join("capture-1.pcapng"), b"x").unwrap();
+        std::fs::write(live.join("frames.idx"), b"x").unwrap();
+        std::fs::create_dir_all(root.join("live").join("2")).unwrap();
+
+        // Everything is recent: nothing goes.
+        prune(&root, 0);
+        assert!(dir('a').exists() && live.join("frames.idx").exists());
+
+        // b is open.
+        let hold = hold_folder(&dir('b').join("index_1")).unwrap().unwrap();
+        prune_older(&root, 2500, Duration::ZERO);
+        assert!(!dir('a').exists() && dir('b').exists());
+        assert!(!dir('c').exists() && dir('d').exists());
+        assert!(root.join("mine").exists());
+        assert!(live.join("capture-1.pcapng").exists());
+        assert!(!live.join("frames.idx").exists() && !live.join("session_1").exists());
+        assert!(!root.join("live").join("2").exists());
+        drop(hold);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

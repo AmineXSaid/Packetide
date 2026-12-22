@@ -89,7 +89,8 @@ if [ ! -f "$stamp" ] || [ "$(cat "$stamp")" != "$WS_SHA256" ]; then
 fi
 # Files changed by hand (outside the patch) mean the build wouldn't be the release + patch.
 patched_files() { sed -n 's|^+++ b/\([^[:space:]]*\).*|wireshark-'"$WS_VERSION"'/\1|p' "$patch_file"; }
-stray="$(tar -dJf "$tarball" -C "$work" 2>&1 | sed -n 's/^\([^:]*\): .*/\1/p' | sort -u |
+stray="$(tar -dJf "$tarball" -C "$work" 2>&1 | grep -vE ': (Uid|Gid|Mode) differs$' |
+	sed -n 's/^\([^:]*\): .*/\1/p' | sort -u |
 	grep -vxF -f <(patched_files) || true)"
 if [ -n "$stray" ]; then
 	echo "==> source tree has changes outside the patch ($(echo "$stray" | head -1) ...)"
@@ -151,7 +152,9 @@ if [ "$tshark" = 1 ]; then
 	mkdir -p "$vwork"
 	vstray=""
 	[ -f "$vstamp" ] && [ "$(cat "$vstamp")" = "$WS_SHA256" ] &&
-		vstray="$(tar -dJf "$tarball" -C "$vwork" 2>&1 | head -1)"
+		# Who extracted it and their umask don't matter.
+		vstray="$(tar -dJf "$tarball" -C "$vwork" 2>&1 |
+			grep -vE ': (Uid|Gid|Mode) differs$' | sed -n 1p || true)"
 	if [ ! -f "$vstamp" ] || [ "$(cat "$vstamp")" != "$WS_SHA256" ] || [ -n "$vstray" ]; then
 		echo "==> extracting the unpatched release for tshark"
 		rm -rf -- "$vsrc"

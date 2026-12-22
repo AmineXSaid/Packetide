@@ -71,11 +71,22 @@ jobs:
             libwayland-dev libfontconfig-dev libfreetype-dev libssl-dev \
             libglib2.0-dev libpcre2-dev libgcrypt20-dev libc-ares-dev libpcap-dev \
             libgnutls28-dev libxml2-dev liblz4-dev libzstd-dev libnghttp2-dev libbrotli-dev \
-            libspeexdsp-dev libnl-3-dev libnl-route-3-dev libicu-dev
+            libspeexdsp-dev libnl-3-dev libnl-route-3-dev libicu-dev wireshark-common
+          # The capture tests run a real dumpcap on the loopback interface, not as root.
+          sudo chmod 755 /usr/bin/dumpcap
+          sudo setcap cap_net_raw,cap_net_admin+eip /usr/bin/dumpcap
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+        env:
+          PACKETIDE_REQUIRE_DUMPCAP: 1
       - run: cargo xtask oracle
+      # A dissected 2 GB capture must open again in under 200 ms.
+      - run: |
+          cargo run --release -p packetide-core --example gen_capture -- "$RUNNER_TEMP/big.pcapng" 2048
+          PACKETIDE_BIG_CAPTURE="$RUNNER_TEMP/big.pcapng" cargo test --release -p packetide-engine \
+            --test reopen_big -- --ignored --nocapture
+          rm "$RUNNER_TEMP/big.pcapng"
       - if: always()
         uses: actions/upload-artifact@v7
         with:

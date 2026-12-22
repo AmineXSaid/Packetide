@@ -84,6 +84,57 @@ fn a_damaged_file_lists_what_the_dissection_has() {
 }
 
 #[test]
+fn a_filter_does_not_depend_on_the_one_before() {
+    let Some((worker, _)) = setup() else { return };
+    let dir = tmp("before");
+    // A time with 1.5 million microseconds: an expert item in the frame layer, which
+    // libwireshark builds only for filters on the frame's fields.
+    let mut b = pcap(3);
+    b[28..32].copy_from_slice(&1_500_000u32.to_le_bytes());
+    let cap = dir.join("a.pcap");
+    std::fs::write(&cap, b).unwrap();
+    let e = dissect(&worker, &cap, &dir.join("c"));
+    for before in ["eth", "frame.time_delta_displayed > 0", "tcp.port == 1"] {
+        run_filter(&e, before);
+        assert_eq!(run_filter(&e, "_ws.expert").0, [], "after `{before}`");
+        run_filter(&e, before);
+        let both = run_filter(&e, "_ws.expert || frame.number == 9").0;
+        assert_eq!(both, [0], "after `{before}`");
+    }
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn another_count_than_pass_0s_lists_the_dissections() {
+    let Some((worker, _)) = setup() else { return };
+    let dir = tmp("reindex");
+    // Stands for damage only libwiretap notices: an index of a longer file.
+    let cap = dir.join("a.pcap");
+    std::fs::write(&cap, pcap(5)).unwrap();
+    let at = dir.join("c");
+    let first = cache::open_or_scan_in(&cap, &at, &Pass0Progress::default(), None).unwrap();
+    let e = dissect(&worker, &cap, &at);
+    assert_eq!(e.file_packets(), Some(Ok(5)));
+    let p = Pass0Progress::default();
+    let again = cache::reindex(&cap, &at, &p, &worker).unwrap();
+    assert_eq!((again.result.frames, again.reused), (5, false));
+    assert_eq!(again.result.blake3, first.result.blake3);
+    assert_ne!(again.result.frames_idx_path, first.result.frames_idx_path);
+    drop((e, first, again));
+    // One that libwiretap refuses.
+    std::fs::write(&cap, [0; 64]).unwrap();
+    let e = dissect(&worker, &cap, &dir.join("d"));
+    assert_eq!(e.file_packets(), Some(Err(())));
+    let no = cache::reindex(&cap, &at, &p, &worker)
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(no.kind(), std::io::ErrorKind::InvalidData);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_interrupted_first_pass_goes_on_where_it_stopped() {
     let Some((worker, _)) = setup() else { return };
     let dir = tmp("resume");

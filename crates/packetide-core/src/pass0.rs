@@ -43,6 +43,8 @@ pub struct Pass0Result {
     pub blake3: [u8; 32],
     /// The file is damaged from here on: `frames` are the good ones before it.
     pub damage: Option<String>,
+    /// See [`CaptureTailer::is_foreign`].
+    pub foreign: bool,
     pub elapsed: Duration,
 }
 
@@ -295,6 +297,7 @@ pub(crate) fn run_with(
         sections: tailer.snapshot_sections(),
         blake3,
         damage,
+        foreign: tailer.is_foreign(),
         elapsed: started.elapsed(),
     })
 }

@@ -1,9 +1,11 @@
 //! Starting a worker process that can't outlive the app.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 pub struct WorkerProc {
     pub child: Child,
@@ -26,6 +28,20 @@ pub fn find_worker() -> Option<PathBuf> {
     };
     let p = exe.parent()?.join("worker").join(name);
     p.is_file().then_some(p)
+}
+
+/// How a worker that closed its output ended. It has normally exited by then, or is about
+/// to (a core dump can take a moment); one that hasn't is stopped rather than waited for.
+pub fn reap(child: &mut Child) -> io::Result<ExitStatus> {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(5) {
+        if let Some(s) = child.try_wait()? {
+            return Ok(s);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = child.kill();
+    child.wait()
 }
 
 /// True if the worker died of a crash (a fault or an abort), as opposed to exiting or
@@ -65,7 +81,7 @@ pub fn is_deliberate_exit(status: &std::process::ExitStatus) -> bool {
 
 pub fn spawn(
     worker: &Path,
-    args: &[String],
+    args: &[OsString],
     log: &Path,
 ) -> io::Result<(WorkerProc, BufReader<ChildStdout>)> {
     let mut cmd = Command::new(worker);

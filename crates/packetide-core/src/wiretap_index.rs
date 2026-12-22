@@ -137,8 +137,10 @@ pub fn run(
             let e = FrameIndexEntry::new(
                 offset,
                 global,
-                secs,
-                nsecs.min(999_999_999),
+                // libwiretap keeps a fraction over a second as it is in the file; an entry
+                // can't, and the moment is the same.
+                secs + i64::from(nsecs / 1_000_000_000),
+                nsecs % 1_000_000_000,
                 has_ts,
                 false,
                 cap,
@@ -226,6 +228,7 @@ pub fn run(
         sections,
         blake3,
         damage,
+        foreign: false,
         elapsed: started.elapsed(),
     })
 }

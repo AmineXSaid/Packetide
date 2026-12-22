@@ -7,6 +7,16 @@ use packetide_core::pcapng::CaptureTailer;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+/// Leaves a test out where dumpcap can't be used; CI sets PACKETIDE_REQUIRE_DUMPCAP so that
+/// none is left out there unseen.
+fn skip(why: &str) {
+    assert!(
+        std::env::var_os("PACKETIDE_REQUIRE_DUMPCAP").is_none(),
+        "{why}"
+    );
+    eprintln!("skipped: {why}");
+}
+
 fn dumpcap() -> Option<PathBuf> {
     let p = std::env::var_os("PACKETIDE_DUMPCAP")
         .map(PathBuf::from)
@@ -50,7 +60,7 @@ fn blocks(bytes: &[u8]) -> (Vec<u32>, usize) {
 #[test]
 fn real_dumpcap_stop_leaves_a_complete_file_with_isb() {
     let Some(exe) = dumpcap() else {
-        eprintln!("skipped: no dumpcap");
+        skip("no dumpcap");
         return;
     };
     let dir = std::env::temp_dir().join(format!("pi-real-dumpcap-{}", std::process::id()));
@@ -77,7 +87,7 @@ fn real_dumpcap_stop_leaves_a_complete_file_with_isb() {
     while std::fs::metadata(&out).map_or(true, |m| m.len() < 28) {
         if let Ok(Ok(SyncPipeMessage::ErrorMsg { primary, .. })) = ctrl.receiver().try_recv() {
             let _ = ctrl.stop();
-            eprintln!("skipped: dumpcap can't capture here: {primary}");
+            skip(&format!("dumpcap can't capture here: {primary}"));
             return;
         }
         assert!(

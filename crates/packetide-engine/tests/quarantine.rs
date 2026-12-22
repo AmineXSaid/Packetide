@@ -13,6 +13,7 @@ fn a_crashing_frame_is_quarantined_and_pass1_completes() {
     let cap = corpus.join("http-ooo.pcap");
     let dir = tmp("crash");
     let (worker2, cap2) = (worker.clone(), cap.clone());
+    let (worker3, cap3) = (worker.clone(), cap.clone());
     index(&cap, &dir);
     // SAFETY: set before any thread of this test binary spawns a process.
     unsafe { std::env::set_var("PACKETIDE_TEST_CRASH_FRAME", "5") };
@@ -80,4 +81,76 @@ fn a_crashing_frame_is_quarantined_and_pass1_completes() {
     unsafe { std::env::remove_var("PACKETIDE_TEST_CRASH_VISIT") };
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
+
+    // A crash while a finished file is dissected again after a reopen is remembered too.
+    let start = |w: &Waker| {
+        let c = EngineConfig::new(worker3.clone(), cap3.clone(), dir.clone());
+        Engine::start(c, w.callback()).unwrap()
+    };
+    index(&cap3, &dir);
+    let w = Waker::default();
+    let e = start(&w);
+    w.wait_until("pass 1", || e.session_done());
+    drop(e);
+    unsafe { std::env::set_var("PACKETIDE_TEST_CRASH_FRAME", "9") };
+    let e = start(&w);
+    assert_eq!(e.state(), Pass1State::Done);
+    w.wait_until("the rebuild", || e.session_done());
+    assert_eq!(e.quarantined(), [8]);
+    drop(e);
+    unsafe { std::env::remove_var("PACKETIDE_TEST_CRASH_FRAME") };
+    let e = start(&w);
+    assert_eq!(e.quarantined(), [8]);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // One crashing packet more than may be skipped: the analysis ends before it, and what
+    // comes earlier stays.
+    unsafe { std::env::set_var("PACKETIDE_TEST_CRASH_FROM", "41") };
+    let big = many_packets(&dir.join("many.pcap"), 100);
+    index(&big, &dir);
+    let start = |w: &Waker| {
+        let c = EngineConfig::new(worker3.clone(), big.clone(), dir.clone());
+        Engine::start(c, w.callback()).unwrap()
+    };
+    let e = start(&w);
+    let last = 40 + MAX_QUARANTINE;
+    w.wait_until("the end", || {
+        matches!(e.state(), Pass1State::Failed(_)) && e.session_done()
+    });
+    let Pass1State::Failed(why) = e.state() else {
+        unreachable!()
+    };
+    assert!(why.contains(&format!("packets from {}", last + 1)), "{why}");
+    let rows = all_rows(&e);
+    assert_eq!(rows.len(), last);
+    assert!(rows[..40].iter().all(|r| !r.5 && !r.2.is_empty()));
+    assert!(rows[40..].iter().all(|r| r.5));
+    assert_eq!(run_filter(&e, "frame.number < 11").0.len(), 10);
+    drop(e);
+    // So it is after a reopen, without crashing again.
+    let e = start(&w);
+    w.wait_until("the rebuild", || e.session_done());
+    assert_eq!(e.state(), Pass1State::Failed(why));
+    assert_eq!(e.rows(), last as u64);
+    unsafe { std::env::remove_var("PACKETIDE_TEST_CRASH_FROM") };
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pcap file of `n` small Ethernet packets.
+fn many_packets(path: &std::path::Path, n: u32) -> std::path::PathBuf {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut v = Vec::new();
+    for x in [0xa1b2c3d4u32, 0x0004_0002, 0, 0, 65535, 1] {
+        v.extend(x.to_le_bytes());
+    }
+    for i in 0..n {
+        for x in [i, 0, 60, 60] {
+            v.extend(x.to_le_bytes());
+        }
+        v.extend([0x11; 60]);
+    }
+    std::fs::write(path, v).unwrap();
+    path.to_path_buf()
 }

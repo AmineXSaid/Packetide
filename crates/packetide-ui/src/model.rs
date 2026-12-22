@@ -25,6 +25,8 @@ use packetide_core::pcapng::{
 use packetide_core::positional_io::PositionalReader;
 use packetide_core::reltime::RelTime;
 
+use packetide_engine::Pass1State;
+
 use crate::dissect::{self, Dissection};
 
 pub const BLOCK_ROWS: u64 = 4096;
@@ -249,6 +251,94 @@ fn start_dissection(
     wake();
 }
 
+/// What the index cache may take on disk. (Live captures' own files don't count and are never
+/// removed.)
+const CACHE_LIMIT: u64 = 10 << 30;
+
+/// Where an index just made or found is put to use.
+#[derive(Clone)]
+struct IndexSlots {
+    shared: Arc<Shared>,
+    damage: Arc<Mutex<Option<String>>>,
+    sections: Arc<Mutex<SectionsIndexSnapshot>>,
+    raw_bytes: Arc<AtomicBool>,
+    dissect: Arc<Mutex<Option<Arc<Dissection>>>>,
+}
+
+impl IndexSlots {
+    fn put(&self, o: Opened) {
+        let (result, progress) = (o.result, &self.shared.progress);
+        *self.damage.lock().unwrap() = result.damage;
+        let d: Option<Arc<Dissection>> = self.dissect.lock().unwrap().clone();
+        if let Some(d) = d {
+            d.engine.pass0_done();
+        }
+        // Before any row shows: decides where its bytes come from.
+        self.raw_bytes.store(
+            result.format != packetide_core::pcapng::CaptureFormat::Unknown,
+            Ordering::Release,
+        );
+        *self.sections.lock().unwrap() = result.sections;
+        // The worker may have indexed the file again: drop the handle and the blocks read so
+        // far, under the table's lock so that no old block lands afterwards.
+        let mut t = self.shared.table.lock().unwrap();
+        *progress.files.lock().unwrap() = Some(IndexFiles {
+            frames_idx: result.frames_idx_path,
+            source: result.capture_path,
+        });
+        *self.shared.index.lock().unwrap() = None;
+        *self.shared.hold.lock().unwrap() = Some(o.hold);
+        t.epoch += 1;
+        t.blocks.clear();
+        progress.frames.store(result.frames, Ordering::Release);
+    }
+
+    /// Waits for the dissection to have read the whole file, and compares: a damaged file can
+    /// have fewer packets for libwiretap than Pass 0 found, or none. Then the list is made
+    /// again from what libwiretap finds. Returns what became of the capture if it changed.
+    fn follow_the_dissection(&self, path: &Path, dir: &Path, worker: &Path) -> Option<OpenState> {
+        let progress = &self.shared.progress;
+        let found = loop {
+            if progress.cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let d = self.dissect.lock().unwrap().clone()?;
+            if let Some(n) = d.engine.file_packets() {
+                break n;
+            }
+            if matches!(d.state(), Pass1State::Failed(_)) && !d.is_busy() {
+                return None;
+            }
+            drop(d);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        if found == Ok(progress.frames.load(Ordering::Acquire)) {
+            return None;
+        }
+        let started = Instant::now();
+        match cache::reindex(path, dir, &Pass0Progress::default(), worker) {
+            Ok(o) => {
+                self.put(o);
+                Some(OpenState::Ready {
+                    reused: false,
+                    elapsed_ms: started.elapsed().as_millis(),
+                })
+            }
+            // libwiretap doesn't take it for a capture.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData && found.is_err() => {
+                let mut t = self.shared.table.lock().unwrap();
+                t.epoch += 1;
+                t.blocks.clear();
+                progress.frames.store(0, Ordering::Release);
+                drop(t);
+                Some(OpenState::Failed(e.to_string()))
+            }
+            // Better the list there is than none.
+            Err(_) => None,
+        }
+    }
+}
+
 impl Capture {
     /// Starts opening `path` in the background. `wake` is called (from any thread) whenever
     /// something the UI shows has changed: a block arrived or the open finished.
@@ -263,6 +353,7 @@ impl Capture {
         let file_len = std::fs::metadata(&path)?.len();
         let root = cache::default_cache_root();
         let dir = cache::index_dir_for(&root, &path)?;
+        cache::mark_used(&dir);
         let progress = Arc::new(Pass0Progress::default());
         progress.total_bytes.store(file_len, Ordering::Relaxed);
         let shared = Arc::new(Shared {
@@ -287,14 +378,17 @@ impl Capture {
         let raw_bytes = Arc::new(AtomicBool::new(true));
         let damage = Arc::new(Mutex::new(None));
         {
-            let raw_bytes = Arc::clone(&raw_bytes);
-            let (damage, dslot) = (Arc::clone(&damage), Arc::clone(&dissect_slot));
-            let (path, progress, state, sections, shared, wake, done_flag) = (
+            let slots = IndexSlots {
+                shared: Arc::clone(&shared),
+                damage: Arc::clone(&damage),
+                sections: Arc::clone(&sections),
+                raw_bytes: Arc::clone(&raw_bytes),
+                dissect: Arc::clone(&dissect_slot),
+            };
+            let (path, progress, state, wake, done_flag) = (
                 path.clone(),
                 Arc::clone(&progress),
                 Arc::clone(&state),
-                Arc::clone(&sections),
-                Arc::clone(&shared),
                 Arc::clone(&wake),
                 Arc::clone(&done_flag),
             );
@@ -305,32 +399,9 @@ impl Capture {
                     let worker = dissect::worker().ok();
                     let r = cache::open_or_scan_with(&path, &root, &progress, worker.as_deref());
                     let next = match r {
-                        Ok(Opened {
-                            result,
-                            reused,
-                            hold,
-                        }) => {
-                            *shared.hold.lock().unwrap() = Some(hold);
-                            *damage.lock().unwrap() = result.damage;
-                            let d: Option<Arc<Dissection>> = dslot.lock().unwrap().clone();
-                            if let Some(d) = d {
-                                d.engine.pass0_done();
-                            }
-                            // Before any row shows: decides where its bytes come from.
-                            raw_bytes.store(
-                                result.format != packetide_core::pcapng::CaptureFormat::Unknown,
-                                Ordering::Release,
-                            );
-                            *sections.lock().unwrap() = result.sections;
-                            // The worker may have indexed the file again (damage): drop the
-                            // handle and the blocks read so far, under the table's lock so that
-                            // no old block lands afterwards.
-                            let mut t = shared.table.lock().unwrap();
-                            *shared.index.lock().unwrap() = None;
-                            t.epoch += 1;
-                            t.blocks.clear();
-                            progress.frames.store(result.frames, Ordering::Release);
-                            drop(t);
+                        Ok(o) => {
+                            let reused = o.reused;
+                            slots.put(o);
                             OpenState::Ready {
                                 reused,
                                 elapsed_ms: started.elapsed().as_millis(),
@@ -342,9 +413,20 @@ impl Capture {
                         }
                         Err(e) => OpenState::Failed(e.to_string()),
                     };
+                    let ready = matches!(next, OpenState::Ready { .. });
                     *state.lock().unwrap() = next;
                     done_flag.store(true, Ordering::Release);
                     wake();
+                    if ready
+                        && let Some(w) = worker
+                        && let Some(next) = slots.follow_the_dissection(&path, &dir, &w)
+                    {
+                        *state.lock().unwrap() = next;
+                        wake();
+                    }
+                    // Holding nothing of the capture, which may be closed by now.
+                    drop(slots);
+                    cache::prune(&root, CACHE_LIMIT);
                 })?;
         }
 

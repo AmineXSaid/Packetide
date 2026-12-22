@@ -417,6 +417,23 @@ impl DetailTree {
         }));
     }
 
+    /// Copies the field's whole value: the worker's, as its label may be cut short.
+    fn copy_value(&mut self, item: &Item, cx: &mut Context<Self>) {
+        let short = label_value(&item.label).to_string();
+        let (Some(d), Some(sel)) = (self.dissect.clone(), self.selected.as_ref()) else {
+            return cx.write_to_clipboard(ClipboardItem::new_string(short));
+        };
+        let (frame, off, node) = (sel.frame, sel.peek, item.id);
+        cx.spawn(async move |_, cx| {
+            let v = cx
+                .background_spawn(async move { d.engine.value(frame, off, node, TREE_TIMEOUT) })
+                .await
+                .unwrap_or(short);
+            cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(v)));
+        })
+        .detach();
+    }
+
     pub fn set_all(&mut self, open: bool, cx: &mut Context<Self>) {
         self.toggled = None;
         self.expand_all = open;
@@ -652,6 +669,7 @@ impl DetailTree {
         };
         let picked = self.picked == Some(id);
         let (it_click, it_hover, it_menu) = (n.clone(), n.clone(), n.clone());
+        let tree = cx.weak_entity();
         let row = div()
             .id(("node", id))
             .relative()
@@ -748,9 +766,13 @@ impl DetailTree {
                         cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
                     })
                 };
-                let value = label_value(&it_menu.label).to_string();
+                let (tree, it) = (tree.clone(), it_menu.clone());
                 let m = m
-                    .item(copy("Copy full value", value))
+                    .item(
+                        PopupMenuItem::new("Copy full value").on_click(move |_, _, cx| {
+                            let _ = tree.update(cx, |t, cx| t.copy_value(&it, cx));
+                        }),
+                    )
                     .item(copy("Copy description", it_menu.label.clone()));
                 if it_menu.abbrev.is_empty() {
                     m

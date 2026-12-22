@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 7u
+#define PACKETIDE_IPC_VERSION 8u
 
 /* app -> worker */
 enum {
@@ -26,6 +26,8 @@ enum {
 	PI_REQ_CANCEL = 0x07,       /* u32 req */
 	PI_REQ_QUIT = 0x08,
 	PI_REQ_ROWS = 0x09,         /* u32 req, u32 first_frame, u32 count; after PASS1_DONE only */
+	PI_REQ_VALUE = 0x0A,        /* as PI_REQ_TREE, for one node: its whole value (a label is cut at
+	                               ITEM_LABEL_LENGTH) */
 };
 
 /* worker -> app */
@@ -47,6 +49,7 @@ enum {
 	PI_MSG_ROWS = 0x8B,         /* u32 req, u32 first_frame, u32 n, n x (u8 ok (0: not dissected, keep
 	                               the Pass 1 row; nothing follows); str src, str dst, str protocol,
 	                               str info, u8 has_color, u16 fg r,g,b, u16 bg r,g,b, u8 severity) */
+	PI_MSG_VALUE = 0x8C,        /* u32 req, str value */
 };
 
 /*

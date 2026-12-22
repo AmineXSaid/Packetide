@@ -29,9 +29,10 @@ pub use process::find_worker;
 
 use packetide_core::cols::{self, ColsReader, ColsWriter};
 use packetide_core::protos::{CHUNK_FRAMES, ProtosWriter};
-use packetide_ipc::{BREADCRUMB_MAGIC, Message, Request, Row};
+use packetide_ipc::{BREADCRUMB_MAGIC, IPC_VERSION, Message, Request, Row};
 use process::WorkerProc;
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -42,8 +43,11 @@ use std::time::Duration;
 /// instant reopen) are answered by the peek worker instead of waiting. About a second of
 /// Pass 1, which is about what starting the peek worker costs.
 pub const PEEK_DISTANCE: u64 = 65_536;
-/// Give up quarantining after this many worker crashes in one session.
+/// Packets of one file that may be skipped for crashing the worker. Each costs a replay from
+/// the start; at the next one the analysis ends before it.
 pub const MAX_QUARANTINE: usize = 32;
+/// Give up after this many restarts for other reasons in one session.
+const MAX_RESTARTS: usize = 32;
 const META: &str = "pass1.meta";
 /// In the cache folder: the number of the current `session_<n>/` folder (plan §4).
 const SESSION_FILE: &str = "session";
@@ -195,6 +199,13 @@ struct Shared {
     restarts: AtomicUsize,
     /// Pass 1 stopped on a read error (kept so the finished cache records it).
     pass1_error: Mutex<Option<String>>,
+    /// The worker stops after this frame (1-based count; 0: at the end of the file). Set when
+    /// the frame after it can't be got past.
+    last_frame: AtomicU32,
+    /// The worker couldn't open the capture.
+    refused: AtomicBool,
+    /// The cache record of a finished Pass 1: (frames, the capture's stamp).
+    saved: Mutex<Option<(u64, Option<String>)>>,
     /// The cache record has Pass 0's hash.
     hash_recorded: AtomicBool,
     /// The capture's stamp when this session started.
@@ -262,15 +273,12 @@ impl Engine {
         if !key_ok || lock.is_none() {
             // A fresh folder rather than deleting files a reader may still hold open
             // (Windows refuses that).
-            n = next_session(&root);
-            dir = session_dir(&root, n);
-            lock = Some(
-                lock_session(&dir)?
-                    .ok_or_else(|| io::Error::other("a new cache folder is already in use"))?,
-            );
+            let (n2, d, l) = new_session(&root)?;
+            (n, dir, lock) = (n2, d, Some(l));
             meta = None;
         }
-        set_current_session(&root, n)?;
+        // Best effort: without it the next open only starts over.
+        let _ = set_current_session(&root, n);
         remove_stale_sessions(&root);
         remove_worker_files(&dir);
         let complete = !cfg.live
@@ -312,6 +320,9 @@ impl Engine {
             epoch: AtomicU64::new(0),
             restarts: AtomicUsize::new(0),
             pass1_error: Mutex::new(None),
+            last_frame: AtomicU32::new(meta.as_ref().map_or(0, |m| m.last_frame)),
+            saved: Mutex::new(None),
+            refused: AtomicBool::new(false),
             hash_recorded: AtomicBool::new(false),
             stamp,
             sdir: Mutex::new(dir.clone()),
@@ -345,6 +356,7 @@ impl Engine {
                 None => Pass1State::Done,
             };
             *s.pass1_error.lock().unwrap() = m.error.clone();
+            *s.saved.lock().unwrap() = Some((m.frames, m.stamp.clone()));
             m.frames + 1
         } else {
             if let Some(m) = &meta {
@@ -520,6 +532,37 @@ impl Engine {
         }
     }
 
+    /// The whole value of the field `node` of `frame`'s open tree (its label is cut at 240
+    /// characters).
+    pub fn value(
+        &self,
+        frame: u64,
+        at: Option<u64>,
+        node: u32,
+        timeout: Duration,
+    ) -> io::Result<String> {
+        let peek = match *self.s.tree_src.lock().unwrap() {
+            Some((f, peek)) if f == frame => peek,
+            _ => return Err(io::Error::other("the packet's tree isn't open")),
+        };
+        let file_off = self.peek_offset(peek, at)?;
+        let abbrev = match &*self.s.tree_names.lock().unwrap() {
+            (f, names) if *f == frame => names.get(&node).cloned().unwrap_or_default(),
+            _ => String::new(),
+        };
+        let m = self.s.call(peek, timeout, |req| Request::Value {
+            req,
+            frame: frame as u32 + 1,
+            file_off,
+            node,
+            abbrev,
+        })?;
+        match m {
+            Message::Value { value, .. } => Ok(value),
+            other => Err(self.request_error(other, peek)),
+        }
+    }
+
     /// The offset to send with a request, or `WouldBlock` if the peek worker would need one.
     fn peek_offset(&self, peek: bool, at: Option<u64>) -> io::Result<u64> {
         if peek && at.is_none() {
@@ -598,6 +641,20 @@ impl Engine {
     /// answer.
     pub fn session_done(&self) -> bool {
         self.s.session_done.load(Ordering::Acquire)
+    }
+
+    /// How many packets libwiretap finds in the capture, once the worker has read all of it:
+    /// `Some(Ok(n))`, or `Some(Err(()))` if it refuses the file. None while that isn't known.
+    /// The packet index must agree, or rows and packets don't belong together.
+    pub fn file_packets(&self) -> Option<Result<u64, ()>> {
+        if self.s.refused.load(Ordering::Acquire) {
+            return Some(Err(()));
+        }
+        // Read before the session counter: it is set after it.
+        if !self.session_done() || self.s.last_frame.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        Some(Ok(self.s.session.load(Ordering::Acquire)))
     }
 
     pub fn check_filter(&self, expr: &str, timeout: Duration) -> io::Result<FilterCheck> {
@@ -779,33 +836,36 @@ impl Shared {
         self.own_file("worker.crumb")
     }
 
-    fn worker_args(&self, peek: bool, emit_from: u64) -> Vec<String> {
-        let mut a = vec![
-            "--serve".to_string(),
-            self.cfg.capture.to_string_lossy().into_owned(),
-        ];
+    fn worker_args(&self, peek: bool, emit_from: u64) -> Vec<OsString> {
+        // Paths as they are: on Linux a file name need not be UTF-8.
+        let mut a: Vec<OsString> = vec!["--serve".into(), self.cfg.capture.clone().into()];
         if peek {
             a.push("--peek".into());
         } else {
             a.push("--breadcrumb".into());
-            a.push(self.breadcrumb_path().to_string_lossy().into_owned());
+            a.push(self.breadcrumb_path().into());
             a.push("--emit-from".into());
-            a.push(emit_from.to_string());
+            a.push(emit_from.to_string().into());
             if self.cfg.live {
                 a.push("--live".into());
             }
+            let last = self.last_frame.load(Ordering::Acquire);
+            if last != 0 {
+                a.push("--last-frame".into());
+                a.push(last.to_string().into());
+            }
             for f in self.quarantined.lock().unwrap().iter() {
                 a.push("--skip".into());
-                a.push(f.to_string());
+                a.push(f.to_string().into());
             }
             for f in self.visited_quarantined.lock().unwrap().iter() {
                 a.push("--skip-visited".into());
-                a.push(f.to_string());
+                a.push(f.to_string().into());
             }
         }
         for p in &self.cfg.prefs {
             a.push("-o".into());
-            a.push(p.clone());
+            a.push(p.into());
         }
         a
     }
@@ -1027,6 +1087,13 @@ impl Shared {
         let names = self.protos.lock().unwrap().clone();
         let mut g = self.writers.lock().unwrap();
         let Some(w) = g.as_mut() else { return Ok(()) };
+        let want = w.cols.rows() + 1;
+        if first as u64 != want {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("rows from packet {first} came where packet {want} belongs"),
+            ));
+        }
         for r in rows {
             w.protos.push(
                 r.protos
@@ -1056,14 +1123,16 @@ impl Shared {
     fn on_pass1_done(&self, frames: u32) -> io::Result<()> {
         self.session.store(frames as u64, Ordering::Release);
         self.session_done.store(true, Ordering::Release);
-        let was_writing = self.writers.lock().unwrap().is_some();
-        if let Some(w) = self.writers.lock().unwrap().as_mut() {
+        let mut g = self.writers.lock().unwrap();
+        let was_writing = g.is_some();
+        if let Some(w) = g.as_mut() {
             w.cols.finish()?;
             w.protos.finish()?;
             self.rows.store(w.cols.rows(), Ordering::Release);
+            self.tail.lock().unwrap().clear();
+            *g = None;
         }
-        self.tail.lock().unwrap().clear();
-        *self.writers.lock().unwrap() = None;
+        drop(g);
         let error = self.pass1_error.lock().unwrap().clone();
         if was_writing {
             // Stamp the cache with the file as it is now (a live file has grown), but
@@ -1074,21 +1143,39 @@ impl Shared {
                 && now.is_some()
                 && (!self.cfg.live || self.advance.load(Ordering::Relaxed) == u32::MAX)
             {
-                self.write_meta(frames as u64, true, now)?;
+                self.write_meta(frames as u64, true, now.clone())?;
+                *self.saved.lock().unwrap() = Some((frames as u64, now));
             }
         }
         *self.state.lock().unwrap() = match error {
             Some(e) => Pass1State::Failed(e),
             None => Pass1State::Done,
         };
-        // The peek worker's job is over once the session has caught up.
+        self.stop_peek();
+        Ok(())
+    }
+
+    /// The peek worker's job is over once the session has caught up.
+    fn stop_peek(&self) {
         let p = self.peek.lock().unwrap().proc.take();
         if let Some(mut p) = p {
             let _ = Request::Quit.write_to(&mut p.stdin);
             let _ = p.child.kill();
             let _ = p.child.wait();
         }
-        Ok(())
+    }
+
+    /// The sidecars couldn't be written (a full disk). Nothing more goes into them, so the
+    /// rows shown stay the right ones; packets after them have no columns, and the analysis
+    /// ends as failed.
+    fn stop_writing(&self, e: &io::Error) {
+        *self.writers.lock().unwrap() = None;
+        let why = format!("writing the dissection cache failed: {e}");
+        *self.pass1_error.lock().unwrap() = Some(why.clone());
+        self.set_failed(&why);
+        if self.session_done.load(Ordering::Acquire) {
+            self.stop_peek();
+        }
     }
 
     /// Adds Pass 0's hash to a cache record written before Pass 0 finished.
@@ -1140,6 +1227,7 @@ impl Shared {
             quarantined: self.quarantined.lock().unwrap().clone(),
             visited_quarantined: self.visited_quarantined.lock().unwrap().clone(),
             blake3: pass0_blake3(&self.cfg),
+            last_frame: self.last_frame.load(Ordering::Acquire),
         }
     }
 
@@ -1153,9 +1241,26 @@ impl Shared {
             }
             let m = match Message::read_from(&mut out) {
                 Ok(Some(m)) => m,
+                // Not a broken pipe but bytes that make no sense: asking the same worker
+                // again would only repeat them.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                    self.give_up(&format!(
+                        "the dissection worker's answer can't be read: {e}"
+                    ));
+                    self.wake();
+                    return;
+                }
                 Ok(None) | Err(_) => break,
             };
             let res = match m {
+                Message::Hello { ipc_version, .. } if ipc_version != IPC_VERSION => {
+                    self.give_up(&format!(
+                        "the dissection worker is from another version of Packetide (it speaks \
+                         version {ipc_version}, this app {IPC_VERSION}); install both together"
+                    ));
+                    self.wake();
+                    return;
+                }
                 Message::Hello {
                     protos,
                     abi,
@@ -1180,9 +1285,7 @@ impl Shared {
                         if self.writers.lock().unwrap().is_some() {
                             // Record the key now, so an interrupted Pass 1 can resume.
                             if let Err(e) = self.write_meta(0, false, self.stamp.clone()) {
-                                self.set_failed(&format!(
-                                    "writing the dissection cache failed: {e}"
-                                ));
+                                self.stop_writing(&e);
                             }
                         }
                     }
@@ -1205,13 +1308,14 @@ impl Shared {
                 | Message::FilterMatches { req, .. }
                 | Message::FilterDone { req, .. }
                 | Message::Rows { req, .. }
+                | Message::Value { req, .. }
                 | Message::Error { req, .. } => {
                     self.route(req, m);
                     Ok(())
                 }
             };
             if let Err(e) = res {
-                self.set_failed(&format!("writing the dissection cache failed: {e}"));
+                self.stop_writing(&e);
             }
             self.wake();
         }
@@ -1252,11 +1356,8 @@ impl Shared {
         *self.writers.lock().unwrap() = None;
         let root = &self.cfg.cache_dir;
         let old = self.sdir();
-        let n = next_session(root);
-        let dir = session_dir(root, n);
-        let lock = lock_session(&dir)?
-            .ok_or_else(|| io::Error::other("a new cache folder is already in use"))?;
-        set_current_session(root, n)?;
+        let (n, dir, lock) = new_session(root)?;
+        let _ = set_current_session(root, n);
         *self.sdir.lock().unwrap() = dir;
         *held = Some(lock);
         drop(held);
@@ -1264,6 +1365,8 @@ impl Shared {
         self.quarantined.lock().unwrap().clear();
         self.visited_quarantined.lock().unwrap().clear();
         *self.pass1_error.lock().unwrap() = None;
+        *self.saved.lock().unwrap() = None;
+        self.last_frame.store(0, Ordering::Release);
         self.session.store(0, Ordering::Release);
         self.session_done.store(false, Ordering::Release);
         *self.state.lock().unwrap() = Pass1State::Running;
@@ -1280,19 +1383,33 @@ impl Shared {
         *self.state.lock().unwrap() = Pass1State::Failed(why.to_string());
     }
 
+    /// The main worker is of no use: stops it, and fails what waits for it.
+    fn give_up(&self, why: &str) {
+        self.session.store(0, Ordering::Release);
+        self.session_done.store(false, Ordering::Release);
+        let p = self.main.lock().unwrap().take();
+        if let Some(mut p) = p {
+            let _ = p.child.kill();
+            let _ = p.child.wait();
+        }
+        self.fail_pending(why);
+        self.set_failed(why);
+    }
+
     /// The main worker exited unexpectedly.
     /// * It stopped on purpose (bad option, unreadable file): report why; no restart.
     /// * It crashed dissecting a frame in Pass 1: skip that frame from now on and replay.
     /// * It crashed dissecting a frame for a tree or a filter: Pass 1 keeps the frame,
     ///   trees and filters skip it.
-    /// * It crashed reading Pass 1's next frame: the rest of the file can't be read.
+    /// * It crashed reading Pass 1's next frame, or on one frame too many: the analysis ends
+    ///   before that frame, and the packets up to it stay usable.
     /// * Anything else (killed from outside, a crash between frames): restart.
     fn on_crash(self: &Arc<Self>) {
         // First: whoever gets an error below must not think the session is still complete.
         self.session.store(0, Ordering::Release);
         self.session_done.store(false, Ordering::Release);
         let p = self.main.lock().unwrap().take();
-        let status = p.map(|mut p| p.child.wait());
+        let status = p.map(|mut p| process::reap(&mut p.child));
         let (phase, frame) = read_breadcrumb(&self.breadcrumb_path());
         let crashed = matches!(&status, Some(Ok(s)) if process::is_crash(s));
         let stopped = || match &status {
@@ -1305,50 +1422,67 @@ impl Shared {
         };
 
         if phase == 5 || matches!(&status, Some(Ok(s)) if process::is_deliberate_exit(s)) {
-            let why = self
-                .pass1_error
-                .lock()
-                .unwrap()
-                .clone()
+            let error = self.pass1_error.lock().unwrap().clone();
+            // Its one message before the end was why: it couldn't open the file.
+            if error.is_some() && self.rows.load(Ordering::Acquire) == 0 {
+                self.refused.store(true, Ordering::Release);
+            }
+            let why = error
                 .or_else(|| last_log_line(&self.own_file("worker.log")))
                 .unwrap_or_else(stopped);
             return fail(why);
         }
-        let restarts = self.restarts.fetch_add(1, Ordering::AcqRel) + 1;
-        if restarts > MAX_QUARANTINE {
+        let too_many = self.quarantined.lock().unwrap().len() >= MAX_QUARANTINE;
+        let in_pass1 = crashed && phase == 1 && frame != 0 && !too_many;
+        let in_request = crashed && (phase == 2 || phase == 3) && frame != 0;
+        // The frame can't be skipped: end the file before it.
+        let end_here = crashed
+            && frame > 1
+            && match phase {
+                1 => too_many,
+                4 => {
+                    self.writers.lock().unwrap().is_some()
+                        && frame as u64 > self.rows.load(Ordering::Acquire)
+                }
+                _ => false,
+            };
+        if !in_pass1 && self.restarts.fetch_add(1, Ordering::AcqRel) >= MAX_RESTARTS {
             return fail(format!(
                 "{}; it stopped too often to restart again",
                 stopped()
             ));
         }
-        let pass1_running = self.writers.lock().unwrap().is_some();
-        if crashed
-            && phase == 4
-            && pass1_running
-            && frame as u64 > self.rows.load(Ordering::Acquire)
-        {
-            return fail(format!(
-                "the dissection engine crashed reading frame {frame}; the rest of the file can't be read"
-            ));
-        }
-        let in_pass1 = crashed && phase == 1 && frame != 0;
-        let in_request = crashed && (phase == 2 || phase == 3) && frame != 0;
-        let why = if in_pass1 {
+        let why = if end_here {
+            self.last_frame.store(frame - 1, Ordering::Release);
+            let why = if phase == 4 {
+                format!(
+                    "the dissection engine crashed reading packet {frame}; the packets from there on can't be read"
+                )
+            } else {
+                format!(
+                    "more than {MAX_QUARANTINE} packets crashed the dissection engine; packets from {frame} on aren't analyzed"
+                )
+            };
+            // The Pass1Done to come records it with the cache.
+            *self.pass1_error.lock().unwrap() = Some(why.clone());
+            why
+        } else if in_pass1 {
             self.quarantined.lock().unwrap().push(frame);
             format!("the dissection engine crashed on frame {frame}; that frame is now skipped")
         } else if in_request {
             self.visited_quarantined.lock().unwrap().push(frame);
-            if !pass1_running && !self.cfg.live {
-                // Pass 1 is finished and saved: record the frame with it.
-                let rows = self.rows.load(Ordering::Acquire);
-                let _ = self.write_meta(rows, true, self.stamp.clone());
-            }
             format!(
                 "the dissection engine crashed showing frame {frame}; trees and filters now skip it"
             )
         } else {
             format!("{}; restarting it", stopped())
         };
+        // Pass 1 is finished and saved: record the skipped frame with it, or the next open
+        // would crash on it again. (While Pass 1 runs, the next Hello records it.)
+        let saved = self.saved.lock().unwrap().clone();
+        if let Some((frames, stamp)) = saved {
+            let _ = self.write_meta(frames, true, stamp);
+        }
         self.fail_pending(&why);
 
         // A Pass 1 crash on a frame: cut the sidecars back to a sealed protocol chunk and
@@ -1374,9 +1508,7 @@ impl Shared {
                         }
                         Err(e) => {
                             drop(g);
-                            self.set_failed(&format!(
-                                "recovering the dissection cache failed: {e}"
-                            ));
+                            self.stop_writing(&e);
                             return;
                         }
                     }
@@ -1395,6 +1527,7 @@ impl Shared {
             match m {
                 Message::Tree { req, .. }
                 | Message::Bytes { req, .. }
+                | Message::Value { req, .. }
                 | Message::Error { req, .. } => {
                     self.peek.lock().unwrap().reqs.retain(|&r| r != req);
                     self.route(req, m)
@@ -1479,9 +1612,17 @@ fn current_session(root: &Path) -> u64 {
 
 /// Records session `n` as current: written aside, then renamed over the old record.
 fn set_current_session(root: &Path, n: u64) -> io::Result<()> {
-    let tmp = root.join(format!("{SESSION_FILE}.tmp"));
+    // A name of our own: another window may be recording its session right now.
+    static N: AtomicU32 = AtomicU32::new(0);
+    let tmp = root.join(format!(
+        "{SESSION_FILE}.{}-{}.tmp",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&tmp, n.to_string())?;
-    std::fs::rename(&tmp, root.join(SESSION_FILE))
+    std::fs::rename(&tmp, root.join(SESSION_FILE)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 /// Creates `dir` if need be and locks it for this engine; None if another engine holds it.
@@ -1498,6 +1639,23 @@ fn lock_session(dir: &Path) -> io::Result<Option<std::fs::File>> {
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
+}
+
+/// A session folder of our own. Another window opening the same file may take the number we
+/// picked, or tidy the folder away before it is locked: then the next one.
+fn new_session(root: &Path) -> io::Result<(u64, PathBuf, std::fs::File)> {
+    for _ in 0..100 {
+        let n = next_session(root);
+        let dir = session_dir(root, n);
+        match lock_session(&dir) {
+            // Still the file in the folder, not one that was removed under us.
+            Ok(Some(l)) if dir.join("lock").exists() => return Ok((n, dir, l)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("no cache folder is free"))
 }
 
 /// A session number no folder uses yet.
@@ -1535,9 +1693,13 @@ fn remove_stale_sessions(root: &Path) {
         if name.starts_with("session_")
             && let Ok(Some(lock)) = lock_session(&e.path())
         {
-            // Unlocked before removal: Windows won't delete an open file.
+            // Windows won't delete an open file. Elsewhere the lock is held until the folder
+            // is gone, so that a window about to use it sees that it is taken.
+            #[cfg(windows)]
             drop(lock);
             let _ = std::fs::remove_dir_all(e.path());
+            #[cfg(not(windows))]
+            drop(lock);
         }
     }
 }
@@ -1701,6 +1863,8 @@ struct Meta {
     visited_quarantined: Vec<u32>,
     /// The capture's BLAKE3 from Pass 0, when Pass 0 had finished.
     blake3: Option<String>,
+    /// See [`Shared::last_frame`].
+    last_frame: u32,
 }
 
 impl Meta {
@@ -1718,6 +1882,7 @@ impl Meta {
             quarantined: Vec::new(),
             visited_quarantined: Vec::new(),
             blake3: None,
+            last_frame: 0,
         };
         for line in text.lines() {
             let (k, v) = line.split_once('=')?;
@@ -1744,6 +1909,7 @@ impl Meta {
                 }
                 "quarantined" => m.quarantined = parse_frames(v),
                 "visited_quarantined" => m.visited_quarantined = parse_frames(v),
+                "last_frame" => m.last_frame = v.parse().ok()?,
                 "blake3" => m.blake3 = Some(v.to_string()),
                 _ => {}
             }
@@ -1764,6 +1930,9 @@ impl Meta {
             list(&self.quarantined),
             list(&self.visited_quarantined),
         );
+        if self.last_frame != 0 {
+            let _ = writeln!(text, "last_frame={}", self.last_frame);
+        }
         if let Some(b) = &self.blake3 {
             let _ = writeln!(text, "blake3={b}");
         }
