@@ -10,28 +10,41 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use packetide_core::cols::ColBlock;
-use packetide_engine::{Engine, EngineConfig, Pass1State, RowColor};
+use packetide_engine::{Engine, EngineConfig, FinalRow, Pass1State};
 
 use crate::model::BLOCK_ROWS;
 
 /// 64 blocks x 4096 rows of column text: a few tens of MiB at most.
 const MAX_BLOCKS: usize = 64;
 
-/// Rows whose final colors are asked for together: small, so that a filtered list, which
+/// Rows asked for together once the whole file is known: few, so that a filtered list, which
 /// shows a few rows here and there, costs little and a selected packet never waits long.
-const COLOR_ROWS: u64 = 64;
-/// Chunks of final colors kept (256k rows, ~4 MiB).
-const MAX_COLOR_CHUNKS: usize = 4096;
+const FINAL_ROWS: u64 = 64;
+/// Chunks of final rows kept (64k rows, about 10 MiB).
+const MAX_FINAL_CHUNKS: usize = 1024;
 /// Chunks waiting at most; after a fast scroll only the newest matter.
-const MAX_COLOR_QUEUE: usize = 256;
+const MAX_FINAL_QUEUE: usize = 256;
 
-/// Final row colors, by chunk of [`COLOR_ROWS`] frames.
+/// A chunk of [`FINAL_ROWS`] rows; None: keep Pass 1's row.
+pub type FinalChunk = Arc<Vec<Option<FinalRow>>>;
+
 #[derive(Default)]
-struct ColorTable {
-    /// None: asking failed; Pass 1's colors stay.
-    chunks: HashMap<u64, Option<Arc<Vec<RowColor>>>>,
+struct FinalTable {
+    chunks: HashMap<u64, FinalChunk>,
     pending: HashSet<u64>,
     epoch: u64,
+}
+
+/// A row's text and colors with the whole file known.
+pub struct Final {
+    chunk: FinalChunk,
+    at: usize,
+}
+
+impl Final {
+    pub fn row(&self) -> Option<&FinalRow> {
+        self.chunk.get(self.at)?.as_ref()
+    }
 }
 
 #[derive(Default)]
@@ -48,8 +61,8 @@ pub struct Dissection {
     pub engine: Engine,
     table: Arc<Mutex<ColTable>>,
     tx: mpsc::Sender<u64>,
-    colors: Arc<Mutex<ColorTable>>,
-    color_tx: mpsc::Sender<u64>,
+    finals: Mutex<FinalTable>,
+    final_tx: mpsc::Sender<u64>,
 }
 
 /// Where the worker is, or why there isn't one.
@@ -78,19 +91,19 @@ impl Dissection {
         let engine = Engine::start(cfg, move || w())?;
         let table = Arc::new(Mutex::new(ColTable::default()));
         let (tx, rx) = mpsc::channel::<u64>();
-        let (color_tx, color_rx) = mpsc::channel::<u64>();
+        let (final_tx, final_rx) = mpsc::channel::<u64>();
         let me = Arc::new(Self {
             engine,
             table,
             tx,
-            colors: Arc::default(),
-            color_tx,
+            finals: Mutex::default(),
+            final_tx,
         });
         let weak = Arc::downgrade(&me);
-        let color_wake = Arc::clone(&wake);
+        let final_wake = Arc::clone(&wake);
         std::thread::Builder::new()
-            .name("row-colors".into())
-            .spawn(move || color_loop(weak, color_rx, color_wake))?;
+            .name("final-rows".into())
+            .spawn(move || final_loop(weak, final_rx, final_wake))?;
         let weak = Arc::downgrade(&me);
         std::thread::Builder::new()
             .name("col-blocks".into())
@@ -189,35 +202,34 @@ impl Dissection {
         have
     }
 
-    /// `frame`'s final coloring, if known; otherwise asks for it once the worker has read
-    /// the whole file. Until then the row keeps Pass 1's.
-    pub fn color(&self, frame: u64) -> Option<RowColor> {
+    /// `frame`'s row with the whole file known, if loaded; otherwise asks for it once the
+    /// worker has read the whole file. Until then the list shows Pass 1's row.
+    pub fn final_row(&self, frame: u64) -> Option<Final> {
         if !self.engine.session_done() {
             return None;
         }
-        let chunk = frame / COLOR_ROWS;
-        let mut t = self.colors.lock().unwrap();
+        let chunk = frame / FINAL_ROWS;
+        let mut t = self.finals.lock().unwrap();
         let epoch = self.engine.epoch();
         if t.epoch != epoch {
             t.chunks.clear();
             t.epoch = epoch;
         }
-        match t.chunks.get(&chunk) {
-            Some(c) => c
-                .as_ref()
-                .and_then(|c| c.get((frame % COLOR_ROWS) as usize).copied()),
-            None => {
-                if t.pending.insert(chunk) {
-                    let _ = self.color_tx.send(chunk);
-                }
-                None
-            }
+        if let Some(c) = t.chunks.get(&chunk) {
+            return Some(Final {
+                chunk: Arc::clone(c),
+                at: (frame % FINAL_ROWS) as usize,
+            });
         }
+        if t.pending.insert(chunk) {
+            let _ = self.final_tx.send(chunk);
+        }
+        None
     }
 }
 
-/// Fetches the chunks [`Dissection::color`] asked for, newest first.
-fn color_loop(weak: Weak<Dissection>, rx: mpsc::Receiver<u64>, wake: Arc<dyn Fn() + Send + Sync>) {
+/// Fetches the chunks [`Dissection::final_row`] asked for, newest first.
+fn final_loop(weak: Weak<Dissection>, rx: mpsc::Receiver<u64>, wake: Arc<dyn Fn() + Send + Sync>) {
     let mut queue: Vec<u64> = Vec::new();
     loop {
         if queue.is_empty() {
@@ -228,42 +240,41 @@ fn color_loop(weak: Weak<Dissection>, rx: mpsc::Receiver<u64>, wake: Arc<dyn Fn(
         }
         queue.extend(rx.try_iter());
         let Some(d) = weak.upgrade() else { return };
-        if queue.len() > MAX_COLOR_QUEUE {
+        if queue.len() > MAX_FINAL_QUEUE {
             // Scrolled past: asked for again if they come back into view.
-            let old = queue.len() - MAX_COLOR_QUEUE;
-            let mut t = d.colors.lock().unwrap();
+            let old = queue.len() - MAX_FINAL_QUEUE;
+            let mut t = d.finals.lock().unwrap();
             for c in queue.drain(..old) {
                 t.pending.remove(&c);
             }
         }
         let Some(chunk) = queue.pop() else { continue };
         let epoch = d.engine.epoch();
-        let r = d.engine.colors(
-            chunk * COLOR_ROWS,
-            COLOR_ROWS as u32,
+        let r = d.engine.final_rows(
+            chunk * FINAL_ROWS,
+            FINAL_ROWS as u32,
             Duration::from_secs(30),
         );
-        let mut t = d.colors.lock().unwrap();
+        let failed = r.is_err();
+        let mut t = d.finals.lock().unwrap();
         t.pending.remove(&chunk);
-        let got = match r {
-            Ok(Some(c)) => Some(Arc::new(c)),
-            // The worker restarted: ask again once it has caught up.
-            Ok(None) => continue,
-            Err(_) if !d.engine.session_done() => continue,
-            Err(_) => None,
-        };
-        if d.engine.epoch() != epoch || t.epoch != epoch {
-            // The cache was rebuilt meanwhile: a repaint asks again.
-            drop(t);
-            wake();
-            continue;
+        if let Ok(Some(rows)) = r
+            && d.engine.epoch() == epoch
+            && t.epoch == epoch
+        {
+            t.chunks.insert(chunk, Arc::new(rows));
+            if t.chunks.len() > MAX_FINAL_CHUNKS {
+                let far = *t.chunks.keys().max_by_key(|k| k.abs_diff(chunk)).unwrap();
+                t.chunks.remove(&far);
+            }
         }
-        t.chunks.insert(chunk, got);
-        if t.chunks.len() > MAX_COLOR_CHUNKS {
-            let far = *t.chunks.keys().max_by_key(|k| k.abs_diff(chunk)).unwrap();
-            t.chunks.remove(&far);
-        }
+        // Otherwise (the worker stopped, the cache was rebuilt) nothing is kept: a repaint
+        // asks again, once the worker has caught up.
         drop(t);
+        drop(d);
+        if failed {
+            std::thread::sleep(Duration::from_millis(200));
+        }
         wake();
     }
 }

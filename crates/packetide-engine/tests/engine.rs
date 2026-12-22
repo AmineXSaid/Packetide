@@ -143,33 +143,75 @@ fn far_jumps_are_answered_provisionally_by_the_peek_worker() {
 }
 
 #[test]
-fn row_colors_follow_the_rule_that_matches_once_the_file_is_known() {
+fn final_rows_show_what_later_frames_add() {
     let Some((worker, corpus)) = setup() else {
         return;
     };
     // Frame 4 is plain TCP data until later frames show the stream is HTTP/2.
     let cap = corpus.join("packet-h2-14_headers.pcapng");
-    let dir = tmp("colors");
+    let dir = tmp("final");
     let w = Waker::default();
     let mut cfg = EngineConfig::new(worker, cap, dir.clone());
     cfg.start_paused = true;
     let e = Engine::start(cfg, w.callback()).unwrap();
-    assert_eq!(e.colors(0, 64, T).unwrap(), None, "Pass 1 isn't done");
+    assert_eq!(e.final_rows(0, 64, T).unwrap(), None, "Pass 1 isn't done");
     e.run_to_end();
     w.wait_until("pass 1", || e.state() == Pass1State::Done);
-    let colors = e.colors(0, 64, T).unwrap().unwrap();
-    assert_eq!(colors.len() as u64, e.rows());
-    let bg = |i: usize| match colors[i] {
-        RowColor::Final(Some(c)) => c.bg,
-        other => panic!("row {i}: {other:?}"),
-    };
+    let rows = e.final_rows(0, 64, T).unwrap().unwrap();
+    assert_eq!(rows.len() as u64, e.rows());
+    let last = |i: usize| rows[i].as_ref().unwrap();
     let block = e.block(0).unwrap().unwrap();
-    let pass1 = |i: usize| block.row(i).unwrap().bg.unwrap();
-    assert_eq!(bg(2), pass1(2), "a plain TCP row keeps its color");
-    assert_eq!(pass1(3), pass1(2), "Pass 1 took frame 4 for plain TCP");
-    assert_ne!(bg(3), pass1(3), "it is HTTP/2");
+    let pass1 = |i: usize| block.row(i).unwrap();
+    assert_eq!(
+        last(2).info,
+        pass1(2).info,
+        "a plain TCP row stays as it was"
+    );
+    assert_eq!(last(2).color.unwrap().bg, pass1(2).bg.unwrap());
+    assert_eq!(
+        (pass1(3).protocol, last(3).protocol.as_str()),
+        ("TCP", "HTTP2")
+    );
+    assert_ne!(last(3).color.unwrap().bg, pass1(3).bg.unwrap());
     // Past the end is an error, not a crash.
-    assert!(e.colors(e.rows(), 1, T).is_err());
+    assert!(e.final_rows(e.rows(), 1, T).is_err());
     drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Closing frees the cache at once, even while something still holds the engine: the same
+/// file opened again right away is instant and complete.
+#[test]
+fn a_closed_capture_reopens_at_once() {
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let cap = corpus.join("http-ooo.pcap");
+    let dir = tmp("close");
+    index(&cap, &dir);
+    let w = Waker::default();
+    let start = || {
+        Engine::start(
+            EngineConfig::new(worker.clone(), cap.clone(), dir.clone()),
+            w.callback(),
+        )
+        .unwrap()
+    };
+    let mut old = start();
+    w.wait_until("pass 1", || old.state() == Pass1State::Done);
+    for _ in 0..5 {
+        let session = old.session_dir();
+        old.close();
+        let new = start();
+        assert_eq!(new.state(), Pass1State::Done, "dissected from scratch");
+        assert_eq!(new.session_dir(), session);
+        assert!(
+            old.tree(0, 0, 0, T).is_err(),
+            "a closed engine answers nothing"
+        );
+        assert!(new.tree(0, 0, 0, T).is_ok());
+        old = new;
+    }
+    drop(old);
     let _ = std::fs::remove_dir_all(&dir);
 }

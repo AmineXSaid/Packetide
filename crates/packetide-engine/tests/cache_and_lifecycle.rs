@@ -160,7 +160,7 @@ fn a_killed_worker_restarts_without_quarantining_a_frame() {
     let e = Engine::start(cfg, w.callback()).unwrap();
     e.advance(8);
     w.wait_until("8 rows", || e.rows() == 8);
-    let crumb = std::fs::read(e.session_dir().join("worker.crumb")).unwrap();
+    let crumb = std::fs::read(e.breadcrumb()).unwrap();
     let pid = u32::from_le_bytes(crumb[12..16].try_into().unwrap());
     assert!(
         std::process::Command::new("kill")

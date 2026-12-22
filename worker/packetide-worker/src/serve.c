@@ -195,7 +195,7 @@ static gpointer reader_thread(gpointer data _U_)
 			r->expr = g_strndup((const char *)p + 12, n);
 			break;
 		}
-		case PI_REQ_COLORS: NEED(12); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->node = rd_u32(p + 8); break;
+		case PI_REQ_ROWS: NEED(12); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->node = rd_u32(p + 8); break;
 		case PI_REQ_QUIT: break;
 		default: goto bad;
 		}
@@ -270,6 +270,8 @@ static bool g_live;
 /* PACKETIDE_TEST_CRASH_FRAME: crash in Pass 1 on this frame. Only in packetide-worker-test,
  * the build Packetide's tests use; the shipped worker has no such switch. */
 static uint32_t g_test_crash_frame;
+/* PACKETIDE_TEST_CRASH_VISIT: crash when this frame is dissected again for a tree or row. */
+static uint32_t g_test_crash_visit;
 #endif
 
 static inline void breadcrumb(uint32_t phase, uint32_t frame)
@@ -279,7 +281,8 @@ static inline void breadcrumb(uint32_t phase, uint32_t frame)
 		g_crumb[1] = phase;
 	}
 #ifdef PACKETIDE_TEST_HOOKS
-	if (G_UNLIKELY(g_test_crash_frame != 0 && phase == 1 && frame == g_test_crash_frame)) {
+	if (G_UNLIKELY(frame != 0 && ((phase == 1 && frame == g_test_crash_frame) ||
+				      (phase == 2 && frame == g_test_crash_visit)))) {
 		fprintf(stderr, "packetide-worker: test crash on frame %u\n", frame);
 		fflush(stderr);
 		abort();
@@ -746,12 +749,13 @@ static void serve_bytes(const request_t *r)
 	msg_send(b);
 }
 
-/* ---------- row colors ---------- */
+/* ---------- final rows ---------- */
 
-/* The coloring rules of `r->node` frames from `r->frame`, matched with the whole file known.
- * Pass 1 colored the rows before later frames were read; Wireshark colors a row when it
- * shows it (PacketListRecord::dissect), with the columns, which rules can test. */
-static void serve_colors(const request_t *r)
+/* `r->node` packet-list rows from `r->frame`, dissected with the whole file known. Pass 1
+ * wrote the rows before later frames were read, so they lack what those add ("reply in",
+ * reassembly, a protocol found later, another coloring rule). Wireshark dissects a row when
+ * it shows it (PacketListRecord::dissect); so does this. */
+static void serve_rows(const request_t *r)
 {
 	if (g_peek || !g_pass1_done) { send_error(r->req, "the file isn't fully dissected yet"); return; }
 	if (r->frame == 0 || r->frame > cf.count) { send_error(r->req, "no such frame"); return; }
@@ -760,34 +764,32 @@ static void serve_colors(const request_t *r)
 	wtap_rec rec;
 	wtap_rec_init(&rec, DEFAULT_INIT_BUFFER_SIZE_2048);
 	epan_dissect_t *edt = epan_dissect_new(cf.epan, true, false);
-	buf_t *b = msg_begin(PI_MSG_COLORS);
+	buf_t *b = msg_begin(PI_MSG_ROWS);
 	put_u32(b, r->req);
 	put_u32(b, r->frame);
 	put_u32(b, n);
 	for (uint32_t fn = r->frame; fn < r->frame + n; fn++) {
-		const color_filter_t *color = NULL;
-		bool keep = true;
 		frame_data *fd = skipped_visited(fn) ? NULL : frame_data_sequence_find(cf.provider.frames, fn);
 		int err = 0;
 		char *err_info = NULL;
-		if (fd && color_filters_used()) {
-			if (wtap_seek_read(cf.provider.wth, fd->file_off, &rec, &err, &err_info)) {
-				breadcrumb(2, fn);
-				recolor(edt, fd);
-				epan_dissect_run(edt, cf.cd_t, &rec, fd, &cf.cinfo);
-				color = fd->color_filter;
-				epan_dissect_reset(edt);
-				keep = false;
-			} else {
-				g_free(err_info);
-			}
+		if (!fd || !wtap_seek_read(cf.provider.wth, fd->file_off, &rec, &err, &err_info)) {
+			g_free(err_info);
+			put_u8(b, 0);
+			continue;
 		}
-		if (keep) {
-			put_u8(b, 2);
-			for (int i = 0; i < 6; i++) put_u16(b, 0);
-		} else {
-			put_color(b, color);
-		}
+		breadcrumb(2, fn);
+		recolor(edt, fd);
+		if (hf_expert_severity >= 0) epan_dissect_prime_with_hfid(edt, hf_expert_severity);
+		epan_dissect_run(edt, cf.cd_t, &rec, fd, &cf.cinfo);
+		epan_dissect_fill_in_columns(edt, false, true);
+		put_u8(b, 1);
+		put_str(b, col_text(col_src));
+		put_str(b, col_text(col_dst));
+		put_str(b, col_text(col_proto));
+		put_str(b, col_text(col_info));
+		put_color(b, fd->color_filter);
+		put_u8(b, severity_of(edt));
+		epan_dissect_reset(edt);
 	}
 	breadcrumb(0, 0);
 	msg_send(b);
@@ -1119,7 +1121,7 @@ static bool handle(request_t *r, uint32_t *available)
 	case PI_REQ_CHECK_FILTER: serve_check(r); break;
 	case PI_REQ_FIELDS: serve_fields(r); break;
 	case PI_REQ_APPLY_FILTER: serve_apply(r); break;
-	case PI_REQ_COLORS: serve_colors(r); break;
+	case PI_REQ_ROWS: serve_rows(r); break;
 	case PI_REQ_CANCEL: break; /* handled by the reader thread */
 	case PI_REQ_QUIT: return false;
 	}
@@ -1269,6 +1271,8 @@ packetide_serve_main(int argc, char *argv[])
 #ifdef PACKETIDE_TEST_HOOKS
 	const char *crash = g_getenv("PACKETIDE_TEST_CRASH_FRAME");
 	if (crash) ws_strtou32(crash, NULL, &g_test_crash_frame);
+	const char *visit = g_getenv("PACKETIDE_TEST_CRASH_VISIT");
+	if (visit) ws_strtou32(visit, NULL, &g_test_crash_visit);
 #endif
 
 	/* Keep the protocol stream clean: stdout becomes a private fd, fd 1 -> stderr. */

@@ -23,7 +23,7 @@ mod process;
 
 pub use packetide_core::cols::{BLOCK_ROWS, ColBlock, ColRow, RowRef};
 pub use packetide_ipc::{
-    Color, ConfigInput, ConfigKind, DataSource, Field, FieldKind, Node, RowColor,
+    Color, ConfigInput, ConfigKind, DataSource, Field, FieldKind, FinalRow, Node,
 };
 pub use process::find_worker;
 
@@ -201,6 +201,8 @@ struct Shared {
     tree_names: Mutex<(u64, HashMap<u32, String>)>,
     /// Held for as long as this engine uses `sdir` (see [`lock_session`]).
     session_lock: Mutex<Option<std::fs::File>>,
+    /// Prefix of this engine's worker files (breadcrumb, logs).
+    tag: String,
 }
 
 pub struct Engine {
@@ -222,13 +224,13 @@ impl Engine {
         // The folder is ours only while we hold its lock: another engine on the same file
         // (a second window) gets a folder of its own rather than writing into this one.
         let mut lock = if dir.exists() {
-            // A capture just closed may still be reaping its workers (half a second at
-            // most): wait for that rather than dissect the file again.
+            // Another window may be closing this file right now: give it a moment rather
+            // than dissect the file again. (Engine::close frees the lock at once.)
             let t = std::time::Instant::now();
             loop {
                 match lock_session(&dir)? {
                     Some(l) => break Some(l),
-                    None if t.elapsed() < Duration::from_secs(1) => {
+                    None if t.elapsed() < Duration::from_millis(100) => {
                         std::thread::sleep(Duration::from_millis(10))
                     }
                     None => break None,
@@ -264,6 +266,7 @@ impl Engine {
         }
         set_current_session(&root, n)?;
         remove_stale_sessions(&root);
+        remove_worker_files(&dir);
         let complete = !cfg.live
             && meta.as_ref().is_some_and(|m| m.complete)
             && ColsReader::open(&dir)
@@ -306,6 +309,14 @@ impl Engine {
             stamp,
             sdir: Mutex::new(dir.clone()),
             session_lock: Mutex::new(lock),
+            tag: {
+                static N: AtomicU32 = AtomicU32::new(0);
+                format!(
+                    "{}-{}",
+                    std::process::id(),
+                    N.fetch_add(1, Ordering::Relaxed)
+                )
+            },
             tree_names: Mutex::new((u64::MAX, HashMap::new())),
             config: Mutex::new(Vec::new()),
             peek: Mutex::new(Peek {
@@ -413,6 +424,11 @@ impl Engine {
         self.s.sdir()
     }
 
+    /// The main worker's breadcrumb file.
+    pub fn breadcrumb(&self) -> PathBuf {
+        self.s.breadcrumb_path()
+    }
+
     /// Column block `block` (rows `block*4096 ..`), from the sidecar or the live tail.
     /// Call off the UI thread: sealed blocks are read from disk.
     pub fn block(&self, block: usize) -> io::Result<Option<ColBlock>> {
@@ -511,30 +527,33 @@ impl Engine {
         }
     }
 
-    /// The final coloring of up to `count` rows from `first`. Pass 1 colors a row before the
-    /// frames after it are known, and another rule can match once they are (a stream that
-    /// turns out to be HTTP/2). None until the worker has read the whole file.
-    pub fn colors(
+    /// Up to `count` packet-list rows from `first` as they are with the whole file known.
+    /// Pass 1 writes a row before the frames after it are read, so it can lack "reply in",
+    /// reassembly, or a protocol and coloring rule that show up later. None until the
+    /// worker has read the whole file; a None row couldn't be dissected again (keep Pass
+    /// 1's).
+    pub fn final_rows(
         &self,
         first: u64,
         count: u32,
         timeout: Duration,
-    ) -> io::Result<Option<Vec<RowColor>>> {
-        if !self.s.session_done.load(Ordering::Acquire) {
+    ) -> io::Result<Option<Vec<Option<FinalRow>>>> {
+        if !self.session_done() {
             return Ok(None);
         }
-        let m = self.s.call(false, timeout, |req| Request::Colors {
+        let m = self.s.call(false, timeout, |req| Request::Rows {
             req,
             first: first as u32 + 1,
             count,
         })?;
         match m {
-            Message::Colors { colors, .. } => Ok(Some(colors)),
+            Message::Rows { rows, .. } => Ok(Some(rows)),
             other => Err(reply_error(other)),
         }
     }
 
-    /// The worker has read the whole file in this session: [`Engine::colors`] can answer.
+    /// The worker has read the whole file in this session: [`Engine::final_rows`] can
+    /// answer.
     pub fn session_done(&self) -> bool {
         self.s.session_done.load(Ordering::Acquire)
     }
@@ -624,51 +643,45 @@ impl Engine {
     }
 }
 
-impl Drop for Engine {
-    /// Returns at once: the workers are told to quit and reaped on a background thread,
-    /// so closing a capture never stalls the UI.
-    fn drop(&mut self) {
+impl Engine {
+    /// Stops the engine and gives up its cache folder, so the same capture can be opened
+    /// again at once even if something still holds this engine. Doesn't wait for the
+    /// workers: they are stopped and reaped on a background thread. Later requests fail.
+    pub fn close(&self) {
         self.s.shutting_down.store(true, Ordering::Release);
-        // No more sidecar writes; the folder's lock goes once the workers are gone too.
+        // From here on nothing of this engine writes to the folder: the sidecar writers are
+        // gone, and the other files are only written while holding its lock (the workers'
+        // own files have names of their own).
         *self.s.writers.lock().unwrap() = None;
         *self.s.reader.lock().unwrap() = None;
-        let lock = self.s.session_lock.lock().unwrap().take();
+        drop(self.s.session_lock.lock().unwrap().take());
         let main = self.s.main.lock().unwrap().take();
         let peek = self.s.peek.lock().unwrap().proc.take();
-        let procs: Vec<WorkerProc> = main.into_iter().chain(peek).collect();
+        let mut procs: Vec<WorkerProc> = main.into_iter().chain(peek).collect();
         if procs.is_empty() {
             return;
         }
-        let reap = move || {
-            let _lock = lock;
-            let mut procs = procs;
-            for p in &mut procs {
-                let _ = Request::Quit.write_to(&mut p.stdin);
-            }
-            // Give them a moment to exit cleanly, then make sure they're gone. The
-            // WorkerProcs (and on Windows their job handles) live until then.
-            for _ in 0..50 {
-                if procs
-                    .iter_mut()
-                    .all(|p| p.child.try_wait().ok().flatten().is_some())
-                {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            for p in &mut procs {
-                let _ = p.child.kill();
-                let _ = p.child.wait();
-            }
-        };
-        if std::thread::Builder::new()
-            .name("worker-reaper".into())
-            .spawn(reap)
-            .is_err()
-        {
-            // No thread to spare: the job object (Windows) / stdin EOF (elsewhere) still
-            // stops them.
+        // The workers keep nothing worth saving, and tearing a big session down cleanly
+        // takes a while: kill them.
+        for p in &mut procs {
+            let _ = p.child.kill();
         }
+        let s = Arc::clone(&self.s);
+        // If there is no thread to spare, the job object (Windows) / init reaps them.
+        let _ = std::thread::Builder::new()
+            .name("worker-reaper".into())
+            .spawn(move || {
+                s.fail_pending("the capture was closed");
+                for p in &mut procs {
+                    let _ = p.child.wait();
+                }
+            });
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -701,8 +714,14 @@ impl Shared {
         Ok(kept)
     }
 
+    /// A file only this engine's workers write: a just-closed engine's worker may still be
+    /// exiting in the same folder.
+    fn own_file(&self, name: &str) -> PathBuf {
+        self.sdir().join(format!("{}.{name}", self.tag))
+    }
+
     fn breadcrumb_path(&self) -> PathBuf {
-        self.sdir().join("worker.crumb")
+        self.own_file("worker.crumb")
     }
 
     fn worker_args(&self, peek: bool, emit_from: u64) -> Vec<String> {
@@ -740,7 +759,7 @@ impl Shared {
         let _ = std::fs::remove_file(self.breadcrumb_path());
         let args = self.worker_args(false, emit_from);
         let (mut proc, out) =
-            process::spawn(&self.cfg.worker, &args, &self.sdir().join("worker.log"))?;
+            process::spawn(&self.cfg.worker, &args, &self.own_file("worker.log"))?;
         let adv = self.advance.load(Ordering::Relaxed);
         if adv > 0 {
             Request::Advance(adv).write_to(&mut proc.stdin)?;
@@ -769,10 +788,13 @@ impl Shared {
     /// spawn happen under one lock, so concurrent callers share a single worker.
     fn send_peek(self: &Arc<Self>, req: u32, r: &Request) -> io::Result<bool> {
         let mut g = self.peek.lock().unwrap();
+        // Checked under the lock Engine::close takes after setting the flag.
+        if self.shutting_down.load(Ordering::Acquire) {
+            return Ok(false);
+        }
         if g.proc.is_none() {
             let args = self.worker_args(true, 0);
-            let (proc, out) =
-                process::spawn(&self.cfg.worker, &args, &self.sdir().join("peek.log"))?;
+            let (proc, out) = process::spawn(&self.cfg.worker, &args, &self.own_file("peek.log"))?;
             g.proc = Some(proc);
             g.generation += 1;
             g.reqs.clear();
@@ -980,7 +1002,7 @@ impl Shared {
                 && now.is_some()
                 && (!self.cfg.live || self.advance.load(Ordering::Relaxed) == u32::MAX)
             {
-                self.meta(frames as u64, true, now).write(&self.sdir())?;
+                self.write_meta(frames as u64, true, now)?;
             }
         }
         *self.state.lock().unwrap() = match error {
@@ -995,6 +1017,15 @@ impl Shared {
             let _ = p.child.wait();
         }
         Ok(())
+    }
+
+    /// Writes the cache record, unless the folder isn't ours any more (engine closed).
+    fn write_meta(&self, frames: u64, complete: bool, stamp: Option<String>) -> io::Result<()> {
+        let lock = self.session_lock.lock().unwrap();
+        if lock.is_none() {
+            return Ok(());
+        }
+        self.meta(frames, complete, stamp).write(&self.sdir())
     }
 
     fn meta(&self, frames: u64, complete: bool, stamp: Option<String>) -> Meta {
@@ -1050,8 +1081,7 @@ impl Shared {
                         }
                         if self.writers.lock().unwrap().is_some() {
                             // Record the key now, so an interrupted Pass 1 can resume.
-                            let m = self.meta(0, false, self.stamp.clone());
-                            if let Err(e) = m.write(&self.sdir()) {
+                            if let Err(e) = self.write_meta(0, false, self.stamp.clone()) {
                                 self.set_failed(&format!(
                                     "writing the dissection cache failed: {e}"
                                 ));
@@ -1076,7 +1106,7 @@ impl Shared {
                 | Message::Fields { req, .. }
                 | Message::FilterMatches { req, .. }
                 | Message::FilterDone { req, .. }
-                | Message::Colors { req, .. }
+                | Message::Rows { req, .. }
                 | Message::Error { req, .. } => {
                     self.route(req, m);
                     Ok(())
@@ -1098,6 +1128,10 @@ impl Shared {
 
     /// Records the worker's ABI; true if sidecars on disk came from a different one.
     fn abi_changed(&self, abi: &str) -> bool {
+        let lock = self.session_lock.lock().unwrap();
+        if lock.is_none() {
+            return false; // closed: the folder may be another engine's now
+        }
         let path = self.sdir().join("worker.abi");
         let old = std::fs::read_to_string(&path).ok();
         let _ = std::fs::write(&path, abi);
@@ -1105,6 +1139,11 @@ impl Shared {
     }
 
     fn restart_from_scratch(self: &Arc<Self>) -> io::Result<()> {
+        // Held until the new folder's lock replaces it: closing waits for that.
+        let mut held = self.session_lock.lock().unwrap();
+        if held.is_none() {
+            return Ok(()); // closed meanwhile
+        }
         if let Some(mut p) = self.main.lock().unwrap().take() {
             let _ = p.child.kill();
             let _ = p.child.wait();
@@ -1121,7 +1160,8 @@ impl Shared {
             .ok_or_else(|| io::Error::other("a new cache folder is already in use"))?;
         set_current_session(root, n)?;
         *self.sdir.lock().unwrap() = dir;
-        *self.session_lock.lock().unwrap() = Some(lock);
+        *held = Some(lock);
+        drop(held);
         let _ = std::fs::remove_dir_all(old);
         self.quarantined.lock().unwrap().clear();
         self.visited_quarantined.lock().unwrap().clear();
@@ -1150,6 +1190,9 @@ impl Shared {
     /// * It crashed reading Pass 1's next frame: the rest of the file can't be read.
     /// * Anything else (killed from outside, a crash between frames): restart.
     fn on_crash(self: &Arc<Self>) {
+        // First: whoever gets an error below must not think the session is still complete.
+        self.session.store(0, Ordering::Release);
+        self.session_done.store(false, Ordering::Release);
         let p = self.main.lock().unwrap().take();
         let status = p.map(|mut p| p.child.wait());
         let (phase, frame) = read_breadcrumb(&self.breadcrumb_path());
@@ -1169,7 +1212,7 @@ impl Shared {
                 .lock()
                 .unwrap()
                 .clone()
-                .or_else(|| last_log_line(&self.sdir().join("worker.log")))
+                .or_else(|| last_log_line(&self.own_file("worker.log")))
                 .unwrap_or_else(stopped);
             return fail(why);
         }
@@ -1199,8 +1242,8 @@ impl Shared {
             self.visited_quarantined.lock().unwrap().push(frame);
             if !pass1_running && !self.cfg.live {
                 // Pass 1 is finished and saved: record the frame with it.
-                let m = self.meta(self.rows.load(Ordering::Acquire), true, self.stamp.clone());
-                let _ = m.write(&self.sdir());
+                let rows = self.rows.load(Ordering::Acquire);
+                let _ = self.write_meta(rows, true, self.stamp.clone());
             }
             format!(
                 "the dissection engine crashed showing frame {frame}; trees and filters now skip it"
@@ -1244,8 +1287,6 @@ impl Shared {
                 None => self.rows.load(Ordering::Acquire) + 1,
             }
         };
-        self.session.store(0, Ordering::Release);
-        self.session_done.store(false, Ordering::Release);
         if let Err(e) = self.spawn_main(resume) {
             self.set_failed(&format!("the dissection engine couldn't restart: {e}"));
         }
@@ -1399,6 +1440,17 @@ fn remove_stale_sessions(root: &Path) {
             // Unlocked before removal: Windows won't delete an open file.
             drop(lock);
             let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+/// Removes breadcrumbs and logs earlier engines' workers left in `dir`. Best effort.
+fn remove_worker_files(dir: &Path) {
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".crumb") || name.ends_with(".log") {
+            let _ = std::fs::remove_file(e.path());
         }
     }
 }

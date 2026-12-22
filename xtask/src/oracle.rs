@@ -6,7 +6,8 @@
 //! * Trees, packet bytes and display filters are compared with `tshark -2`: the app shows
 //!   them once the whole file has been seen, as Wireshark's GUI does. One filter is
 //!   applied while Pass 1 is still running, as a user can.
-//! * Row colors are compared for every frame with the rule `tshark -2 --color` matches.
+//! * The rows the list shows once the file is known (the same columns, and their color)
+//!   are compared for every frame with `tshark -2 --color`.
 //! * A Pass 1 that stops early must match a tshark error.
 //! * Captures with keys in Wireshark's test suite are dissected with those keys.
 //! * A synthetic capture of 10,005 frames (several Pass 1 slices, sampled trees) is added.
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use packetide_engine::{Engine, EngineConfig, FilterCheck, FilterEvent, Pass1State, RowColor};
+use packetide_engine::{Engine, EngineConfig, FilterCheck, FilterEvent, Pass1State};
 use quick_xml::events::{BytesStart, Event};
 
 /// Display filters run on every file. They cover the M0 pruner's soundness cases (negation,
@@ -188,8 +189,8 @@ struct Ctx {
 
 #[derive(Default)]
 struct Outcome {
-    /// Frames whose row color was compared.
-    colors: usize,
+    /// Frames whose final row was compared.
+    final_rows: usize,
     /// Not a capture tshark can read: not counted.
     skipped: Option<String>,
     frames: u64,
@@ -367,7 +368,7 @@ pub fn run(o: Options) -> io::Result<bool> {
     let filters: usize = checked.iter().map(|(_, o)| o.filters).sum();
     let nonempty: usize = checked.iter().map(|(_, o)| o.filters_nonempty).sum();
     let bytes: usize = checked.iter().map(|(_, o)| o.bytes).sum();
-    let colors: usize = checked.iter().map(|(_, o)| o.colors).sum();
+    let final_rows: usize = checked.iter().map(|(_, o)| o.final_rows).sum();
     let timing = checked.iter().filter(|(_, o)| o.timing).count();
     let (derived_runs, derived_hit) = checked
         .iter()
@@ -400,7 +401,7 @@ pub fn run(o: Options) -> io::Result<bool> {
         r,
         "Coverage: {nonempty} of {filters} filter runs matched at least one frame in tshark \
          ({derived_hit} of the {derived_runs} made from each file's own field values); \
-         bytes compared for {bytes} frames; row colors for {colors} frames; No./Time/Length for {timing} files (the formats \
+         bytes compared for {bytes} frames; final rows (columns and color) for {final_rows} frames; No./Time/Length for {timing} files (the formats \
          Pass 0 reads); {keyed} files dissected with keys.\n"
     );
     if !failed.is_empty() {
@@ -803,8 +804,8 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             out.failures.push(("default view tree".into(), d));
         }
     }
-    if let Some(d) = check_colors(ctx, &engine, &prefs, &path, &mut out.colors)? {
-        out.failures.push(("row colors".into(), d));
+    for d in check_final_rows(ctx, &engine, &prefs, &path, &mut out.final_rows)? {
+        out.failures.push(("final rows".into(), d));
     }
     // Trees once more, after every filter pass: a difference now is the dissector keeping
     // state across visits, which Wireshark's GUI shows too. Reported, not failed.
@@ -907,15 +908,16 @@ fn coloring_rules(tshark: &Path) -> io::Result<Rules> {
     Ok(rules)
 }
 
-/// Every row's final color against the rule tshark's second pass matches.
-fn check_colors(
+/// Every row as the list shows it with the whole file known, against tshark's second pass:
+/// the first difference in the columns and in the color.
+fn check_final_rows(
     ctx: &Ctx,
     engine: &Engine,
     prefs: &[String],
     path: &str,
     compared: &mut usize,
-) -> io::Result<Option<String>> {
-    let (_, text, _) = tshark(
+) -> io::Result<Vec<String>> {
+    let (_, json, _) = tshark(
         ctx,
         prefs,
         &[
@@ -926,46 +928,62 @@ fn check_colors(
             "-r",
             path,
             "-T",
-            "fields",
+            "json",
+            "-e",
+            "_ws.col.def_src",
+            "-e",
+            "_ws.col.def_dst",
+            "-e",
+            "_ws.col.protocol",
+            "-e",
+            "_ws.col.info",
             "-e",
             "frame.coloring_rule.name",
         ],
     )?;
-    let theirs: Vec<&str> = text.lines().collect();
+    let packets: Vec<serde_json::Value> = if json.trim().is_empty() {
+        Vec::new()
+    } else {
+        serde_json::from_str(&json).map_err(io::Error::other)?
+    };
     let mut ours = Vec::new();
     while (ours.len() as u64) < engine.rows() {
-        match engine.colors(ours.len() as u64, 4096, TIMEOUT)? {
-            Some(c) if !c.is_empty() => ours.extend(c),
+        match engine.final_rows(ours.len() as u64, 4096, TIMEOUT)? {
+            Some(r) if !r.is_empty() => ours.extend(r),
             _ => break,
         }
     }
-    if ours.len() != theirs.len() {
-        return Ok(Some(format!(
-            "{} rows, tshark {}",
-            ours.len(),
-            theirs.len()
-        )));
+    let mut out = Vec::new();
+    if let Some(i) = ours.iter().position(Option::is_none) {
+        out.push(format!("frame {} wasn't dissected again", i + 1));
     }
+    let ours: Vec<_> = ours.into_iter().map(Option::unwrap_or_default).collect();
+    let mine: Vec<[String; 4]> = ours
+        .iter()
+        .map(|r| [&r.src, &r.dst, &r.protocol, &r.info].map(String::clone))
+        .collect();
+    let theirs: Vec<[String; 4]> = packets.iter().map(json_cols).collect();
+    out.extend(diff_cols(&mine, &theirs));
     *compared = ours.len();
+    let hi = |c: [u16; 3]| c.map(|v| (v >> 8) as u8);
     let mut diffs = 0;
     let mut first = None;
-    for (i, (a, rule)) in ours.iter().zip(&theirs).enumerate() {
-        let want = match (*rule, ctx.rules.get(*rule)) {
-            ("", _) => None,
-            (_, Some(c)) => Some(*c),
-            _ => return Ok(Some(format!("frame {}: unknown rule `{rule}`", i + 1))),
-        };
-        let hi = |c: [u16; 3]| c.map(|v| (v >> 8) as u8);
-        let same = match a {
-            RowColor::Final(c) => c.map(|c| (hi(c.fg), hi(c.bg))) == want,
-            RowColor::Keep => false,
-        };
-        if !same {
+    for (i, (a, p)) in ours.iter().zip(&packets).enumerate() {
+        let rule = json_field(p, "frame.coloring_rule.name");
+        let want = ctx.rules.get(&rule).copied();
+        if want.is_none() && !rule.is_empty() {
+            out.push(format!("frame {}: unknown rule `{rule}`", i + 1));
+            break;
+        }
+        if a.color.map(|c| (hi(c.fg), hi(c.bg))) != want {
             diffs += 1;
-            first.get_or_insert_with(|| format!("frame {}: ours {a:?}, tshark `{rule}`", i + 1));
+            first.get_or_insert_with(|| {
+                format!("frame {}: ours {:?}, tshark `{rule}`", i + 1, a.color)
+            });
         }
     }
-    Ok(first.map(|f| format!("{diffs} rows differ; first: {f}")))
+    out.extend(first.map(|f| format!("{diffs} rows' colors differ; first: {f}")));
+    Ok(out)
 }
 
 /// tshark's matches for `f` after both passes; `None` if tshark rejects the filter.

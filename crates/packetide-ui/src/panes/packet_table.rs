@@ -23,7 +23,6 @@ use crate::render::text_cache::{
     AsciiMonoAtlas, DEFAULT_SHAPED_CACHE_CAPACITY, ShapedLineCache, TextStyleId,
 };
 use crate::theme::{MONO_FONT, PALETTE, UI_FONT};
-use packetide_engine::RowColor;
 
 pub const HEADER_H: f32 = 26.0;
 const SCROLLBAR_W: f32 = 10.0;
@@ -622,6 +621,17 @@ impl Element for TableElement {
                 d.set_focus_block(f / BLOCK_ROWS);
             }
         }
+        // Rows about to scroll into view: asked for early, so they rarely change on screen.
+        if let Some(d) = &dissect {
+            for near in [
+                a.global_first_row.saturating_sub(visible),
+                (a.global_first_row + 2 * visible).min(count - 1),
+            ] {
+                if let Some(f) = s.frame_at(near) {
+                    d.final_row(f);
+                }
+            }
+        }
         let selected = s.selected;
         let flash = s.flash.as_ref().map(|(f, at, d)| {
             (
@@ -702,12 +712,14 @@ impl Element for TableElement {
                     let mut row = cols
                         .as_ref()
                         .and_then(|b| b.row((frame % BLOCK_ROWS) as usize));
+                    let last = dissect.as_ref().and_then(|d| d.final_row(frame));
                     if let Some(r) = &mut row
-                        && let Some(RowColor::Final(c)) =
-                            dissect.as_ref().and_then(|d| d.color(frame))
+                        && let Some(f) = last.as_ref().and_then(|l| l.row())
                     {
-                        r.fg = c.map(|c| c.fg);
-                        r.bg = c.map(|c| c.bg);
+                        (r.src, r.dst, r.protocol, r.info) = (&f.src, &f.dst, &f.protocol, &f.info);
+                        r.fg = f.color.map(|c| c.fg);
+                        r.bg = f.color.map(|c| c.bg);
+                        r.severity = f.severity;
                     }
                     let link_proto = if has_iface_names {
                         capture

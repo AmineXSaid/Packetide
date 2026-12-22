@@ -453,6 +453,13 @@ impl Capture {
         self.dissect.lock().unwrap().clone()
     }
 
+    /// Stops the dissection and frees its cache folder now, whoever else still holds it.
+    pub fn close_dissection(&self) {
+        if let Some(d) = self.dissection() {
+            d.engine.close();
+        }
+    }
+
     pub fn stop_live(&self) {
         if let Some(l) = &self.live {
             l.stop.store(true, Ordering::Relaxed);

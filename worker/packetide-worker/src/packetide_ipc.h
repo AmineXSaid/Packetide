@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 5u
+#define PACKETIDE_IPC_VERSION 6u
 
 /* app -> worker */
 enum {
@@ -24,7 +24,7 @@ enum {
 	PI_REQ_APPLY_FILTER = 0x06, /* u32 req, u32 from_frame, str expr */
 	PI_REQ_CANCEL = 0x07,       /* u32 req */
 	PI_REQ_QUIT = 0x08,
-	PI_REQ_COLORS = 0x09,       /* u32 req, u32 first_frame, u32 count; after PASS1_DONE only */
+	PI_REQ_ROWS = 0x09,         /* u32 req, u32 first_frame, u32 count; after PASS1_DONE only */
 };
 
 /* worker -> app */
@@ -42,8 +42,9 @@ enum {
 	PI_MSG_FILTER_DONE = 0x89,  /* u32 req, u32 scanned_to, u32 matched,
 	                               u8 flags (bit0 cancelled, bit1 one pass), str error */
 	PI_MSG_ERROR = 0x8A,        /* u32 req, str message */
-	PI_MSG_COLORS = 0x8B,       /* u32 req, u32 first_frame, u32 n, n x (u8 state: 0 no rule, 1 rule,
-	                               2 not dissected (keep the row's color); u16 fg r,g,b, u16 bg r,g,b) */
+	PI_MSG_ROWS = 0x8B,         /* u32 req, u32 first_frame, u32 n, n x (u8 ok (0: not dissected, keep
+	                               the Pass 1 row; nothing follows); str src, str dst, str protocol,
+	                               str info, u8 has_color, u16 fg r,g,b, u16 bg r,g,b, u8 severity) */
 };
 
 /*

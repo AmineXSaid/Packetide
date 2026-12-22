@@ -466,7 +466,9 @@ impl Shell {
     fn reset_analyzer(&mut self, cx: &mut Context<Self>) {
         // A late bytes reply must not paint the previous file into the new one.
         self._selected_task = None;
-        self.capture = None;
+        if let Some(c) = self.capture.take() {
+            c.close_dissection();
+        }
         self.job = None;
         self.rows_fx = RowsFx::Idle;
         self.filter_msg = None;
@@ -489,6 +491,13 @@ impl Shell {
     }
 
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // Opening the open file again: its cache must be free first, or the new engine would
+        // have to dissect the file from scratch. Whatever happens next, this capture goes.
+        if let Some(c) = &self.capture
+            && std::fs::canonicalize(&path).is_ok_and(|p| p == c.path)
+        {
+            c.close_dissection();
+        }
         match Capture::open(&path, self.waker()) {
             Ok(c) => {
                 self.open_error = None;

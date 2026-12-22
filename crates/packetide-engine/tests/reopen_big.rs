@@ -54,15 +54,15 @@ fn reopening_a_dissected_capture_is_instant() {
         "Pass 1: {frames} frames in {:.1} s",
         t.elapsed().as_secs_f64()
     );
-    drop(e);
-
     let near = frames / 6; // ahead of the rebuild, but not far
     let offs = offsets(&cap, &[frames - 1, near]);
     let (last_off, near_off) = (offs[0], offs[1]);
 
     // Reopen, all of what the app does: the frame index reused by file stamp, the engine
     // started from its sidecars, and the first and last blocks of rows read.
+    // The clock covers closing the finished capture too: nothing may wait for its worker.
     let t = Instant::now();
+    drop(e);
     let p = packetide_core::pass0::Pass0Progress::default();
     let o = packetide_core::cache::open_or_scan(&cap, &root, &p).unwrap();
     assert!(o.reused, "the frame index was scanned again");
@@ -77,7 +77,7 @@ fn reopening_a_dissected_capture_is_instant() {
         .unwrap();
     let took = t.elapsed();
     println!(
-        "reopen (frame index + engine + rows): {} ms ({} + {} rows read)",
+        "close and reopen (frame index + engine + rows): {} ms ({} + {} rows read)",
         took.as_millis(),
         first.len(),
         last.len()

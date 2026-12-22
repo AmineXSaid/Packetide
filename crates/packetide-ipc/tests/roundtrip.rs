@@ -27,7 +27,7 @@ fn every_request_and_message_round_trips() {
             expr: "dns".into(),
         },
         Request::Cancel { req: 5 },
-        Request::Colors {
+        Request::Rows {
             req: 6,
             first: 9,
             count: 64,
@@ -60,16 +60,22 @@ fn every_request_and_message_round_trips() {
                 },
             ],
         },
-        Message::Colors {
+        Message::Rows {
             req: 6,
             first: 9,
-            colors: vec![
-                RowColor::Final(None),
-                RowColor::Final(Some(Color {
-                    fg: [1, 2, 3],
-                    bg: [4, 5, 0xffff],
-                })),
-                RowColor::Keep,
+            rows: vec![
+                Some(FinalRow {
+                    src: "10.0.0.1".into(),
+                    info: "GET / → 200".into(),
+                    color: Some(Color {
+                        fg: [1, 2, 3],
+                        bg: [4, 5, 0xffff],
+                    }),
+                    severity: 6,
+                    ..Default::default()
+                }),
+                None,
+                Some(FinalRow::default()),
             ],
         },
         Message::Slice {
