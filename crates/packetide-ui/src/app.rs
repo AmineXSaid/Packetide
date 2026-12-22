@@ -2325,6 +2325,8 @@ impl Render for Shell {
         let root = on!(root,
             GoBack => |this: &mut Self, cx: &mut Context<Self>| this.act_history(-1, cx),
             GoForward => |this: &mut Self, cx: &mut Context<Self>| this.act_history(1, cx),
+            GoNext => |this: &mut Self, cx: &mut Context<Self>| this.table.update(cx, |t, cx| t.step(1, cx)),
+            GoPrevious => |this: &mut Self, cx: &mut Context<Self>| this.table.update(cx, |t, cx| t.step(-1, cx)),
             GoFirst => |this: &mut Self, cx: &mut Context<Self>| this.act_go_edge(false, cx),
             GoLast => |this: &mut Self, cx: &mut Context<Self>| this.act_go_edge(true, cx),
             AutoScroll => Self::act_auto_scroll,

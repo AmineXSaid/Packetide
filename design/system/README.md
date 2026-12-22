@@ -279,7 +279,7 @@ Badges are never only colour: each always has text.
 
 - Every interactive element is reachable by keyboard. Pane focus moves with `F6` / `Shift+F6`.
 - Focus is a 2 px `focus` ring outside the element. In the panes, the focused pane gets a 1 px `focus` line along its top edge instead of a ring.
-- Wireshark's shortcuts stay as they are: `Ctrl+/` filter, `Ctrl+G` go to packet, `Ctrl+M` mark, `Ctrl+Alt+Shift+T` follow TCP stream, `Ctrl+Up` / `Ctrl+Down` next and previous packet in history.
+- Wireshark's shortcuts stay as they are: `Ctrl+/` filter, `Ctrl+G` go to packet, `Ctrl+M` mark, `Ctrl+Alt+Shift+T` follow TCP stream, `Ctrl+Down` / `Ctrl+Up` next and previous packet, `Alt+Left` / `Alt+Right` back and forward in history.
 
 ---
 

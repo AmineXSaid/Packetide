@@ -231,6 +231,16 @@ impl TableState {
         }
     }
 
+    fn too_many(&self, by: Sort) -> Option<String> {
+        (self.row_count() > by.max_rows()).then(|| {
+            format!(
+                "{} can be sorted with up to {} packets shown. Filter the list first.",
+                COLS[by.col].0,
+                crate::recents::thousands(by.max_rows()),
+            )
+        })
+    }
+
     /// How far a running sort is.
     pub fn sorting(&self) -> Option<f32> {
         let p = self.sorting.as_ref()?;
@@ -616,6 +626,19 @@ impl PacketTable {
         cx.notify();
     }
 
+    /// Selects the next packet shown (`by` 1) or the one before (-1).
+    pub fn step(&mut self, by: i64, cx: &mut Context<Self>) {
+        let row = {
+            let s = self.state.borrow();
+            let Some(last) = s.row_count().checked_sub(1) else {
+                return;
+            };
+            s.selected_row()
+                .map_or(0, |r| r.saturating_add_signed(by).min(last))
+        };
+        self.select(row, cx);
+    }
+
     /// A click on the title of `col`.
     pub fn sort_by(&mut self, col: usize, cx: &mut Context<Self>) {
         let mut s = self.state.borrow_mut();
@@ -626,6 +649,11 @@ impl PacketTable {
             return;
         }
         let sort = s.sort.clicked(col);
+        // The present order stays where another isn't possible.
+        if let Some(why) = s.too_many(sort) {
+            cx.emit(TableEvent::CantSort(why));
+            return;
+        }
         s.unsort();
         s.sort = sort;
         if sort.is_natural()
@@ -647,13 +675,9 @@ impl PacketTable {
         let Some(c) = s.capture.clone().filter(|c| !c.is_indexing()) else {
             return;
         };
-        if count > by.max_rows() {
+        if let Some(why) = s.too_many(by) {
             s.sort = Sort::default();
-            cx.emit(TableEvent::CantSort(format!(
-                "{} can be sorted with up to {} packets shown. Filter the list first.",
-                COLS[by.col].0,
-                crate::recents::thousands(by.max_rows()),
-            )));
+            cx.emit(TableEvent::CantSort(why));
             return;
         }
         if !order::is_ready(&c, by) {
@@ -841,7 +865,8 @@ impl Render for PacketTable {
                         s.scrollbar_drag(f64::from(ev.position.y));
                         cx.notify();
                     } else if let Some(r) = row {
-                        if let Some(col) = this.state.borrow().col_at(ev.position.x) {
+                        let col = this.state.borrow().col_at(ev.position.x);
+                        if let Some(col) = col {
                             this.state.borrow_mut().col = col;
                         }
                         this.select(r, cx);

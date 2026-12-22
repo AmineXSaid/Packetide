@@ -73,19 +73,9 @@ fn item(
     enabled: bool,
     f: impl Fn(&mut Window, &mut App) + 'static,
 ) -> PopupMenuItem {
-    let label = label.into();
-    PopupMenuItem::element(move |_, _| {
-        div()
-            .h(px(settings::get().menu_item_h()))
-            .flex()
-            .items_center()
-            .text_size(BODY)
-            .whitespace_nowrap()
-            .pr_4()
-            .child(label.clone())
-    })
-    .disabled(!enabled)
-    .on_click(move |_, window, cx| f(window, cx))
+    PopupMenuItem::new(label)
+        .disabled(!enabled)
+        .on_click(move |_, window, cx| f(window, cx))
 }
 
 fn copy(label: &'static str, text: Option<String>) -> PopupMenuItem {

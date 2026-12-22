@@ -25,6 +25,8 @@ actions!(
         GoToPacket,
         GoBack,
         GoForward,
+        GoNext,
+        GoPrevious,
         GoFirst,
         GoLast,
         AutoScroll,
@@ -66,9 +68,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k", CaptureOptions, None),
         KeyBinding::new("ctrl-g", GoToPacket, None),
         // The last binding of an action is the one its menu item shows.
-        KeyBinding::new("ctrl-up", GoBack, None),
+        KeyBinding::new("ctrl-up", GoPrevious, None),
         KeyBinding::new("alt-left", GoBack, None),
-        KeyBinding::new("ctrl-down", GoForward, None),
+        KeyBinding::new("ctrl-down", GoNext, None),
         KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new("ctrl-/", FocusFilter, None),
         // Bound rather than handled as keys: the kit's own Tab and Enter actions run first.
@@ -262,6 +264,8 @@ fn build(
             .item("Back", GoBack, can.back)
             .item("Forward", GoForward, can.forward)
             .item("Go to packet…", GoToPacket, can.file)
+            .item("Next packet", GoNext, can.file)
+            .item("Previous packet", GoPrevious, can.file)
             .item("First packet", GoFirst, can.file)
             .item("Last packet", GoLast, can.file)
             .sep()

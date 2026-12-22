@@ -1280,6 +1280,13 @@ fn tshark_severity(
 }
 
 fn diff_severity(ours: &[u8], theirs: &[u8]) -> Option<String> {
+    if ours.len() != theirs.len() {
+        return Some(format!(
+            "{} severities, tshark {}",
+            ours.len(),
+            theirs.len()
+        ));
+    }
     let i = ours.iter().zip(theirs).position(|(a, b)| a != b)?;
     Some(format!(
         "frame {}: severity {}, tshark {}",
@@ -1512,7 +1519,15 @@ fn check_displayed(
         let end = t.iter().skip(1).position(|n| n.0 == 0);
         t[..end.map_or(t.len(), |e| e + 1)].to_vec()
     };
-    for (frame, theirs) in shown.iter().zip(parse_pdml(&pdml)?).take(DISPLAYED_FRAMES) {
+    let theirs = parse_pdml(&pdml)?;
+    if theirs.len() != shown.len() {
+        return Ok(Some(format!(
+            "{} packets shown, tshark {}",
+            shown.len(),
+            theirs.len()
+        )));
+    }
+    for (frame, theirs) in shown.iter().zip(theirs).take(DISPLAYED_FRAMES) {
         out.trees += 1;
         let mut mine = Vec::new();
         our_tree(engine, frame - 1, 0, None, 0, &mut mine)?;
@@ -1676,7 +1691,9 @@ fn check_timing(
     deltas: &[&str],
     out: &mut Outcome,
 ) -> Option<String> {
-    use packetide_core::{cache, frames::FrameIndex, pass0, reltime::RelTime};
+    use packetide_core::{
+        cache, frames::FrameIndex, pass0, pcapng::FrameIndexEntry, reltime::RelTime,
+    };
     // Opened exactly as the app opens it (Pass 0 through its cache, decompressing first if
     // need be), and twice: the second open must reuse the index and agree.
     let p = pass0::Pass0Progress::default();
@@ -1758,11 +1775,13 @@ fn check_timing(
             return Some(format!("frame {} time {ours_time}, tshark {time}", i + 1));
         }
         let digits = e.time_digits(&r.sections).unwrap_or(6);
+        // tshark counts from what its buffer held for a packet without a time.
+        let timed = e.has_ts() && before.is_none_or(|b: FrameIndexEntry| b.has_ts());
         let ours_delta = before
             .replace(e)
             .and_then(|b| RelTime::since(&b, &e, digits))
             .map_or(String::new(), |t| t.to_string());
-        if ours_delta != deltas[i] && !deltas[i].contains('(') {
+        if ours_delta != deltas[i] && !deltas[i].contains('(') && timed {
             return Some(format!(
                 "frame {} Delta column {ours_delta:?}, tshark {:?}",
                 i + 1,
