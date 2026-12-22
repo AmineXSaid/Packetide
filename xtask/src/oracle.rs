@@ -1058,7 +1058,9 @@ fn check_previews(
         layers(&mut theirs);
         // Lists of fragments name their packets, and there it is the first.
         for (_, _, label, _, _) in &mut theirs {
-            *label = label.replace("#1(", &format!("#{frame}("));
+            *label = label
+                .replace("#1(", &format!("#{frame}("))
+                .replace("Frame: 1, payload:", &format!("Frame: {frame}, payload:"));
         }
         *compared += 1;
         if let Some(d) = diff_tree(&mine, &theirs) {
