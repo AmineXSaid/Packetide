@@ -196,8 +196,10 @@ impl ProtosWriter {
             len: payload.len() as u32,
             chunk,
         };
+        // Payload first, made durable, then the index entry (as in cols.rs).
         self.data.seek(SeekFrom::Start(self.end))?;
         self.data.write_all(&payload)?;
+        self.data.sync_data()?;
         let mut b = [0u8; IDX_ENTRY];
         b[..8].copy_from_slice(&e.off.to_le_bytes());
         b[8..12].copy_from_slice(&e.len.to_le_bytes());

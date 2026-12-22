@@ -159,7 +159,7 @@ fn a_killed_worker_restarts_without_quarantining_a_frame() {
     let e = Engine::start(cfg, w.callback()).unwrap();
     e.advance(8);
     w.wait_until("8 rows", || e.rows() == 8);
-    let crumb = std::fs::read(dir.join("worker.crumb")).unwrap();
+    let crumb = std::fs::read(e.session_dir().join("worker.crumb")).unwrap();
     let pid = u32::from_le_bytes(crumb[12..16].try_into().unwrap());
     assert!(
         std::process::Command::new("kill")
@@ -349,6 +349,45 @@ fn a_worker_that_cannot_start_reports_why_without_restarting() {
     };
     assert!(why.contains("no.such.pref"), "{why}");
     assert_eq!(e.warming(), None);
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_settings_use_a_fresh_session_folder_and_reopen_reuses_it() {
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let dir = tmp("sessions");
+    let cap = corpus.join("dhcp.pcap");
+    let e = run(&worker, &cap, &dir);
+    let first = e.session_dir();
+    assert!(first.join("cols.lz4").exists());
+    drop(e);
+
+    // Same settings: reopened from the same folder, instantly.
+    let e = Engine::start(
+        EngineConfig::new(worker.clone(), cap.clone(), dir.clone()),
+        || {},
+    )
+    .unwrap();
+    assert_eq!(
+        (e.state(), e.session_dir()),
+        (Pass1State::Done, first.clone())
+    );
+    drop(e);
+
+    // Other preferences: a new folder; the old one is gone once nothing holds it.
+    let mut cfg = EngineConfig::new(worker, cap, dir.clone());
+    cfg.prefs = vec!["ip.defragment:FALSE".into()];
+    let w = Waker::default();
+    let e = Engine::start(cfg, w.callback()).unwrap();
+    w.wait_until("pass 1", || e.state() != Pass1State::Running);
+    let second = e.session_dir();
+    assert_ne!(second, first);
+    assert!(second.join("cols.lz4").exists());
+    assert!(!first.exists());
+    assert_eq!(e.rows(), 4);
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }

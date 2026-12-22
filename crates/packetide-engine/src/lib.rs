@@ -43,6 +43,8 @@ pub const PEEK_DISTANCE: u64 = 65_536;
 /// Give up quarantining after this many worker crashes in one session.
 pub const MAX_QUARANTINE: usize = 32;
 const META: &str = "pass1.meta";
+/// In the cache folder: the number of the current `session_<n>/` folder (plan §4).
+const SESSION_FILE: &str = "session";
 const SIDECARS: [&str; 5] = [
     "cols.lz4",
     "cols.idx",
@@ -55,7 +57,8 @@ const SIDECARS: [&str; 5] = [
 pub struct EngineConfig {
     pub worker: PathBuf,
     pub capture: PathBuf,
-    /// The capture's index folder (holds frames.idx; sidecars go next to it).
+    /// The capture's index folder (holds frames.idx). Sidecars go in a `session_<n>/`
+    /// folder inside it; a new one is used whenever the cache starts over.
     pub cache_dir: PathBuf,
     /// The capture is still being written; call [`Engine::advance`] as frames commit.
     pub live: bool,
@@ -190,6 +193,8 @@ struct Shared {
     stamp: Option<String>,
     /// Settings the worker said it read, once its Hello arrives.
     config: Mutex<Vec<ConfigInput>>,
+    /// The current `session_<n>/` folder: sidecars, breadcrumb and worker logs.
+    sdir: Mutex<PathBuf>,
 }
 
 pub struct Engine {
@@ -204,8 +209,10 @@ impl Engine {
         let mut cfg = cfg;
         cfg.capture = std::path::absolute(&cfg.capture)?;
         cfg.cache_dir = std::path::absolute(&cfg.cache_dir)?;
-        let dir = cfg.cache_dir.clone();
-        std::fs::create_dir_all(&dir)?;
+        let root = cfg.cache_dir.clone();
+        std::fs::create_dir_all(&root)?;
+        let mut n = current_session(&root);
+        let mut dir = session_dir(&root, n);
         let stamp = capture_stamp(&cfg.capture);
         let mut meta = Meta::read(&dir);
         // Sidecars from another file, other preferences or other settings are useless,
@@ -220,12 +227,17 @@ impl Engine {
                     _ => true,
                 }
         });
-        if !key_ok {
-            for f in SIDECARS {
-                let _ = std::fs::remove_file(dir.join(f));
-            }
+        if !key_ok && dir.exists() {
+            // A fresh folder rather than deleting files a reader may still hold open
+            // (Windows refuses that).
+            n += 1;
+            dir = session_dir(&root, n);
+            let _ = std::fs::remove_dir_all(&dir);
             meta = None;
         }
+        std::fs::create_dir_all(&dir)?;
+        set_current_session(&root, n)?;
+        remove_stale_sessions(&root, n);
         let complete = !cfg.live
             && meta.as_ref().is_some_and(|m| m.complete)
             && ColsReader::open(&dir)
@@ -266,6 +278,7 @@ impl Engine {
             restarts: AtomicUsize::new(0),
             pass1_error: Mutex::new(None),
             stamp,
+            sdir: Mutex::new(dir.clone()),
             config: Mutex::new(Vec::new()),
             peek: Mutex::new(Peek {
                 proc: None,
@@ -367,6 +380,11 @@ impl Engine {
         self.s.protos.lock().unwrap().clone()
     }
 
+    /// The current `session_<n>/` folder (sidecars, breadcrumb, worker logs).
+    pub fn session_dir(&self) -> PathBuf {
+        self.s.sdir()
+    }
+
     /// Column block `block` (rows `block*4096 ..`), from the sidecar or the live tail.
     /// Call off the UI thread: sealed blocks are read from disk.
     pub fn block(&self, block: usize) -> io::Result<Option<ColBlock>> {
@@ -375,7 +393,7 @@ impl Engine {
         if start >= rows {
             return Ok(None);
         }
-        let dir = &self.s.cfg.cache_dir;
+        let dir = &self.s.sdir();
         let mut g = self.s.reader.lock().unwrap();
         if g.is_none() {
             *g = Some(ColsReader::open(dir)?);
@@ -597,7 +615,7 @@ impl Shared {
 
     /// Opens the sidecar writers, aligning both on the same frame. Returns rows kept.
     fn open_writers(&self) -> io::Result<u64> {
-        let dir = &self.cfg.cache_dir;
+        let dir = &self.sdir();
         let (mut c, crows) = ColsWriter::open(dir)?;
         let (mut p, pframes) = ProtosWriter::open(dir)?;
         let kept = crows.min(pframes);
@@ -610,7 +628,7 @@ impl Shared {
     }
 
     fn breadcrumb_path(&self) -> PathBuf {
-        self.cfg.cache_dir.join("worker.crumb")
+        self.sdir().join("worker.crumb")
     }
 
     fn worker_args(&self, peek: bool, emit_from: u64) -> Vec<String> {
@@ -647,11 +665,8 @@ impl Shared {
     fn spawn_main(self: &Arc<Self>, emit_from: u64) -> io::Result<()> {
         let _ = std::fs::remove_file(self.breadcrumb_path());
         let args = self.worker_args(false, emit_from);
-        let (mut proc, out) = process::spawn(
-            &self.cfg.worker,
-            &args,
-            &self.cfg.cache_dir.join("worker.log"),
-        )?;
+        let (mut proc, out) =
+            process::spawn(&self.cfg.worker, &args, &self.sdir().join("worker.log"))?;
         let adv = self.advance.load(Ordering::Relaxed);
         if adv > 0 {
             Request::Advance(adv).write_to(&mut proc.stdin)?;
@@ -682,11 +697,8 @@ impl Shared {
         let mut g = self.peek.lock().unwrap();
         if g.proc.is_none() {
             let args = self.worker_args(true, 0);
-            let (proc, out) = process::spawn(
-                &self.cfg.worker,
-                &args,
-                &self.cfg.cache_dir.join("peek.log"),
-            )?;
+            let (proc, out) =
+                process::spawn(&self.cfg.worker, &args, &self.sdir().join("peek.log"))?;
             g.proc = Some(proc);
             g.generation += 1;
             g.reqs.clear();
@@ -894,8 +906,7 @@ impl Shared {
                 && now.is_some()
                 && (!self.cfg.live || self.advance.load(Ordering::Relaxed) == u32::MAX)
             {
-                self.meta(frames as u64, true, now)
-                    .write(&self.cfg.cache_dir)?;
+                self.meta(frames as u64, true, now).write(&self.sdir())?;
             }
         }
         *self.state.lock().unwrap() = match error {
@@ -965,7 +976,7 @@ impl Shared {
                         if self.writers.lock().unwrap().is_some() {
                             // Record the key now, so an interrupted Pass 1 can resume.
                             let m = self.meta(0, false, self.stamp.clone());
-                            if let Err(e) = m.write(&self.cfg.cache_dir) {
+                            if let Err(e) = m.write(&self.sdir()) {
                                 self.set_failed(&format!(
                                     "writing the dissection cache failed: {e}"
                                 ));
@@ -1011,7 +1022,7 @@ impl Shared {
 
     /// Records the worker's ABI; true if sidecars on disk came from a different one.
     fn abi_changed(&self, abi: &str) -> bool {
-        let path = self.cfg.cache_dir.join("worker.abi");
+        let path = self.sdir().join("worker.abi");
         let old = std::fs::read_to_string(&path).ok();
         let _ = std::fs::write(&path, abi);
         old.is_some_and(|o| o != abi)
@@ -1022,12 +1033,19 @@ impl Shared {
             let _ = p.child.kill();
             let _ = p.child.wait();
         }
-        // Close our own reader first: Windows can't delete a file that's still open.
+        // Close our own files, then move to a fresh session folder; the old one goes if
+        // nothing else (a UI reader on Windows) still holds it.
         *self.reader.lock().unwrap() = None;
-        let dir = &self.cfg.cache_dir;
-        for f in SIDECARS {
-            let _ = std::fs::remove_file(dir.join(f));
-        }
+        *self.writers.lock().unwrap() = None;
+        let root = &self.cfg.cache_dir;
+        let old = self.sdir();
+        let n = current_session(root) + 1;
+        let dir = session_dir(root, n);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        set_current_session(root, n)?;
+        *self.sdir.lock().unwrap() = dir;
+        let _ = std::fs::remove_dir_all(old);
         self.quarantined.lock().unwrap().clear();
         self.visited_quarantined.lock().unwrap().clear();
         *self.pass1_error.lock().unwrap() = None;
@@ -1037,6 +1055,10 @@ impl Shared {
         self.open_writers()?;
         self.epoch.fetch_add(1, Ordering::AcqRel);
         self.spawn_main(1)
+    }
+
+    fn sdir(&self) -> PathBuf {
+        self.sdir.lock().unwrap().clone()
     }
 
     fn set_failed(&self, why: &str) {
@@ -1070,7 +1092,7 @@ impl Shared {
                 .lock()
                 .unwrap()
                 .clone()
-                .or_else(|| last_log_line(&self.cfg.cache_dir.join("worker.log")))
+                .or_else(|| last_log_line(&self.sdir().join("worker.log")))
                 .unwrap_or_else(stopped);
             return fail(why);
         }
@@ -1101,7 +1123,7 @@ impl Shared {
             if !pass1_running && !self.cfg.live {
                 // Pass 1 is finished and saved: record the frame with it.
                 let m = self.meta(self.rows.load(Ordering::Acquire), true, self.stamp.clone());
-                let _ = m.write(&self.cfg.cache_dir);
+                let _ = m.write(&self.sdir());
             }
             format!(
                 "the dissection engine crashed showing frame {frame}; trees and filters now skip it"
@@ -1225,6 +1247,50 @@ fn parse_frames(v: &str) -> Vec<u32> {
         .filter(|s| !s.is_empty())
         .filter_map(|s| s.parse().ok())
         .collect()
+}
+
+fn session_dir(root: &Path, n: u64) -> PathBuf {
+    root.join(format!("session_{n}"))
+}
+
+/// The current session number recorded in `root` (1 if none).
+fn current_session(root: &Path) -> u64 {
+    std::fs::read_to_string(root.join(SESSION_FILE))
+        .ok()
+        .and_then(|t| t.trim().parse().ok())
+        .unwrap_or(1)
+}
+
+/// Records session `n` as current: written aside, then renamed over the old record.
+fn set_current_session(root: &Path, n: u64) -> io::Result<()> {
+    let tmp = root.join(format!("{SESSION_FILE}.tmp"));
+    std::fs::write(&tmp, n.to_string())?;
+    std::fs::rename(&tmp, root.join(SESSION_FILE))
+}
+
+/// Removes other sessions' folders, and sidecars from before session folders existed.
+/// Best effort: a folder still open elsewhere stays until the next start.
+fn remove_stale_sessions(root: &Path, current: u64) {
+    for f in SIDECARS
+        .iter()
+        .chain(&["worker.crumb", "worker.log", "peek.log", "worker.abi"])
+    {
+        let _ = std::fs::remove_file(root.join(f));
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        if let Some(n) = name
+            .strip_prefix("session_")
+            .and_then(|n| n.parse::<u64>().ok())
+            && n != current
+        {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 /// The capture's streaming BLAKE3 recorded by Pass 0 in the same folder, if Pass 0 has

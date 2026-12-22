@@ -835,13 +835,25 @@ impl CaptureTailer {
 
     /// A record that isn't a packet but that libwiretap numbers like one.
     fn push_non_packet(&mut self, offset: u64, len: u32, payload_rel: u16) -> io::Result<()> {
-        let (secs, nsecs) = self.last_ts;
+        self.push_record(offset, len, payload_rel, None)
+    }
+
+    /// A non-packet record; `ts` is its own time if it has one (else it shows the last
+    /// frame's, as in Wireshark).
+    fn push_record(
+        &mut self,
+        offset: u64,
+        len: u32,
+        payload_rel: u16,
+        ts: Option<(i64, u32)>,
+    ) -> io::Result<()> {
+        let (secs, nsecs) = ts.unwrap_or(self.last_ts);
         let e = FrameIndexEntry::new(
             offset,
             NON_PACKET_IFACE,
             secs,
             nsecs,
-            false,
+            ts.is_some(),
             false,
             len,
             len,
@@ -1693,12 +1705,17 @@ impl CaptureTailer {
                             }
                         }
                         BLOCK_TYPE_SYSTEMD_JOURNAL_EXPORT => {
-                            self.push_non_packet(offset, block_len.saturating_sub(12), 8)?;
+                            let (len, ts) = systemd_entry(&self.reader, offset, block_len)?;
+                            self.push_record(offset, len, 8, ts)?;
                             frames_added += 1;
                         }
                         t if BLOCK_TYPES_SYSDIG_EVENT.contains(&t) => {
-                            self.push_non_packet(offset, block_len.saturating_sub(12), 8)?;
-                            frames_added += 1;
+                            if let Some((len, rel, ts)) =
+                                sysdig_event(&self.reader, offset, block_len, t, block_endian)?
+                            {
+                                self.push_record(offset, len, rel, ts)?;
+                                frames_added += 1;
+                            }
                         }
                         BLOCK_TYPE_LEGACY_DPIB => {
                             self.append_aux_record(
@@ -2334,6 +2351,76 @@ impl LiveRingTailer {
 }
 
 use std::time::Duration;
+
+/// A systemd journal export block, as libwiretap reads it: the entry's length without
+/// trailing NULs, and its `__REALTIME_TIMESTAMP=` (microseconds) if it has a valid one.
+fn systemd_entry(
+    reader: &SlabCacheReader,
+    offset: u64,
+    block_len: u32,
+) -> io::Result<(u32, Option<(i64, u32)>)> {
+    let content = block_len.saturating_sub(12) as usize;
+    let mut buf = vec![0u8; content];
+    reader.read_exact_at(offset + 8, &mut buf)?;
+    while buf.last() == Some(&0) {
+        buf.pop();
+    }
+    const KEY: &[u8] = b"__REALTIME_TIMESTAMP=";
+    let ts = buf
+        .windows(KEY.len())
+        .position(|w| w == KEY)
+        .and_then(|at| {
+            let digits: Vec<u8> = buf[at + KEY.len()..]
+                .iter()
+                .take_while(|c| c.is_ascii_digit())
+                .copied()
+                .collect();
+            std::str::from_utf8(&digits).ok()?.parse::<u64>().ok()
+        })
+        .map(|us| ((us / 1_000_000) as i64, (us % 1_000_000) as u32 * 1000));
+    Ok((buf.len() as u32, ts))
+}
+
+/// (event data length, data offset in the block, own timestamp).
+type SysdigRecord = (u32, u16, Option<(i64, u32)>);
+
+/// A Sysdig event block, as libwiretap reads it (pcapng-sysdig.c): (event data length,
+/// offset of the data in the block, timestamp if non-zero). `None` if it's malformed.
+fn sysdig_event(
+    reader: &SlabCacheReader,
+    offset: u64,
+    block_len: u32,
+    block_type: u32,
+    e: Endianness,
+) -> io::Result<Option<SysdigRecord>> {
+    let has_flags = matches!(block_type, 0x208 | 0x217 | 0x222);
+    let has_nparams = matches!(block_type, 0x216 | 0x217 | 0x221 | 0x222);
+    let preamble = 2 + if has_flags { 4 } else { 0 };
+    let header = 22 + if has_nparams { 4 } else { 0 };
+    let content = block_len.saturating_sub(12);
+    let Some(remaining) = content.checked_sub(preamble + header) else {
+        return Ok(None);
+    };
+    let mut h = [0u8; 32];
+    reader.read_exact_at(offset + 8, &mut h[..(preamble + header) as usize])?;
+    let p = preamble as usize;
+    let ts = match e {
+        Endianness::Little => u64::from_le_bytes(h[p..p + 8].try_into().unwrap()),
+        Endianness::Big => u64::from_be_bytes(h[p..p + 8].try_into().unwrap()),
+    };
+    let event_len = e.read_u32(&h[p + 16..p + 20]);
+    let Some(mut data) = event_len.checked_sub(header) else {
+        return Ok(None);
+    };
+    // Writers that count an absent number-of-params field (see libwiretap).
+    let in_memory = if has_nparams { 0 } else { 4 };
+    if data > remaining && in_memory <= data && data - in_memory <= remaining {
+        data -= in_memory;
+    }
+    let data = data.min(remaining);
+    let ts = (ts != 0).then_some(((ts / 1_000_000_000) as i64, (ts % 1_000_000_000) as u32));
+    Ok(Some((data, (8 + preamble + header) as u16, ts)))
+}
 
 /// A Wireshark custom block holding a process-information entry (kept by libwiretap, not
 /// returned as a record).

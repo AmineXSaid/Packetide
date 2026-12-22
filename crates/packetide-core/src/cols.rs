@@ -347,9 +347,11 @@ impl ColsWriter {
             rows: self.pending.len() as u16,
             check: check16(&payload),
         };
-        // Payload first, index entry second: a reader never sees an entry without its data.
+        // Payload first, made durable, then the index entry: neither a reader nor a reopen
+        // after power loss sees an entry without its data.
         self.lz4.seek(SeekFrom::Start(self.end))?;
         self.lz4.write_all(&payload)?;
+        self.lz4.sync_data()?;
         self.idx
             .seek(SeekFrom::Start((self.entries.len() * IDX_ENTRY) as u64))?;
         self.idx.write_all(&e.to_bytes())?;

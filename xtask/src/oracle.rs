@@ -119,11 +119,16 @@ const KEYED: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Trees compared in the app's default view (hidden items hidden) against `tshark -V`.
+const PLAIN_FRAMES: usize = 100;
+/// Packet separator for `tshark -V -S` (no label holds it).
+const PACKET_SEP: &str = "--packetide-oracle-packet--";
 /// Bytes are compared for this many of the sampled frames.
 const BYTES_FRAMES: usize = 200;
 /// Trees fetched again after the filters, to report dissectors that change on re-dissection.
 const DRIFT_FRAMES: usize = 32;
 const SYNTHETIC: &str = "synthetic-multislice.pcap";
+const SYNTHETIC_RECORDS: &str = "synthetic-records.pcapng";
 
 /// Every frame's tree is compared in files up to this size. Bigger files compare the
 /// first `TREE_HEAD` frames, `TREE_SPREAD` evenly spaced ones and the last `TREE_TAIL`.
@@ -183,6 +188,8 @@ struct Outcome {
     filters: usize,
     /// Filter runs where tshark matched at least one frame.
     filters_nonempty: usize,
+    /// Of those, the per-file filters made from the file's own values: (runs, matched).
+    derived: (usize, usize),
     /// Frames whose bytes were compared.
     bytes: usize,
     /// No./Time/Length were compared (Pass 0 reads the format).
@@ -234,6 +241,15 @@ pub fn run(o: Options) -> io::Result<bool> {
     // The worker runs from its own folder: give it absolute paths.
     let scratch = std::fs::canonicalize(&scratch)?;
 
+    // Both sides read the key tables Wireshark's test suite uses (802.11 passphrases, PSKs
+    // and TKs, TLS RSA keys, ESP SAs, IKE, DTLS): a configuration folder of their own.
+    let suite_config = corpus.parent().unwrap_or(&corpus).join("config");
+    let keys = corpus.parent().unwrap_or(&corpus).join("keys");
+    let config = scratch.join("config");
+    let decryption_config = write_suite_config(&suite_config, &keys, &config)?;
+    // SAFETY: nothing else runs yet; every worker and tshark started from here inherits it.
+    unsafe { std::env::set_var("WIRESHARK_CONFIG_DIR", &config) };
+
     let exclusions = load_exclusions();
     let mut files: Vec<PathBuf> = std::fs::read_dir(&corpus)?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -252,6 +268,14 @@ pub fn run(o: Options) -> io::Result<bool> {
     {
         let p = scratch.join(SYNTHETIC);
         std::fs::write(&p, synthetic_capture(10_000))?;
+        files.push(p);
+    }
+    if o.only
+        .as_ref()
+        .is_none_or(|s| SYNTHETIC_RECORDS.contains(s.as_str()))
+    {
+        let p = scratch.join(SYNTHETIC_RECORDS);
+        std::fs::write(&p, synthetic_records())?;
         files.push(p);
     }
     let (excluded, files): (Vec<PathBuf>, Vec<PathBuf>) = files
@@ -330,11 +354,23 @@ pub fn run(o: Options) -> io::Result<bool> {
     let nonempty: usize = checked.iter().map(|(_, o)| o.filters_nonempty).sum();
     let bytes: usize = checked.iter().map(|(_, o)| o.bytes).sum();
     let timing = checked.iter().filter(|(_, o)| o.timing).count();
+    let (derived_runs, derived_hit) = checked
+        .iter()
+        .fold((0, 0), |a, (_, o)| (a.0 + o.derived.0, a.1 + o.derived.1));
     let keyed = checked.iter().filter(|(_, o)| o.keyed).count();
     let mut r = String::new();
     let _ = writeln!(r, "# Oracle report\n");
     let _ = writeln!(r, "Reference: {version}  ");
     let _ = writeln!(r, "Corpus: `{}`  ", corpus.display());
+    let _ = writeln!(
+        r,
+        "Decryption: {}  ",
+        if decryption_config {
+            "the test suite's key tables (802.11, TLS, DTLS, ESP, IKE) for every file"
+        } else {
+            "test/config not found, no key tables"
+        }
+    );
     let _ = writeln!(r, "Time: {:.0} s\n", started.elapsed().as_secs_f32());
     let _ = writeln!(
         r,
@@ -347,7 +383,8 @@ pub fn run(o: Options) -> io::Result<bool> {
     );
     let _ = writeln!(
         r,
-        "Coverage: {nonempty} of {filters} filter runs matched at least one frame in tshark; \
+        "Coverage: {nonempty} of {filters} filter runs matched at least one frame in tshark \
+         ({derived_hit} of the {derived_runs} made from each file's own field values); \
          bytes compared for {bytes} frames; No./Time/Length for {timing} files (the formats \
          Pass 0 reads); {keyed} files dissected with keys.\n"
     );
@@ -408,6 +445,36 @@ fn name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+/// Writes the test suite's UAT key tables (test/config/*.tmpl, both 802.11 variants
+/// merged) into `dir`, as its conftest.py does, and turns 802.11 decryption on. Returns
+/// false if the suite's config folder isn't there.
+fn write_suite_config(suite: &Path, keys: &Path, dir: &Path) -> io::Result<bool> {
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("preferences"), "wlan.enable_decryption: TRUE\n")?;
+    if !suite.is_dir() {
+        return Ok(false);
+    }
+    let key_dir = format!("{}/", keys.display()).replace('\\', "\\x5c");
+    let read = |n: &str| std::fs::read_to_string(suite.join(n)).unwrap_or_default();
+    for uat in [
+        "80211_keys",
+        "dtlsdecrypttablefile",
+        "esp_sa",
+        "ssl_keys",
+        "c1222_decryption_table",
+        "ikev1_decryption_table",
+        "ikev2_decryption_table",
+    ] {
+        let mut text = read(&format!("{uat}.tmpl"));
+        if uat == "80211_keys" {
+            text.push('\n');
+            text.push_str(&read("80211_keys.user_tk_tmpl"));
+        }
+        std::fs::write(dir.join(uat), text.replace("TEST_KEYS_DIR", &key_dir))?;
+    }
+    Ok(true)
 }
 
 /// `xtask/oracle-exclusions.txt`: `file<TAB>reason` per line, `#` comments.
@@ -578,6 +645,9 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     }
     let frames = theirs.len().min(ours.len()) as u64;
     let mut tree_seen: Vec<(u64, Flat)> = Vec::new();
+    // Filters made from values this file's fields really have, so they match something.
+    let mut derived: Vec<String> = Vec::new();
+    let mut plain_sample: Vec<u64> = Vec::new();
     let sampled = frames > TREE_ALL;
 
     if ctx.tree && frames > 0 {
@@ -609,6 +679,8 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
         }
         let (_, pdml, _) = tshark(ctx, &prefs, &args)?;
         let packets = parse_pdml(&pdml)?;
+        derived = derived_filters(&pdml);
+        plain_sample = sample.iter().take(PLAIN_FRAMES).copied().collect();
         for (frame, theirs) in sample.iter().zip(packets.iter()) {
             out.trees += 1;
             let mut mine = Vec::new();
@@ -659,13 +731,36 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
                 }
             }
         }
-        for f in FILTERS {
+        let fixed = FILTERS.len();
+        for (i, f) in FILTERS
+            .iter()
+            .copied()
+            .chain(derived.iter().map(String::as_str))
+            .enumerate()
+        {
             out.filters += 1;
             let (d, nonempty) = check_filter(ctx, &engine, &prefs, &path, f)?;
             out.filters_nonempty += usize::from(nonempty);
+            if i >= fixed {
+                out.derived.0 += 1;
+                out.derived.1 += usize::from(nonempty);
+            }
             if let Some(d) = d {
                 out.failures.push((format!("filter `{f}`"), d));
             }
+        }
+    }
+    // The app's default view, hidden items hidden, against tshark's text tree.
+    if ctx.tree && !plain_sample.is_empty() {
+        let plain: Vec<String> = prefs
+            .iter()
+            .filter(|p| *p != SHOW_HIDDEN)
+            .cloned()
+            .collect();
+        if let Some(d) =
+            check_plain_trees(ctx, file, &dir.join("plain"), &plain, &path, &plain_sample)?
+        {
+            out.failures.push(("default view tree".into(), d));
         }
     }
     // Trees once more, after every filter pass: a difference now is the dissector keeping
@@ -1023,6 +1118,101 @@ fn json_field(pkt: &serde_json::Value, k: &str) -> String {
     }
 }
 
+/// A pcapng mixing packets with the records libwiretap also numbers as frames: a systemd
+/// journal entry and Sysdig events (own timestamps), custom blocks (none), a Wireshark
+/// process-information block (not a frame), and a Bluetooth H4 interface whose 4-byte
+/// pseudo-header Wireshark strips.
+fn synthetic_records() -> Vec<u8> {
+    fn block(out: &mut Vec<u8>, kind: u32, body: &[u8]) {
+        let pad = (4 - body.len() % 4) % 4;
+        let len = (12 + body.len() + pad) as u32;
+        out.extend(kind.to_le_bytes());
+        out.extend(len.to_le_bytes());
+        out.extend(body);
+        out.extend(std::iter::repeat_n(0u8, pad));
+        out.extend(len.to_le_bytes());
+    }
+    fn epb(out: &mut Vec<u8>, iface: u32, us: u64, data: &[u8]) {
+        let mut b = Vec::new();
+        b.extend(iface.to_le_bytes());
+        b.extend(((us >> 32) as u32).to_le_bytes());
+        b.extend((us as u32).to_le_bytes());
+        b.extend((data.len() as u32).to_le_bytes());
+        b.extend((data.len() as u32).to_le_bytes());
+        b.extend(data);
+        block(out, 6, &b);
+    }
+    fn sysdig(out: &mut Vec<u8>, kind: u32, ns: u64, data: &[u8]) {
+        let (flags, nparams) = (matches!(kind, 0x208 | 0x217), matches!(kind, 0x216 | 0x217));
+        let mut b = Vec::new();
+        b.extend(1u16.to_le_bytes()); // cpu
+        if flags {
+            b.extend(0u32.to_le_bytes());
+        }
+        b.extend(ns.to_le_bytes());
+        b.extend(4242u64.to_le_bytes()); // thread
+        let hdr = 22 + if nparams { 4 } else { 0 };
+        b.extend(((hdr + data.len()) as u32).to_le_bytes());
+        b.extend(1u16.to_le_bytes()); // event type
+        if nparams {
+            b.extend(0u32.to_le_bytes());
+        }
+        b.extend(data);
+        block(out, kind, &b);
+    }
+    let mut out = Vec::new();
+    let mut shb = Vec::new();
+    shb.extend(0x1A2B_3C4Du32.to_le_bytes());
+    shb.extend(1u16.to_le_bytes());
+    shb.extend(0u16.to_le_bytes());
+    shb.extend((-1i64).to_le_bytes());
+    block(&mut out, 0x0A0D_0D0A, &shb);
+    for linktype in [1u16, 201] {
+        let mut idb = Vec::new();
+        idb.extend(linktype.to_le_bytes());
+        idb.extend(0u16.to_le_bytes());
+        idb.extend(65535u32.to_le_bytes());
+        block(&mut out, 1, &idb);
+    }
+    let base = 1_700_000_000_000_000u64;
+    let eth: Vec<u8> = [
+        &[0xff; 6][..],
+        &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+        &[0x08, 0x06],
+        &[0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01],
+        &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 10, 0, 0, 1],
+        &[0; 6],
+        &[10, 0, 0, 2],
+    ]
+    .concat();
+    epb(&mut out, 0, base, &eth);
+    let entry =
+        b"__REALTIME_TIMESTAMP=1700000002123456\nMESSAGE=hello from the journal\nPRIORITY=6\n";
+    block(&mut out, 9, entry);
+    let mut cb = 32473u32.to_le_bytes().to_vec(); // example PEN (RFC 5612)
+    cb.extend(b"opaque custom data");
+    block(&mut out, 0x0BAD, &cb);
+    let mut pib = 32622u32.to_le_bytes().to_vec();
+    pib.extend(3u32.to_le_bytes()); // process information: kept by libwiretap
+    pib.extend(8u32.to_le_bytes());
+    pib.extend([0u8; 8]);
+    block(&mut out, 0x0BAD, &pib);
+    // H4 with direction pseudo-header: HCI command Reset.
+    epb(
+        &mut out,
+        1,
+        base + 3_000_000,
+        &[0, 0, 0, 0, 0x01, 0x03, 0x0c, 0x00],
+    );
+    sysdig(&mut out, 0x204, 1_700_000_004_000_000_001, &[1, 2, 3, 4, 5]);
+    sysdig(&mut out, 0x217, 1_700_000_005_000_000_002, &[9; 7]);
+    let mut nc = 32473u32.to_le_bytes().to_vec();
+    nc.extend(b"do not copy");
+    block(&mut out, 0x4000_0BAD, &nc);
+    epb(&mut out, 0, base + 6_000_000, &eth);
+    out
+}
+
 /// A pcap of one HTTP download over TCP: `segments` 1000-byte segments after the
 /// handshake and request (10,005 frames for 10,000), one response reassembled across all
 /// of them. Several Pass 1 slices, sampled trees, and a filter whose matches depend on the
@@ -1115,6 +1305,177 @@ fn synthetic_capture(segments: usize) -> Vec<u8> {
         out.extend(f);
     }
     out
+}
+
+/// Filters built from the fields in `pdml`: for each of up to `DERIVED_PROTOCOLS`
+/// protocols, its first field's value (`name == value`), a range on it when it's a
+/// number, and the protocol itself, negated for one in three. They match frames by
+/// construction, so they test the filter engine where the fixed list matches nothing.
+fn derived_filters(pdml: &str) -> Vec<String> {
+    const DERIVED_PROTOCOLS: usize = 8;
+    let mut r = quick_xml::Reader::from_str(pdml);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    loop {
+        let e = match r.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.name().as_ref() == b"field" => e,
+            Ok(Event::Eof) | Err(_) => break,
+            _ => continue,
+        };
+        let attr = |k: &str| -> String {
+            e.try_get_attribute(k)
+                .ok()
+                .flatten()
+                .and_then(|a| a.unescape_value().ok().map(|v| v.into_owned()))
+                .unwrap_or_default()
+        };
+        let name = attr("name");
+        let show = attr("show");
+        let proto = name.split('.').next().unwrap_or("").to_string();
+        if !name.contains('.')
+            || name.starts_with("_ws.")
+            || proto == "frame"
+            || show.is_empty()
+            || show.len() > 64
+            || show.contains(['\n', '\r'])
+            || seen.contains(&proto)
+        {
+            continue;
+        }
+        seen.insert(proto.clone());
+        let number = show.parse::<u64>().ok().or_else(|| {
+            show.strip_prefix("0x")
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+        });
+        let address = show.len() > 2
+            && show
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+            && show.contains([':', '.']);
+        let value = if number.is_some() || address {
+            show.clone()
+        } else {
+            format!("\"{}\"", show.replace('\\', "\\\\").replace('"', "\\\""))
+        };
+        out.push(format!("{name} == {value}"));
+        if let Some(n) = number {
+            out.push(format!(
+                "{name} >= {} && {name} <= {}",
+                n.saturating_sub(1),
+                n + 1
+            ));
+        }
+        out.push(if seen.len() % 3 == 0 {
+            format!("!{proto}")
+        } else {
+            proto
+        });
+        if seen.len() >= DERIVED_PROTOCOLS {
+            break;
+        }
+    }
+    out
+}
+
+/// Trees as the app shows them by default (hidden items hidden), in a session of their own,
+/// against `tshark -V`, which prints the same view: (depth, label) per line.
+fn check_plain_trees(
+    ctx: &Ctx,
+    file: &Path,
+    dir: &Path,
+    prefs: &[String],
+    path: &str,
+    frames: &[u64],
+) -> io::Result<Option<String>> {
+    let mut cfg = EngineConfig::new(ctx.worker.clone(), file.to_path_buf(), dir.to_path_buf());
+    cfg.prefs = prefs.to_vec();
+    let engine = Engine::start(cfg, || {})?;
+    let t = Instant::now();
+    while engine.state() == Pass1State::Running {
+        if t.elapsed() > TIMEOUT {
+            return Err(io::Error::other("Pass 1 timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let list = frames
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let filter = format!("frame.number in {{{list}}}");
+    let (_, text, _) = tshark(
+        ctx,
+        prefs,
+        &[
+            "-2",
+            "-R",
+            FIRST_PASS_TREE,
+            "-r",
+            path,
+            "-V",
+            "-S",
+            PACKET_SEP,
+            "-Y",
+            &filter,
+        ],
+    )?;
+    // Per packet: the tree lines. Under each `Data` item tshark prints a blank line and a
+    // hex dump (epan/print.c), which the app shows in its Bytes pane instead.
+    let hex_dump = |l: &str| {
+        l.split_once("  ")
+            .is_some_and(|(off, _)| off.len() >= 4 && off.chars().all(|c| c.is_ascii_hexdigit()))
+    };
+    let theirs: Vec<Vec<String>> = text
+        .split(&format!("{PACKET_SEP}\n"))
+        .map(|p| {
+            p.lines()
+                .filter(|l| !l.is_empty() && !hex_dump(l))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    if theirs.len() != frames.len() {
+        return Ok(Some(format!(
+            "tshark printed {} of {} packets",
+            theirs.len(),
+            frames.len()
+        )));
+    }
+    for (frame, theirs) in frames.iter().zip(&theirs) {
+        let mut mine = Vec::new();
+        text_tree(&engine, frame - 1, 0, 0, &mut mine)?;
+        if let Some(i) = (0..mine.len().max(theirs.len())).find(|&i| mine.get(i) != theirs.get(i)) {
+            return Ok(Some(format!(
+                "frame {frame} line {}: ours {:?}, tshark {:?}",
+                i + 1,
+                mine.get(i),
+                theirs.get(i)
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// Every node's line, depth first, as `tshark -V` prints it (4 spaces a level).
+fn text_tree(
+    engine: &Engine,
+    frame0: u64,
+    parent: u32,
+    depth: usize,
+    out: &mut Vec<String>,
+) -> io::Result<()> {
+    for n in engine.tree(frame0, 0, parent, TIMEOUT)?.nodes {
+        // The app shows the matching colouring rule, as Wireshark's GUI does; tshark doesn't.
+        if n.abbrev.starts_with("frame.coloring_rule.") {
+            continue;
+        }
+        out.push(format!("{}{}", "    ".repeat(depth), n.label));
+        if n.has_children {
+            text_tree(engine, frame0, n.id, depth + 1, out)?;
+        }
+    }
+    Ok(())
 }
 
 /// (depth, field name, label, pos, size), depth first.

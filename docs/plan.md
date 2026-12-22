@@ -124,6 +124,8 @@ To eliminate concurrent C-writer / Rust-reader data races and cross-process stri
 | **`protos.roarchunk` + `protos.roaridx`** | Partitioned along **65,536-packet chunk boundaries** (`chunk_id = frame >> 16`) and keyed by **canonical protocol filter name string** (`"dns"`, `"smb2"` — immune to `proto_id` shifts across plugins/builds). Worker mutates only the single active `<65,536` tail chunk in private RAM, then appends immutable serialized `u16` Roaring containers payload-first -> index-second. | ~10–30 MB/12M pkts. Zero concurrent `CRoaring` mutation races; flat worker bitmap RAM. |
 | **`session_<epoch>/`** | Every change to `Decode As`, TLS keylogs, Preferences, UATs, Coloring Rules, or Custom Columns writes to a fresh `session_<epoch+1>/` folder. | Zero Win32 sharing violations with active UI readers; safe instant rollback/re-index. |
 
+*As built (M2):* the cache folder's `session` file names the current `session_<n>/`. A new folder is used whenever the cache key changes or Pass 1 starts over, and the other folders are removed at start, best effort. Each sidecar payload is `fsync`ed before its index entry is written (no measurable Pass 1 cost on the 2 GB capture).
+
 - **Sound Cache Key:** `(file_size, FileId, ChangeTime, streaming_BLAKE3, worker_abi_hash, hash(prefs, decode_as, disabled_protos, uats, colorfilters, hosts, plugins, tls_keylog_mtime_hash))` -> **`<200 ms` instant reopen**.
 
 ---
