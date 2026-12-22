@@ -45,6 +45,14 @@ pub fn setup_test_worker() -> Option<(PathBuf, PathBuf)> {
     None
 }
 
+/// Pass 0 into `dir`, as the app runs it before reopening: the engine reuses sidecars
+/// only when Pass 0's content hash backs them. A file Pass 0 refuses is left unindexed
+/// (tests of files that aren't captures).
+pub fn index(cap: &std::path::Path, dir: &std::path::Path) {
+    let p = packetide_core::pass0::Pass0Progress::default();
+    let _ = packetide_core::cache::open_or_scan_in(cap, dir, &p, None);
+}
+
 pub fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("pi-engine-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -109,13 +117,16 @@ pub fn run_filter(e: &Engine, expr: &str) -> (Vec<u64>, u64, Option<String>) {
     let g2 = got.clone();
     let wk = w.callback();
     e.apply_filter(expr, 0, move |ev| {
-        let mut g = g2.lock().unwrap();
-        match ev {
-            FilterEvent::Matches(f) => g.0.extend(f),
-            FilterEvent::Done {
-                scanned_to, error, ..
-            } => g.1 = Some((scanned_to, error)),
+        {
+            let mut g = g2.lock().unwrap();
+            match ev {
+                FilterEvent::Matches(f) => g.0.extend(f),
+                FilterEvent::Done {
+                    scanned_to, error, ..
+                } => g.1 = Some((scanned_to, error)),
+            }
         }
+        // Not under `got`'s lock: the waiter holds the waker's lock while it reads `got`.
         wk();
     });
     w.wait_until("filter", || got.lock().unwrap().1.is_some());

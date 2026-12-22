@@ -282,3 +282,18 @@ fn tshark_parity_on_frame_index() {
         }
     }
 }
+
+#[test]
+fn a_capture_cut_short_mid_packet_keeps_its_complete_packets() {
+    let t = TempDir::new("cut_short");
+    for (name, bytes) in [
+        ("a.pcapng", pcapng(100).0),
+        ("a.pcap", classic_pcap_ns_be(100)),
+    ] {
+        let cap = write(&t.0, name, &bytes[..bytes.len() - 10]);
+        let o = open_or_scan(&cap, &t.0.join("cache"), &Pass0Progress::default()).unwrap();
+        assert_eq!(o.result.frames, 99, "{name}");
+        let o = open_or_scan(&cap, &t.0.join("cache"), &Pass0Progress::default()).unwrap();
+        assert!(o.reused && o.result.frames == 99, "{name}");
+    }
+}

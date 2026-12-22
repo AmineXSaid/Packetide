@@ -13,6 +13,7 @@ fn pass1_sidecars_requests_and_instant_reopen() {
     };
     let cap = corpus.join("http-ooo.pcap");
     let dir = tmp("main");
+    index(&cap, &dir);
     let w = Waker::default();
     let e = Engine::start(
         EngineConfig::new(worker.clone(), cap.clone(), dir.clone()),

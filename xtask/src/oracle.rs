@@ -235,7 +235,10 @@ pub fn run(o: Options) -> io::Result<bool> {
     let report_path = o
         .report
         .unwrap_or_else(|| target.join("oracle").join("report.md"));
-    let scratch = target.join("oracle").join("cache");
+    // A folder per run: a second oracle run at the same time must not wipe this one's.
+    let scratch = target
+        .join("oracle")
+        .join(format!("cache-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch)?;
     // The worker runs from its own folder: give it absolute paths.
@@ -592,10 +595,12 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
                     || why.contains("isn't in a")
                     || why.contains("format that tshark understands")
                     || why.contains("doesn't exist"));
-            if unreadable || (cols_code == 0 && why == "no packets") {
+            if unreadable {
                 out.skipped = Some(why);
                 return Ok(out);
             }
+            // No packets (an empty capture): compared like any other file, so the app
+            // must show no rows either.
             Vec::new()
         }
         Err(e) => return Err(io::Error::other(format!("tshark JSON: {e}"))),
@@ -686,7 +691,17 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
                 .join(",");
             format!("frame.number in {{{list}}}")
         };
-        let mut args = vec!["-2", "-R", FIRST_PASS_TREE, "-r", &path, "-T", "pdml"];
+        // --color: tshark applies the colouring rules, as the app does, and shows the match.
+        let mut args = vec![
+            "-2",
+            "-R",
+            FIRST_PASS_TREE,
+            "--color",
+            "-r",
+            &path,
+            "-T",
+            "pdml",
+        ];
         if !all {
             args.extend(["-Y", &filter]);
         }
@@ -1365,11 +1380,14 @@ fn synthetic_capture(segments: usize) -> Vec<u8> {
 /// protocols, its first field's value (`name == value`), a range on it when it's a
 /// number, and the protocol itself, negated for one in three. They match frames by
 /// construction, so they test the filter engine where the fixed list matches nothing.
+/// Then a few compounds of the first two protocols' values: `!a`, `a && b`, `a || !b`,
+/// which mostly match too, and test negation and logic on real values.
 fn derived_filters(pdml: &str) -> Vec<String> {
     const DERIVED_PROTOCOLS: usize = 8;
     let mut r = quick_xml::Reader::from_str(pdml);
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
+    let mut values: Vec<String> = Vec::new();
     loop {
         let e = match r.read_event() {
             Ok(Event::Start(e)) | Ok(Event::Empty(e)) if e.name().as_ref() == b"field" => e,
@@ -1412,6 +1430,7 @@ fn derived_filters(pdml: &str) -> Vec<String> {
             format!("\"{}\"", show.replace('\\', "\\\\").replace('"', "\\\""))
         };
         out.push(format!("{name} == {value}"));
+        values.push(format!("{name} == {value}"));
         if let Some(n) = number {
             out.push(format!(
                 "{name} >= {} && {name} <= {}",
@@ -1427,6 +1446,11 @@ fn derived_filters(pdml: &str) -> Vec<String> {
         if seen.len() >= DERIVED_PROTOCOLS {
             break;
         }
+    }
+    if let [a, b, ..] = values.as_slice() {
+        out.push(format!("!({a})"));
+        out.push(format!("({a}) && ({b})"));
+        out.push(format!("({a}) || !({b})"));
     }
     out
 }
@@ -1464,6 +1488,7 @@ fn check_plain_trees(
             "-2",
             "-R",
             FIRST_PASS_TREE,
+            "--color",
             "-r",
             path,
             "-V",
@@ -1520,10 +1545,6 @@ fn text_tree(
     out: &mut Vec<String>,
 ) -> io::Result<()> {
     for n in engine.tree(frame0, 0, parent, TIMEOUT)?.nodes {
-        // The app shows the matching colouring rule, as Wireshark's GUI does; tshark doesn't.
-        if n.abbrev.starts_with("frame.coloring_rule.") {
-            continue;
-        }
         out.push(format!("{}{}", "    ".repeat(depth), n.label));
         if n.has_children {
             text_tree(engine, frame0, n.id, depth + 1, out)?;
@@ -1556,10 +1577,6 @@ fn our_tree(
         } else {
             n.label
         };
-        // The app shows the matching colouring rule, as Wireshark's GUI does; tshark doesn't.
-        if n.abbrev.starts_with("frame.coloring_rule.") {
-            continue;
-        }
         let pos = match parent_start {
             Some(p) if n.start < p => p + n.start,
             _ => n.start,

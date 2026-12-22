@@ -16,6 +16,7 @@ fn editing_the_profile_invalidates_the_cache() {
     unsafe { std::env::set_var("WIRESHARK_CONFIG_DIR", &profile) };
     let cap = corpus.join("http-ooo.pcap");
     let start = || {
+        index(&cap, &dir.join("cache"));
         let w = Waker::default();
         let e = Engine::start(
             EngineConfig::new(worker.clone(), cap.clone(), dir.join("cache")),
@@ -44,6 +45,41 @@ fn editing_the_profile_invalidates_the_cache() {
     assert_eq!(absolute.len(), relative.len());
     assert_ne!(absolute, relative, "Info shows absolute sequence numbers");
     drop(e);
+
+    // An edit that keeps the file's size and write time: its content counts too.
+    let prefs = profile.join("preferences");
+    let mtime = std::fs::metadata(&prefs).unwrap().modified().unwrap();
+    std::fs::write(&prefs, "tcp.relative_sequence_numbers:  TRUE\n").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&prefs)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    let (e, instant) = start();
+    assert!(
+        !instant,
+        "same size and time, other content: the cache must not be used"
+    );
+    assert_eq!(all_rows(&e), relative);
+    drop(e);
+
+    // Another settings folder: caught before the worker even reports what it read.
+    let other = dir.join("other-profile");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::copy(&prefs, other.join("preferences")).unwrap();
+    let (e, _) = start();
+    drop(e);
+    // SAFETY: as above; no worker is running.
+    unsafe { std::env::set_var("WIRESHARK_CONFIG_DIR", &other) };
+    let (e, instant) = start();
+    assert!(
+        !instant,
+        "another settings folder: the cache must not be used"
+    );
+    drop(e);
+    unsafe { std::env::set_var("WIRESHARK_CONFIG_DIR", &profile) };
+    drop(start().0);
 
     // Window-state files don't count.
     std::fs::write(profile.join("recent"), "gui.geometry: 1\n").unwrap();

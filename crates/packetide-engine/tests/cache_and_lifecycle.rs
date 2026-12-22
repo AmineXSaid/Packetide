@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 const T: Duration = Duration::from_secs(20);
 
 fn run(worker: &std::path::Path, cap: &std::path::Path, dir: &std::path::Path) -> Engine {
+    index(cap, dir);
     let w = Waker::default();
     let e = Engine::start(
         EngineConfig::new(worker.into(), cap.into(), dir.into()),

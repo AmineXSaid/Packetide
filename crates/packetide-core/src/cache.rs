@@ -319,8 +319,24 @@ pub fn open_or_scan_with(
     progress: &Pass0Progress,
     worker: Option<&Path>,
 ) -> io::Result<Opened> {
+    open_or_scan_in(
+        capture,
+        &index_dir_for(cache_root, capture)?,
+        progress,
+        worker,
+    )
+}
+
+/// As [`open_or_scan_with`], with the index folder given rather than derived from a cache
+/// root.
+pub fn open_or_scan_in(
+    capture: &Path,
+    dir: &Path,
+    progress: &Pass0Progress,
+    worker: Option<&Path>,
+) -> io::Result<Opened> {
     let started = Instant::now();
-    let dir = index_dir_for(cache_root, capture)?;
+    let dir = dir.to_path_buf();
     let stamp = file_stamp(capture)?;
     let meta_path = dir.join("pass0.meta");
     let sections_idx_path = dir.join("sections.idx");

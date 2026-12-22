@@ -243,11 +243,11 @@ impl Engine {
             stamp.is_some()
                 && m.stamp == stamp
                 && m.prefs == prefs_key(&cfg.prefs)
+                && m.env == env_key(&cfg.worker)
                 && m.config == config_key(&m.inputs)
-                && match (&m.blake3, pass0_blake3(&cfg.cache_dir)) {
-                    (Some(a), Some(b)) => *a == b,
-                    _ => true,
-                }
+                // The content check fails closed: without both hashes the file can't be
+                // shown to be the one dissected.
+                && matches!((&m.blake3, pass0_blake3(&cfg.cache_dir)), (Some(a), Some(b)) if *a == b)
         });
         if !key_ok || lock.is_none() {
             // A fresh folder rather than deleting files a reader may still hold open
@@ -973,6 +973,7 @@ impl Shared {
             frames,
             complete,
             prefs: prefs_key(&self.cfg.prefs),
+            env: env_key(&self.cfg.worker),
             config: config_key(&inputs),
             inputs,
             stamp,
@@ -1389,9 +1390,45 @@ fn capture_stamp(path: &Path) -> Option<String> {
     ))
 }
 
-/// Fingerprint of the settings the worker read: names, sizes and write times of the
-/// files, so an edited profile, a new plugin or a changed key log invalidates the cache.
-/// Wireshark's own `recent*` files (window state) are left out.
+/// Which worker runs, and the environment variables that decide where it finds its
+/// settings (profile, data and plugin folders). The worker reports the settings sources it
+/// read only once it runs; this catches a change to that list before then.
+pub fn env_key(worker: &Path) -> String {
+    let mut h = blake3::Hasher::new();
+    let w = std::path::absolute(worker).unwrap_or_else(|_| worker.to_path_buf());
+    h.update(w.as_os_str().as_encoded_bytes());
+    h.update(&[0]);
+    stamp_into(&mut h, &w, "", false);
+    let mut vars: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.to_string_lossy().into_owned())))
+        .filter(|(k, _)| {
+            let k = k.to_ascii_uppercase();
+            k.starts_with("WIRESHARK_")
+                || [
+                    "HOME",
+                    "XDG_CONFIG_HOME",
+                    "APPDATA",
+                    "LOCALAPPDATA",
+                    "USERPROFILE",
+                ]
+                .contains(&k.as_str())
+        })
+        .collect();
+    vars.sort();
+    for (k, v) in vars {
+        h.update(k.as_bytes());
+        h.update(&[0]);
+        h.update(v.as_bytes());
+        h.update(&[0]);
+    }
+    h.finalize().to_hex()[..16].to_string()
+}
+
+/// Fingerprint of the settings the worker read, so an edited profile, a new plugin or a
+/// changed key log invalidates the cache: names, sizes and write times of the files, and
+/// the content of the small ones (preferences, decode-as entries, UATs, key logs), so an
+/// edit that keeps the size and time is caught too. Wireshark's own `recent*` files
+/// (window state) are left out.
 pub fn config_key(inputs: &[ConfigInput]) -> String {
     let mut h = blake3::Hasher::new();
     for i in inputs {
@@ -1400,7 +1437,7 @@ pub fn config_key(inputs: &[ConfigInput]) -> String {
         h.update(&[0]);
         let p = Path::new(&i.path);
         match i.kind {
-            ConfigKind::File => stamp_into(&mut h, p, ""),
+            ConfigKind::File => stamp_into(&mut h, p, "", true),
             ConfigKind::Dir => walk_into(&mut h, p, p, 0),
             ConfigKind::Tree => walk_into(&mut h, p, p, 8),
         }
@@ -1408,11 +1445,25 @@ pub fn config_key(inputs: &[ConfigInput]) -> String {
     h.finalize().to_hex()[..16].to_string()
 }
 
-fn stamp_into(h: &mut blake3::Hasher, p: &Path, name: &str) {
+/// Files up to this size are hashed whole by [`config_key`]; larger ones (libraries) by
+/// size and time alone.
+const CONTENT_HASH_LIMIT: u64 = 1 << 20;
+
+fn stamp_into(h: &mut blake3::Hasher, p: &Path, name: &str, content: bool) {
     h.update(name.as_bytes());
     match std::fs::metadata(p) {
         Ok(m) => {
             h.update(&m.len().to_le_bytes());
+            if content && m.is_file() && m.len() <= CONTENT_HASH_LIMIT {
+                match std::fs::read(p) {
+                    Ok(b) => {
+                        h.update(blake3::hash(&b).as_bytes());
+                    }
+                    Err(_) => {
+                        h.update(b"\xffunreadable");
+                    }
+                }
+            }
             let t = m
                 .modified()
                 .ok()
@@ -1443,7 +1494,7 @@ fn walk_into(h: &mut blake3::Hasher, root: &Path, dir: &Path, depth: u32) {
                 walk_into(h, root, &path, depth - 1);
             }
         } else if !(depth == 0 && e.file_name().to_string_lossy().starts_with("recent")) {
-            stamp_into(h, &path, &rel);
+            stamp_into(h, &path, &rel, true);
         }
     }
 }
@@ -1455,6 +1506,9 @@ struct Meta {
     frames: u64,
     complete: bool,
     prefs: String,
+    /// [`env_key`]: which worker, and the environment that decides where it looks for
+    /// settings, so a changed list of settings sources is caught before the worker runs.
+    env: String,
     config: String,
     inputs: Vec<ConfigInput>,
     stamp: Option<String>,
@@ -1473,6 +1527,7 @@ impl Meta {
             frames: 0,
             complete: false,
             prefs: String::new(),
+            env: String::new(),
             config: String::new(),
             inputs: Vec::new(),
             stamp: None,
@@ -1487,6 +1542,7 @@ impl Meta {
                 "frames" => m.frames = v.parse().ok()?,
                 "complete" => m.complete = v == "1",
                 "prefs" => m.prefs = v.to_string(),
+                "env" => m.env = v.to_string(),
                 "config" => m.config = v.to_string(),
                 "stamp" => m.stamp = Some(v.to_string()),
                 "error" => m.error = Some(v.to_string()),
@@ -1516,10 +1572,11 @@ impl Meta {
         use std::fmt::Write as _;
         let list = |v: &[u32]| v.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         let mut text = format!(
-            "frames={}\ncomplete={}\nprefs={}\nconfig={}\nquarantined={}\nvisited_quarantined={}\n",
+            "frames={}\ncomplete={}\nprefs={}\nenv={}\nconfig={}\nquarantined={}\nvisited_quarantined={}\n",
             self.frames,
             self.complete as u8,
             self.prefs,
+            self.env,
             self.config,
             list(&self.quarantined),
             list(&self.visited_quarantined),
@@ -1544,5 +1601,42 @@ impl Meta {
         let tmp = dir.join(format!("{META}.tmp"));
         std::fs::write(&tmp, text)?;
         std::fs::rename(tmp, dir.join(META))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_replaced_worker_or_edited_settings_change_the_key() {
+        let d = std::env::temp_dir().join(format!("pi-engine-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let w = d.join("worker");
+        std::fs::write(&w, b"build 1").unwrap();
+        let k1 = env_key(&w);
+        std::fs::write(&w, b"build 2 is longer").unwrap();
+        assert_ne!(env_key(&w), k1, "a new worker build");
+        assert_ne!(env_key(&d.join("other")), env_key(&w), "another worker");
+
+        // Same size and time, other content.
+        let f = d.join("preferences");
+        std::fs::write(&f, b"a: 1\n").unwrap();
+        let inputs = [ConfigInput {
+            kind: ConfigKind::File,
+            path: f.to_string_lossy().into_owned(),
+        }];
+        let k = config_key(&inputs);
+        let t = std::fs::metadata(&f).unwrap().modified().unwrap();
+        std::fs::write(&f, b"a: 2\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&f)
+            .unwrap()
+            .set_modified(t)
+            .unwrap();
+        assert_ne!(config_key(&inputs), k);
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

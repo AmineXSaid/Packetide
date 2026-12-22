@@ -12,6 +12,7 @@ fn a_crashing_frame_is_quarantined_and_pass1_completes() {
     };
     let cap = corpus.join("http-ooo.pcap");
     let dir = tmp("crash");
+    index(&cap, &dir);
     // SAFETY: set before any thread of this test binary spawns a process.
     unsafe { std::env::set_var("PACKETIDE_TEST_CRASH_FRAME", "5") };
     let w = Waker::default();

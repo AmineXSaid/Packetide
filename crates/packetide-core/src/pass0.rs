@@ -220,7 +220,15 @@ pub(crate) fn run_with(
                     pacing.indexer_starved.store(false, Ordering::Release);
                 }
             }
-            tailer.poll_final()?;
+            match tailer.poll_final() {
+                // Cut short in the middle of a packet (a capture stopped abruptly): the
+                // complete packets before it are indexed, as tshark shows them; Pass 1
+                // reports the cut.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                r => {
+                    r?;
+                }
+            }
             let n = tailer.committed_count();
             progress
                 .indexed_bytes
