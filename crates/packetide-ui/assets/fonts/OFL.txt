@@ -1,4 +1,13 @@
-Copyright (c) 2023 Vercel, in collaboration with basement.studio
+Fonts shipped with Packetide:
+
+Inter (Inter-*.otf)
+Copyright (c) 2016 The Inter Project Authors (https://github.com/rsms/inter)
+
+JetBrains Mono (JetBrainsMono-*.ttf)
+Copyright 2020 The JetBrains Mono Project Authors (https://github.com/JetBrains/JetBrainsMono)
+
+Martian Mono (not shipped as a font; assets/wordmark.svg is drawn with its outlines)
+Copyright 2020 The Martian Mono Project Authors (https://github.com/evilmartians/mono)
 
 This Font Software is licensed under the SIL Open Font License, Version 1.1.
 This license is copied below, and is also available with a FAQ at:

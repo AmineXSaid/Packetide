@@ -1,0 +1,315 @@
+//! Wireshark's menu bar and shortcuts. Items whose feature isn't built yet stay visible but
+//! disabled, and menus that need later work say so at the top.
+
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
+use gpui_kit::component::{Sizable as _, h_flex};
+use gpui_kit::*;
+
+use super::*;
+use crate::settings::{Density, Layout, ThemeChoice};
+use crate::theme::BODY;
+
+actions!(
+    packetide,
+    [
+        OpenFile,
+        CloseFile,
+        Reload,
+        Quit,
+        ToggleCapture,
+        RestartCapture,
+        CaptureOptions,
+        GoToPacket,
+        GoBack,
+        GoForward,
+        GoFirst,
+        GoLast,
+        AutoScroll,
+        FocusFilter,
+        FocusNextPane,
+        FocusPrevPane,
+        ExpandAll,
+        CollapseAll,
+        ToggleColorize,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
+        ResizeColumns,
+        ThemeSystem,
+        ThemeDark,
+        ThemeLight,
+        DensityCompact,
+        DensityDefault,
+        DensityComfortable,
+        LayoutStacked,
+        LayoutSide,
+        About,
+        /// Placeholder for menu items whose feature lands in a later milestone (always disabled).
+        NotYet,
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("ctrl-o", OpenFile, None),
+        KeyBinding::new("ctrl-w", CloseFile, None),
+        KeyBinding::new("ctrl-r", Reload, None),
+        KeyBinding::new("ctrl-q", Quit, None),
+        KeyBinding::new("ctrl-e", ToggleCapture, None),
+        KeyBinding::new("ctrl-k", CaptureOptions, None),
+        KeyBinding::new("ctrl-g", GoToPacket, None),
+        // The last binding of an action is the one its menu item shows.
+        KeyBinding::new("ctrl-up", GoBack, None),
+        KeyBinding::new("alt-left", GoBack, None),
+        KeyBinding::new("ctrl-down", GoForward, None),
+        KeyBinding::new("alt-right", GoForward, None),
+        KeyBinding::new("ctrl-/", FocusFilter, None),
+        KeyBinding::new("f6", FocusNextPane, None),
+        KeyBinding::new("shift-f6", FocusPrevPane, None),
+        KeyBinding::new("ctrl-right", ExpandAll, Some("Packetide && !Input")),
+        KeyBinding::new("ctrl-left", CollapseAll, Some("Packetide && !Input")),
+        KeyBinding::new("ctrl-home", GoFirst, Some("Packetide && !Input")),
+        KeyBinding::new("ctrl-end", GoLast, Some("Packetide && !Input")),
+        KeyBinding::new("ctrl-+", ZoomIn, None),
+        KeyBinding::new("ctrl-=", ZoomIn, None),
+        KeyBinding::new("ctrl--", ZoomOut, None),
+        KeyBinding::new("ctrl-0", ZoomReset, None),
+        KeyBinding::new("ctrl-shift-r", ResizeColumns, None),
+    ]);
+}
+
+/// A menu being built, with items at the density's height.
+struct Menu {
+    m: PopupMenu,
+    h: f32,
+}
+
+impl Menu {
+    fn row(h: f32, label: &'static str) -> impl Fn(&mut Window, &mut App) -> Div {
+        move |_, _| {
+            div()
+                .h(px(h))
+                .flex()
+                .items_center()
+                .text_size(BODY)
+                .whitespace_nowrap()
+                .pr_4()
+                .child(label)
+        }
+    }
+
+    fn item(mut self, label: &'static str, action: impl Action, enabled: bool) -> Self {
+        self.m =
+            self.m
+                .menu_element_with_disabled(Box::new(action), !enabled, Self::row(self.h, label));
+        self
+    }
+
+    fn check(mut self, label: &'static str, on: bool, action: impl Action) -> Self {
+        self.m = self
+            .m
+            .menu_element_with_check(on, Box::new(action), Self::row(self.h, label));
+        self
+    }
+
+    fn later(self, items: &[&'static str]) -> Self {
+        items.iter().fold(self, |m, l| m.item(l, NotYet, false))
+    }
+
+    fn needs_m4(self, items: &[&'static str]) -> Self {
+        self.note("Arrives with the analysis tools")
+            .sep()
+            .later(items)
+    }
+
+    fn note(mut self, text: &'static str) -> Self {
+        self.m = self.m.label(text);
+        self
+    }
+
+    fn sep(mut self) -> Self {
+        self.m = self.m.separator();
+        self
+    }
+
+    fn sub(
+        mut self,
+        label: &'static str,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+        f: impl Fn(Menu) -> Menu + 'static,
+    ) -> Self {
+        let h = self.h;
+        self.m = self
+            .m
+            .submenu(label, window, cx, move |m, _, _| f(Menu { m, h }).m);
+        self
+    }
+}
+
+/// What decides whether a menu item can be used now.
+#[derive(Clone, Copy)]
+pub(super) struct Can {
+    pub file: bool,
+    pub live: bool,
+    pub back: bool,
+    pub forward: bool,
+    pub follow: bool,
+}
+
+const TITLES: [(&str, &str); 11] = [
+    ("m-file", "File"),
+    ("m-edit", "Edit"),
+    ("m-view", "View"),
+    ("m-go", "Go"),
+    ("m-capture", "Capture"),
+    ("m-analyze", "Analyze"),
+    ("m-stats", "Statistics"),
+    ("m-tel", "Telephony"),
+    ("m-wireless", "Wireless"),
+    ("m-tools", "Tools"),
+    ("m-help", "Help"),
+];
+
+fn build(
+    title: &str,
+    m: PopupMenu,
+    can: Can,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let s = settings::get();
+    let m = Menu {
+        m: m.min_w(px(200.0)),
+        h: s.menu_item_h(),
+    };
+    let m = match title {
+        "File" => m
+            .item("Open…", OpenFile, true)
+            .item("Close", CloseFile, can.file)
+            .sep()
+            .later(&["Save as…", "Export specified packets…", "Merge…"])
+            .sep()
+            .item("Quit", Quit, true),
+        "Edit" => m
+            .later(&["Copy", "Find packet…", "Mark packet", "Time reference"])
+            .sep()
+            .later(&["Preferences…"]),
+        "View" => m
+            .sub("Theme", window, cx, move |m| {
+                let on = |t| settings::get().theme == t;
+                m.check("Same as system", on(ThemeChoice::System), ThemeSystem)
+                    .check("Dark", on(ThemeChoice::Dark), ThemeDark)
+                    .check("Light", on(ThemeChoice::Light), ThemeLight)
+            })
+            .sub("Density", window, cx, move |m| {
+                let on = |d| settings::get().density == d;
+                m.check("Compact", on(Density::Compact), DensityCompact)
+                    .check("Default", on(Density::Default), DensityDefault)
+                    .check("Comfortable", on(Density::Comfortable), DensityComfortable)
+            })
+            .sub("Layout", window, cx, move |m| {
+                let on = |l| settings::get().layout == l;
+                m.check("Stacked", on(Layout::Stacked), LayoutStacked)
+                    .check("Side by side", on(Layout::Side), LayoutSide)
+            })
+            .sep()
+            .check("Colorize packet list", s.colorize, ToggleColorize)
+            .check("Auto scroll in live capture", can.follow, AutoScroll)
+            .sep()
+            .item("Zoom in", ZoomIn, true)
+            .item("Zoom out", ZoomOut, true)
+            .item("Normal size", ZoomReset, true)
+            .item("Resize columns to fit", ResizeColumns, can.file)
+            .sep()
+            .item("Expand all", ExpandAll, can.file)
+            .item("Collapse all", CollapseAll, can.file)
+            .item("Next pane", FocusNextPane, can.file)
+            .sep()
+            .later(&["Time display format", "Coloring rules…"])
+            .item("Reload", Reload, can.file && !can.live),
+        "Go" => m
+            .item("Back", GoBack, can.back)
+            .item("Forward", GoForward, can.forward)
+            .item("Go to packet…", GoToPacket, can.file)
+            .item("First packet", GoFirst, can.file)
+            .item("Last packet", GoLast, can.file)
+            .sep()
+            .later(&[
+                "Next packet in conversation",
+                "Previous packet in conversation",
+            ]),
+        "Capture" => m
+            .item("Options…", CaptureOptions, true)
+            .item(if can.live { "Stop" } else { "Start" }, ToggleCapture, true)
+            .item("Restart", RestartCapture, can.live)
+            .sep()
+            .later(&["Capture filters…", "Refresh interfaces"]),
+        "Analyze" => m
+            .item("Display filter", FocusFilter, can.file)
+            .sep()
+            .needs_m4(&[
+                "Apply as column",
+                "Enabled protocols…",
+                "Decode as…",
+                "Follow stream",
+                "Expert information",
+            ]),
+        "Statistics" => m.needs_m4(&[
+            "Capture file properties",
+            "Protocol hierarchy",
+            "Conversations",
+            "Endpoints",
+            "I/O graphs",
+        ]),
+        "Telephony" => m.needs_m4(&["VoIP calls", "RTP streams", "SIP flows"]),
+        "Wireless" => m.needs_m4(&["Bluetooth ATT server attributes", "WLAN traffic"]),
+        "Tools" => m.needs_m4(&["Firewall ACL rules", "Lua console"]),
+        _ => m.item("About Packetide", About, true),
+    };
+    m.m
+}
+
+impl Shell {
+    pub(super) fn can(&self, cx: &App) -> Can {
+        let c = self
+            .capture
+            .as_ref()
+            .filter(|_| self.screen == Screen::Analyzer);
+        Can {
+            file: c.is_some(),
+            live: c.is_some_and(|c| c.live.is_some() && c.is_indexing()),
+            back: c.is_some() && self.history.can_go(-1),
+            forward: c.is_some() && self.history.can_go(1),
+            follow: self.table.read(cx).state.borrow().follow_tail,
+        }
+    }
+
+    pub(super) fn render_menu_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let shell = cx.entity().downgrade();
+        h_flex()
+            .h(px(26.0))
+            .flex_none()
+            .px(px(6.0))
+            .gap(px(2.0))
+            .children(TITLES.map(|(id, label)| {
+                let shell = shell.clone();
+                Button::new(id)
+                    .ghost()
+                    .small()
+                    .label(label)
+                    .text_size(BODY)
+                    .dropdown_menu(move |m: PopupMenu, window, cx| {
+                        let can = shell.upgrade().map(|s| s.read(cx).can(cx)).unwrap_or(Can {
+                            file: false,
+                            live: false,
+                            back: false,
+                            forward: false,
+                            follow: false,
+                        });
+                        build(label, m, can, window, cx)
+                    })
+            }))
+    }
+}

@@ -1,4 +1,5 @@
 mod app;
+mod assets;
 mod dissect;
 mod elevate;
 mod filter;
@@ -7,6 +8,7 @@ mod motion;
 mod panes;
 mod recents;
 mod render;
+mod settings;
 mod theme;
 
 use gpui_kit::component::TitleBar;
@@ -24,9 +26,10 @@ fn main() {
         [] => (None, None),
     };
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            settings::load();
             theme::install(cx);
             app::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);

@@ -1,188 +1,42 @@
-//! The window: Welcome and Analyzer screens, toolbar, display filter, dialogs, status bar, and
-//! every transition from the M1 motion plan.
+//! The window: state, what the user can do, and the pieces every screen shares. The start
+//! page, the analyzer and the menus are drawn by the submodules.
 
+mod analyzer;
+mod menus;
+mod welcome;
+
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu};
 use gpui_kit::component::notification::Notification;
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::tooltip::Tooltip;
-use gpui_kit::component::{
-    Icon, Sizable as _, TitleBar, WindowExt as _, h_flex, resizable_panel, v_flex, v_resizable,
-};
+use gpui_kit::component::{Sizable as _, TitleBar, WindowExt as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use packetide_capture::dumpcap::{DumpcapInterface, run_dumpcap_list_interfaces};
+use packetide_capture::dumpcap::{DumpcapInterface, DumpcapStats, run_dumpcap_list_interfaces};
 
 use crate::dissect::Dissection;
 use crate::filter::{self, Check};
 use crate::model::{Capture, OpenState};
-use crate::motion::{self, Motion, lerp};
+use crate::motion::{self, Motion};
 use crate::panes::detail_tree::{DetailEvent, DetailTree, Selected};
 use crate::panes::hex_view::{HexView, Source as HexSource};
 use crate::panes::packet_table::{PacketTable, TableEvent};
-use crate::recents::{self, Recent, human_ago, human_size, thousands};
-use crate::theme::{MONO_FONT, PALETTE, UI_FONT};
-use packetide_engine::{FilterCheck, FilterEvent};
+use crate::recents::{self, Recent, thousands};
+use crate::settings::{self, Density, Layout, Settings, ThemeChoice};
+use crate::theme::{self, BODY, CAPTION, LABEL, TITLE, palette};
+use packetide_engine::{FilterCheck, FilterEvent, Pass1State};
 
-actions!(
-    packetide,
-    [
-        OpenFile,
-        CloseFile,
-        Quit,
-        ToggleCapture,
-        CaptureOptions,
-        GoToPacket,
-        FocusFilter,
-        ExpandAll,
-        CollapseAll,
-        GoFirst,
-        GoLast,
-        About,
-        /// Placeholder for menu items whose feature lands in a later milestone (always disabled).
-        NotYet,
-    ]
-);
+pub use menus::bind_keys;
+use menus::*;
 
-pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
-        KeyBinding::new("ctrl-o", OpenFile, None),
-        KeyBinding::new("ctrl-w", CloseFile, None),
-        KeyBinding::new("ctrl-q", Quit, None),
-        KeyBinding::new("ctrl-e", ToggleCapture, None),
-        KeyBinding::new("ctrl-k", CaptureOptions, None),
-        KeyBinding::new("ctrl-g", GoToPacket, None),
-        KeyBinding::new("ctrl-/", FocusFilter, None),
-        KeyBinding::new("ctrl-right", ExpandAll, None),
-        KeyBinding::new("ctrl-left", CollapseAll, None),
-        KeyBinding::new("ctrl-home", GoFirst, None),
-        KeyBinding::new("ctrl-end", GoLast, None),
-    ]);
-}
-
-type MenuBuild = fn(PopupMenu) -> PopupMenu;
-
-/// Wireshark's menu bar (goals.md §UI). Items whose feature isn't built yet stay visible
-/// but disabled, and menus that need dissection say so at the top.
-fn wireshark_menus() -> [(&'static str, &'static str, MenuBuild); 11] {
-    fn later(m: PopupMenu, items: &[&'static str]) -> PopupMenu {
-        items
-            .iter()
-            .fold(m, |m, l| m.menu_with_disabled(*l, Box::new(NotYet), true))
-    }
-    fn needs_m4(m: PopupMenu, items: &[&'static str]) -> PopupMenu {
-        later(
-            m.label("Arrives with the M4 analysis workflows")
-                .separator(),
-            items,
-        )
-    }
-    [
-        ("m-file", "File", |m| {
-            let m = m
-                .menu("Open …", Box::new(OpenFile))
-                .menu("Close", Box::new(CloseFile))
-                .separator();
-            later(m, &["Save As …", "Export Specified Packets …", "Merge …"])
-                .separator()
-                .menu("Quit", Box::new(Quit))
-        }),
-        ("m-edit", "Edit", |m| {
-            later(
-                m,
-                &["Copy", "Find Packet …", "Mark Packet", "Time Reference"],
-            )
-            .separator()
-            .menu_with_disabled("Preferences …", Box::new(NotYet), true)
-        }),
-        ("m-view", "View", |m| {
-            let m = m
-                .menu("Display filter", Box::new(FocusFilter))
-                .menu("Expand all", Box::new(ExpandAll))
-                .menu("Collapse all", Box::new(CollapseAll))
-                .separator();
-            later(
-                m,
-                &[
-                    "Time Display Format",
-                    "Coloring Rules …",
-                    "Zoom In",
-                    "Zoom Out",
-                ],
-            )
-        }),
-        ("m-go", "Go", |m| {
-            let m = m
-                .menu("Go to packet …", Box::new(GoToPacket))
-                .menu("First packet", Box::new(GoFirst))
-                .menu("Last packet", Box::new(GoLast))
-                .separator();
-            later(
-                m,
-                &[
-                    "Next packet in conversation",
-                    "Previous packet in conversation",
-                ],
-            )
-        }),
-        ("m-capture", "Capture", |m| {
-            let m = m
-                .menu("Options …", Box::new(CaptureOptions))
-                .menu("Start / Stop", Box::new(ToggleCapture))
-                .separator();
-            later(m, &["Capture Filters …", "Refresh Interfaces"])
-        }),
-        ("m-analyze", "Analyze", |m| {
-            needs_m4(
-                m.menu("Display Filters …", Box::new(FocusFilter))
-                    .separator(),
-                &[
-                    "Apply as Column",
-                    "Enabled Protocols …",
-                    "Decode As …",
-                    "Follow Stream",
-                    "Expert Information",
-                ],
-            )
-        }),
-        ("m-stats", "Statistics", |m| {
-            needs_m4(
-                m,
-                &[
-                    "Capture File Properties",
-                    "Protocol Hierarchy",
-                    "Conversations",
-                    "Endpoints",
-                    "I/O Graphs",
-                ],
-            )
-        }),
-        ("m-tel", "Telephony", |m| {
-            needs_m4(m, &["VoIP Calls", "RTP Streams", "SIP Flows"])
-        }),
-        ("m-wireless", "Wireless", |m| {
-            needs_m4(m, &["Bluetooth ATT Server Attributes", "WLAN Traffic"])
-        }),
-        ("m-tools", "Tools", |m| {
-            needs_m4(m, &["Firewall ACL Rules", "Lua Console"])
-        }),
-        ("m-help", "Help", |m| {
-            m.menu("About Packetide", Box::new(About))
-        }),
-    ]
-}
-
-/// Wait this long before showing any loading UI (motion rule 3).
+/// Wait this long before showing any loading UI.
 const LOADING_GRACE: Duration = Duration::from_millis(150);
-const DIMMED: f32 = 0.55;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Screen {
@@ -196,18 +50,91 @@ enum Ifaces {
     Unavailable(String),
 }
 
-#[derive(Clone, PartialEq)]
-enum Chip {
-    Indexing,
-    Capturing { iface: String },
-    Saved(PathBuf),
+/// How the filter bar looks for its current text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    Empty,
+    Valid,
+    /// Runs, but there is something to know about it.
+    Warn,
+    Invalid,
+    /// The packet list shows this filter's result.
+    Applied,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum RowsFx {
-    Idle,
-    Dimming(u64),
-    FadeIn { gen_: u64, from: f32 },
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteKind {
+    Error,
+    Warn,
+    Info,
+}
+
+/// A message under the filter bar.
+#[derive(Clone)]
+struct Note {
+    text: SharedString,
+    kind: NoteKind,
+    /// The part of the filter it is about, in bytes: (start, length).
+    span: Option<(usize, usize)>,
+    gen_: u64,
+}
+
+/// Packets visited, for Back and Forward.
+#[derive(Default)]
+struct History {
+    frames: Vec<u64>,
+    at: usize,
+}
+
+impl History {
+    const MAX: usize = 1000;
+
+    fn visit(&mut self, f: u64) {
+        if self.frames.get(self.at) == Some(&f) {
+            return;
+        }
+        self.frames.truncate(self.at + 1);
+        self.frames.push(f);
+        if self.frames.len() > Self::MAX {
+            self.frames.remove(0);
+        }
+        self.at = self.frames.len() - 1;
+    }
+
+    fn can_go(&self, by: isize) -> bool {
+        self.at
+            .checked_add_signed(by)
+            .is_some_and(|i| i < self.frames.len())
+    }
+
+    fn go(&mut self, by: isize) -> Option<u64> {
+        if !self.can_go(by) {
+            return None;
+        }
+        self.at = self.at.checked_add_signed(by)?;
+        self.frames.get(self.at).copied()
+    }
+}
+
+/// Recent traffic on one interface, one sample a second.
+#[derive(Default)]
+struct Rate {
+    last: Option<u64>,
+    samples: VecDeque<u64>,
+}
+
+const RATE_SAMPLES: usize = 40;
+
+impl Rate {
+    fn add(&mut self, received: u64) {
+        // dumpcap prints the total so far, which starts over if the interface does.
+        if let Some(last) = self.last.replace(received) {
+            self.samples.push_back(received.saturating_sub(last));
+            if self.samples.len() > RATE_SAMPLES {
+                self.samples.pop_front();
+            }
+        }
+    }
 }
 
 struct FilterJob {
@@ -216,6 +143,10 @@ struct FilterJob {
     scanned: Arc<AtomicU64>,
     /// A libwireshark filter running in the worker: cancelled there, not by `cancel`.
     engine: Option<(Arc<Dissection>, u32)>,
+    /// It didn't finish within the grace period: show progress.
+    slow: bool,
+    /// The rows shown before this filter's matches started to stream in.
+    before: Option<Option<Arc<Vec<u64>>>>,
     _task: Task<()>,
 }
 
@@ -231,47 +162,46 @@ struct Autocomplete {
 pub struct Shell {
     focus: FocusHandle,
     screen: Screen,
-    leaving: bool,
     screen_gen: u64,
     gen_: u64,
+    /// Title the window has now.
+    title: String,
 
     capture: Option<Arc<Capture>>,
     opened_at: Instant,
+    /// How long the last file took until every row was final.
+    load_time: Option<Duration>,
     table: Entity<PacketTable>,
     details: Entity<DetailTree>,
     hex: Entity<HexView>,
-    selected_bytes: Option<usize>,
     _selected_task: Option<Task<()>>,
+    history: History,
 
     filter: Entity<InputState>,
     check: Check,
-    border: (Hsla, Hsla, u64),
-    filter_msg: Option<(SharedString, Hsla, u64)>,
+    look: Look,
+    note: Option<Note>,
     job: Option<FilterJob>,
-    rows_fx: RowsFx,
-    displayed: (u64, u64, u64),
+    /// Text of the filter the packet list shows.
+    applied: Option<String>,
     ac: Option<Autocomplete>,
     /// libwireshark's verdict on the filter text it was asked about.
     wcheck: Option<(String, FilterCheck)>,
+    /// Plainer words for its error: (filter text, message, where).
+    explained: Option<(String, String, (usize, usize))>,
     _wcheck_task: Option<Task<()>>,
     /// Every protocol and field the worker knows, sorted, for autocomplete.
     wfields: Option<Arc<Vec<packetide_engine::Field>>>,
     _wfields_task: Option<Task<()>>,
 
-    detail_tab: (usize, usize, u64),
-
     recents: Vec<Recent>,
-    recent_flash: Option<(PathBuf, u64)>,
     dumpcap: Option<PathBuf>,
     ifaces: Ifaces,
     last_iface: Option<usize>,
-    options_seen: bool,
-    open_error: Option<(SharedString, u64)>,
-
-    chip: Option<(Chip, u64)>,
-    chip_leaving: Option<(Chip, u64)>,
-    capture_gen: u64,
-    rate: (Instant, u64, f64),
+    open_error: Option<SharedString>,
+    /// Traffic on each interface, by dumpcap's name; collected while the start page is open.
+    rates: HashMap<String, Rate>,
+    stats: Option<(DumpcapStats, Task<()>)>,
 
     pending_error: Option<String>,
     pending_toast: Option<PathBuf>,
@@ -288,11 +218,10 @@ pub struct Shell {
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let table = cx.new(PacketTable::new);
-        let details = cx.new(|_| DetailTree::new());
-        let hex = cx.new(|_| HexView::new());
-        let filter = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Apply a display filter …  (tcp.port == 443)")
-        });
+        let details = cx.new(DetailTree::new);
+        let hex = cx.new(HexView::new);
+        let filter =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Apply a display filter…"));
 
         let (wake, wake_rx) = async_channel::bounded::<()>(1);
         let mut tasks = Vec::new();
@@ -332,16 +261,19 @@ impl Shell {
                             ),
                         }
                     }
+                    this.watch_interfaces(cx);
                     cx.notify();
                 });
             }));
         }
 
         let subs = vec![
+            cx.observe_window_appearance(window, |_, _, cx| theme::apply(cx)),
             cx.subscribe(&details, |this, _, ev: &DetailEvent, cx| match ev {
-                DetailEvent::Highlight(h) => {
-                    let h = *h;
-                    this.hex.update(cx, |x, cx| x.set_highlight(h, cx));
+                DetailEvent::Marks { picked, hovered } => {
+                    let (picked, hovered) = (*picked, *hovered);
+                    this.hex
+                        .update(cx, |x, cx| x.set_marks(picked, hovered, cx));
                     cx.notify();
                 }
             }),
@@ -370,35 +302,33 @@ impl Shell {
             ),
         ];
 
-        let p = PALETTE();
         Self {
             focus: cx.focus_handle(),
             screen: Screen::Welcome,
-            leaving: false,
             screen_gen: 0,
             gen_: 1,
+            title: String::new(),
             capture: None,
             opened_at: Instant::now(),
+            load_time: None,
             table,
             details,
             hex,
-            selected_bytes: None,
             _selected_task: None,
+            history: History::default(),
             filter,
             check: Check::Empty,
-            border: (p.border, p.border, 0),
-            filter_msg: None,
+            look: Look::Empty,
+            note: None,
             job: None,
-            rows_fx: RowsFx::Idle,
-            displayed: (0, 0, 0),
+            applied: None,
             ac: None,
             wcheck: None,
+            explained: None,
             _wcheck_task: None,
             wfields: None,
             _wfields_task: None,
-            detail_tab: (0, 0, 0),
             recents: recents::load(),
-            recent_flash: None,
             ifaces: if dumpcap.is_some() {
                 Ifaces::Loading
             } else {
@@ -406,12 +336,9 @@ impl Shell {
             },
             dumpcap,
             last_iface: None,
-            options_seen: false,
             open_error: None,
-            chip: None,
-            chip_leaving: None,
-            capture_gen: 0,
-            rate: (Instant::now(), 0, 0.0),
+            rates: HashMap::new(),
+            stats: None,
             pending_error: None,
             pending_toast: None,
             pending_elevate: None,
@@ -436,31 +363,57 @@ impl Shell {
 
     // ---------------------------------------------------------------- screens
 
-    /// Old screen exits (120 ms), then the new one enters (180 ms, 6 px rise).
     fn go_to(&mut self, target: Screen, window: &mut Window, cx: &mut Context<Self>) {
-        if self.screen == target && !self.leaving {
+        if self.screen == target {
             return;
         }
-        self.leaving = true;
+        self.screen = target;
         self.screen_gen = self.next_gen();
+        match target {
+            Screen::Welcome => {
+                self.reset_analyzer(cx);
+                window.focus(&self.focus, cx);
+                self.watch_interfaces(cx);
+            }
+            Screen::Analyzer => {
+                self.stats = None;
+                self.rates.clear();
+                let f = self.table.read(cx).focus.clone();
+                window.focus(&f, cx);
+            }
+        }
         cx.notify();
-        let exit = motion::duration(Motion::Exit, cx);
-        cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(exit).await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.screen = target;
-                this.leaving = false;
-                this.screen_gen = this.next_gen();
-                if target == Screen::Welcome {
-                    this.reset_analyzer(cx);
-                } else {
-                    let f = this.table.read(cx).focus.clone();
-                    window.focus(&f, cx);
+    }
+
+    /// Starts sampling each interface's traffic for the start page. Without it the page only
+    /// lacks its sparklines, so a failure is fine.
+    fn watch_interfaces(&mut self, cx: &mut Context<Self>) {
+        let (Some(dc), Ifaces::Ready(_), Screen::Welcome, None) =
+            (&self.dumpcap, &self.ifaces, self.screen, &self.stats)
+        else {
+            return;
+        };
+        let (tx, rx) = async_channel::bounded::<(String, u64)>(256);
+        let Ok(child) =
+            DumpcapStats::spawn(dc, move |name, n| match tx.try_send((name.into(), n)) {
+                Ok(()) | Err(async_channel::TrySendError::Full(_)) => true,
+                Err(async_channel::TrySendError::Closed(_)) => false,
+            })
+        else {
+            return;
+        };
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok((name, n)) = rx.recv().await {
+                let r = this.update(cx, |this, cx| {
+                    this.rates.entry(name).or_default().add(n);
+                    cx.notify();
+                });
+                if r.is_err() {
+                    break;
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            }
+        });
+        self.stats = Some((child, task));
     }
 
     fn reset_analyzer(&mut self, cx: &mut Context<Self>) {
@@ -470,10 +423,10 @@ impl Shell {
             c.close_dissection();
         }
         self.job = None;
-        self.rows_fx = RowsFx::Idle;
-        self.filter_msg = None;
-        self.chip = None;
-        self.chip_leaving = None;
+        self.note = None;
+        self.applied = None;
+        self.load_time = None;
+        self.history = History::default();
         self.table.update(cx, |t, _| {
             let mut s = t.state.borrow_mut();
             s.capture = None;
@@ -487,7 +440,6 @@ impl Shell {
         self.details
             .update(cx, |d, cx| d.set_selected(None, None, cx));
         self.hex.update(cx, |h, cx| h.set_bytes(None, cx));
-        self.selected_bytes = None;
     }
 
     fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -502,7 +454,6 @@ impl Shell {
             Ok(c) => {
                 self.open_error = None;
                 self.attach(c, false, window, cx);
-                self.set_chip(Some(Chip::Indexing), cx);
             }
             Err(e) => {
                 let name = path
@@ -522,8 +473,7 @@ impl Shell {
     }
 
     fn show_open_error(&mut self, msg: String, window: &mut Window, cx: &mut Context<Self>) {
-        let g = self.next_gen();
-        self.open_error = Some((msg.into(), g));
+        self.open_error = Some(msg.into());
         self.go_to(Screen::Welcome, window, cx);
         cx.notify();
     }
@@ -531,8 +481,6 @@ impl Shell {
     fn attach(&mut self, c: Arc<Capture>, live: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_analyzer(cx);
         self.opened_at = Instant::now();
-        self.rate = (Instant::now(), 0, 0.0);
-        self.displayed = (0, 0, 0);
         self.filter.update(cx, |f, cx| f.set_value("", window, cx));
         self.check = Check::Empty;
         self.table.update(cx, |t, _| {
@@ -540,9 +488,9 @@ impl Shell {
             s.capture = Some(c.clone());
             s.live = live;
             s.follow_tail = live;
+            s.reset_columns();
         });
         self.capture = Some(c);
-        self.capture_gen = self.next_gen();
         self.start_ticker(cx);
         self.go_to(Screen::Analyzer, window, cx);
         // Re-render at the grace deadline so a slow open shows its skeleton then, not earlier.
@@ -553,7 +501,7 @@ impl Shell {
         .detach();
     }
 
-    /// Repaints progress and packets/s while a capture is indexing or live.
+    /// Repaints progress and counts while a capture is indexing or live.
     fn start_ticker(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.capture.clone() else {
             return;
@@ -575,13 +523,15 @@ impl Shell {
 
     fn tick(&mut self, c: &Arc<Capture>, cx: &mut Context<Self>) {
         if self.capture.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, c)) {
-            let (t0, n0, _) = self.rate;
-            let dt = t0.elapsed().as_secs_f64();
-            if dt >= 1.0 {
-                let n = c.frame_count();
-                self.rate = (Instant::now(), n, (n.saturating_sub(n0)) as f64 / dt);
-            }
+            self.check_loaded(c);
             cx.notify();
+        }
+    }
+
+    fn check_loaded(&mut self, c: &Capture) {
+        let done = !c.is_indexing() && !c.dissection().is_some_and(|d| d.is_running());
+        if done && self.load_time.is_none() {
+            self.load_time = Some(self.opened_at.elapsed());
         }
     }
 
@@ -589,25 +539,21 @@ impl Shell {
         let Some(c) = self.capture.clone() else {
             return;
         };
+        self.check_loaded(&c);
         if !c.is_indexing() {
             let state = std::mem::replace(&mut *c.state.lock().unwrap(), OpenState::Cancelled);
             match state {
                 OpenState::Ready { .. } => {
                     if c.live.is_some() {
-                        self.set_chip(Some(Chip::Saved(c.path.clone())), cx);
-                        self.toast_saved(&c.path, cx);
+                        self.pending_toast = Some(c.path.clone());
                     } else {
                         recents::touch(&mut self.recents, &c.path, c.file_len, c.frame_count());
                         recents::save(&self.recents);
                     }
-                    if !self.table.read(cx).state.borrow().live {
-                        self.displayed = (c.frame_count(), c.frame_count(), 0);
-                    }
                 }
                 OpenState::Failed(msg) => {
-                    self.set_chip(None, cx);
                     if let Some(l) = &c.live
-                        && l.admin_only.load(std::sync::atomic::Ordering::Relaxed)
+                        && l.admin_only.load(Ordering::Relaxed)
                     {
                         self.pending_elevate = Some(l.iface_name.clone());
                         cx.notify();
@@ -616,22 +562,14 @@ impl Shell {
                     if c.frame_count() == 0 {
                         self.pending_error = Some(msg);
                     } else {
-                        self.filter_msg = Some((
-                            format!("Stopped early: {msg}. The packets read so far are shown.")
-                                .into(),
-                            PALETTE().red,
-                            self.gen_,
-                        ));
+                        self.say(
+                            NoteKind::Error,
+                            format!("Stopped early: {msg}. The packets read so far are shown."),
+                        );
                     }
                 }
                 OpenState::Cancelled | OpenState::Indexing => {}
             }
-        }
-        if matches!(self.chip, Some((Chip::Indexing, _)))
-            && !c.is_indexing()
-            && !c.dissection().is_some_and(|d| d.is_busy())
-        {
-            self.set_chip(None, cx);
         }
         // A provisional tree (from the peek worker) is replaced by the real one once the
         // stateful worker has caught up.
@@ -642,44 +580,59 @@ impl Shell {
         cx.notify();
     }
 
-    fn toast_saved(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.pending_toast = Some(path.to_path_buf());
+    fn say(&mut self, kind: NoteKind, text: impl Into<SharedString>) -> u64 {
+        let gen_ = self.next_gen();
+        self.note = Some(Note {
+            text: text.into(),
+            kind,
+            span: None,
+            gen_,
+        });
+        gen_
+    }
+
+    // ---------------------------------------------------------------- look
+
+    fn change_settings(&mut self, s: Settings, cx: &mut Context<Self>) {
+        let theme = settings::get().theme != s.theme;
+        settings::set(s);
+        if theme {
+            theme::apply(cx);
+        }
+        self.repaint_panes(cx);
+    }
+
+    fn repaint_panes(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |_, cx| cx.notify());
+        self.details.update(cx, |_, cx| cx.notify());
+        self.hex.update(cx, |_, cx| cx.notify());
         cx.notify();
     }
 
-    fn set_chip(&mut self, chip: Option<Chip>, cx: &mut Context<Self>) {
-        let g = self.next_gen();
-        if let Some(old) = self.chip.take()
-            && chip.as_ref() != Some(&old.0)
-        {
-            self.chip_leaving = Some((old.0, g));
-            let d = motion::duration(Motion::Enter, cx);
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(d).await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.chip_leaving.as_ref().is_some_and(|(_, lg)| *lg == g) {
-                        this.chip_leaving = None;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+    fn resize_columns(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            t.state.borrow_mut().fit_columns();
+            cx.notify();
+        });
+    }
+
+    /// F6 moves between the packet list, the details and the bytes.
+    fn focus_pane(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != Screen::Analyzer {
+            return;
         }
-        if let Some(Chip::Saved(_)) = &chip {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(2500))
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.chip.as_ref().is_some_and(|(_, cg)| *cg == g) {
-                        this.set_chip(None, cx);
-                    }
-                });
-            })
-            .detach();
-        }
-        self.chip = chip.map(|c| (c, g));
-        cx.notify();
+        let panes = [
+            self.table.read(cx).focus.clone(),
+            self.details.read(cx).focus.clone(),
+            self.hex.read(cx).focus.clone(),
+        ];
+        let next = match panes.iter().position(|p| p.is_focused(window)) {
+            Some(i) => (i as isize + by).rem_euclid(3) as usize,
+            None if by > 0 => 0,
+            None => 2,
+        };
+        window.focus(&panes[next], cx);
+        self.repaint_panes(cx);
     }
 
     // ---------------------------------------------------------------- selection
@@ -695,6 +648,7 @@ impl Shell {
             self.hex.update(cx, |h, cx| h.set_bytes(None, cx));
             return;
         };
+        self.history.visit(f);
         let Some(e) = c.entry(f) else {
             // Block not cached yet (far go-to): read the one entry off the UI thread, then retry.
             self._selected_task = Some(cx.spawn(async move |this, cx| {
@@ -721,7 +675,6 @@ impl Shell {
         let dissect = c.dissection();
         self.details
             .update(cx, |d, cx| d.set_selected(Some(sel), dissect.clone(), cx));
-        self.selected_bytes = Some(e.cap_len as usize);
         self.hex.update(cx, |h, cx| h.set_loading(cx));
         self._selected_task = Some(cx.spawn(async move |this, cx| {
             // The raw frame first (instant), then the dissector's data sources, which add
@@ -772,52 +725,83 @@ impl Shell {
 
     // ---------------------------------------------------------------- filter
 
-    /// What the filter bar shows for the current text: (tag, colour), or None while unknown.
-    fn filter_verdict(&self, text: &str) -> Option<(&'static str, Hsla)> {
-        let p = PALETTE();
+    /// How the bar looks for `text`; None while libwireshark is still checking it.
+    fn filter_look(&self, text: &str) -> Option<Look> {
+        if self.applied.as_deref() == Some(text) && self.job.is_none() {
+            return Some(Look::Applied);
+        }
         match &self.check {
-            Check::Empty => return None,
-            Check::Valid(_) => return Some(("Runs now", p.green)),
+            Check::Empty => return Some(Look::Empty),
+            Check::Valid(_) => return Some(Look::Valid),
             _ => {}
         }
         if self.dissection().is_none() {
             return Some(match &self.check {
-                Check::NeedsDissector { .. } => ("Needs worker", p.yellow),
-                _ => ("Invalid", p.red),
+                Check::NeedsDissector { .. } => Look::Warn,
+                _ => Look::Invalid,
             });
         }
         match &self.wcheck {
             Some((t, c)) if t == text => Some(match c {
-                FilterCheck::Ok { warning: None } => ("Valid", p.green),
-                FilterCheck::Ok { warning: Some(_) } => ("Check warning", p.yellow),
-                FilterCheck::Invalid { .. } => ("Invalid", p.red),
+                FilterCheck::Ok { warning: None } => Look::Valid,
+                FilterCheck::Ok { warning: Some(_) } => Look::Warn,
+                FilterCheck::Invalid { .. } => Look::Invalid,
             }),
             _ => None,
         }
+    }
+
+    /// The message under the bar: what the last Apply had to say, or else libwireshark's
+    /// words about the text as it is typed.
+    fn filter_note(&self, text: &str) -> Option<Note> {
+        if self.note.is_some() {
+            return self.note.clone();
+        }
+        if matches!(self.check, Check::Empty | Check::Valid(_)) {
+            return None;
+        }
+        let (_, check) = self.wcheck.as_ref().filter(|(t, _)| t == text)?;
+        match check {
+            FilterCheck::Ok { warning } => warning.as_ref().map(|w| Note {
+                text: w.clone().into(),
+                kind: NoteKind::Warn,
+                span: None,
+                gen_: 0,
+            }),
+            FilterCheck::Invalid { message, span } => {
+                let (text, span) = match &self.explained {
+                    Some((t, m, at)) if t == text => (m, Some(*at)),
+                    _ => (message, *span),
+                };
+                Some(Note {
+                    text: text.clone().into(),
+                    kind: NoteKind::Error,
+                    span,
+                    gen_: 0,
+                })
+            }
+        }
+    }
+
+    /// Finds plainer words for libwireshark's error, once both it and the field list are here.
+    fn explain_error(&mut self) {
+        self.explained = match &self.wcheck {
+            Some((t, FilterCheck::Invalid { message, span })) => {
+                let names = self.wfields.as_deref().map_or(&[][..], |f| f.as_slice());
+                suggestion(t, *span, message, names).map(|(m, at)| (t.clone(), m, at))
+            }
+            _ => None,
+        };
     }
 
     fn dissection(&self) -> Option<Arc<Dissection>> {
         self.capture.as_ref().and_then(|c| c.dissection())
     }
 
-    fn update_border(&mut self, cx: &mut Context<Self>) {
-        let text = self.filter.read(cx).value().to_string();
-        let to = match self.filter_verdict(&text) {
-            Some((_, c)) => c,
-            None if self.check == Check::Empty => PALETTE().border,
-            // Still asking libwireshark: keep the current colour rather than flicker.
-            None => return,
-        };
-        if to != self.border.1 {
-            let g = self.next_gen();
-            self.border = (self.border.1, to, g);
-        }
-    }
-
     fn on_filter_change(&mut self, text: &str, cx: &mut Context<Self>) {
         self.check = filter::check(text);
         // Messages describe the last Apply; editing clears them.
-        self.filter_msg = None;
+        self.note = None;
         if let Some(d) = self.dissection()
             && !matches!(self.check, Check::Empty | Check::Valid(_))
             && self.wcheck.as_ref().is_none_or(|(t, _)| t != text)
@@ -837,13 +821,12 @@ impl Shell {
                 let _ = this.update(cx, |this, cx| {
                     if let Ok(c) = r {
                         this.wcheck = Some((t, c));
-                        this.update_border(cx);
+                        this.explain_error();
                         cx.notify();
                     }
                 });
             }));
         }
-        self.update_border(cx);
         self.ensure_fields(cx);
         let (_, word) = filter::word_at_end(text);
         let items = self.completions(word);
@@ -876,6 +859,7 @@ impl Shell {
             let _ = this.update(cx, |this, cx| {
                 if let Ok(f) = r {
                     this.wfields = Some(f);
+                    this.explain_error();
                     let text = this.filter.read(cx).value().to_string();
                     let (_, word) = filter::word_at_end(&text);
                     let items = this.completions(word);
@@ -965,7 +949,11 @@ impl Shell {
             if let Some((d, req)) = &job.engine {
                 d.engine.cancel_filter(*req);
             }
-            self.rows_fx = RowsFx::Idle;
+            // Matches that streamed in are not a result: back to what was applied before.
+            if let Some(rows) = job.before {
+                self.table
+                    .update(cx, |t, _| t.state.borrow_mut().set_rows(rows));
+            }
             cx.notify();
         }
     }
@@ -975,7 +963,6 @@ impl Shell {
             return;
         };
         let text = self.filter.read(cx).value().to_string();
-        let p = PALETTE();
         self.cancel_filter(cx);
         self.ac = None;
         let local = filter::check(&text);
@@ -983,13 +970,8 @@ impl Shell {
             && let Some(d) = c.dissection()
         {
             match self.wcheck.clone() {
-                Some((t, FilterCheck::Invalid { message, span })) if t == text => {
-                    let g = self.next_gen();
-                    let at = span
-                        .map(|(a, _)| format!(", column {}", a + 1))
-                        .unwrap_or_default();
-                    self.filter_msg = Some((format!("{message}{at}.").into(), p.red, g));
-                }
+                // The bar already says what is wrong.
+                Some((t, FilterCheck::Invalid { .. })) if t == text => self.note = None,
                 _ => self.apply_engine_filter(d, text, cx),
             }
             cx.notify();
@@ -998,20 +980,16 @@ impl Shell {
         match local {
             Check::Empty => self.clear_filter(window, cx),
             Check::Invalid { message, span } => {
-                let g = self.next_gen();
-                self.filter_msg = Some((
-                    format!("{message}, column {}.", span.start + 1).into(),
-                    p.red,
-                    g,
-                ));
+                self.say(NoteKind::Error, format!("{message}."));
+                if let Some(n) = &mut self.note {
+                    n.span = Some((span.start, span.len()));
+                }
             }
             Check::NeedsDissector { field, .. } => {
-                let g = self.next_gen();
-                self.filter_msg = Some((
-                    format!("\"{field}\" needs the dissection worker, which isn't running. Without it, filters can use frame.number, frame.len, frame.cap_len and frame.interface_id.").into(),
-                    p.yellow,
-                    g,
-                ));
+                self.say(
+                    NoteKind::Warn,
+                    format!("`{field}` needs the dissection worker, which isn't running. Without it, filters can use frame.number, frame.len, frame.cap_len and frame.interface_id."),
+                );
             }
             Check::Valid(expr) => {
                 let gen_ = self.next_gen();
@@ -1019,7 +997,6 @@ impl Shell {
                 let scanned = Arc::new(AtomicU64::new(0));
                 let (cancel2, scanned2) = (cancel.clone(), scanned.clone());
                 let task = cx.spawn(async move |this, cx| {
-                    let started = Instant::now();
                     let job = cx.background_spawn(async move {
                         let mut rows = Vec::new();
                         let r = c.scan_entries(|i, e| {
@@ -1034,35 +1011,29 @@ impl Shell {
                             }
                             true
                         });
-                        (!cancel2.load(Ordering::Relaxed)).then_some((r.map(|_| rows), ()))
+                        (!cancel2.load(Ordering::Relaxed)).then_some(r.map(|_| rows))
                     });
-                    // Only dim if the result isn't back within the grace period.
-                    let dim_at = cx.background_executor().timer(LOADING_GRACE);
+                    // Only show progress if the result isn't back within the grace period.
+                    let grace = cx.background_executor().timer(LOADING_GRACE);
                     let mut job = std::pin::pin!(job);
-                    let mut dim_at = std::pin::pin!(dim_at);
-                    let out = futures_lite_select(&mut job, &mut dim_at).await;
+                    let mut grace = std::pin::pin!(grace);
+                    let out = futures_lite_select(&mut job, &mut grace).await;
                     let out = match out {
                         Some(o) => o,
                         None => {
-                            let _ = this.update(cx, |this, cx| {
-                                if this.job.as_ref().is_some_and(|j| j.gen_ == gen_) {
-                                    this.rows_fx = RowsFx::Dimming(gen_);
-                                    cx.notify();
-                                }
-                            });
+                            let _ = this.update(cx, |this, cx| this.filter_is_slow(gen_, cx));
                             job.await
                         }
                     };
-                    let _ = started;
-                    let _ = this.update(cx, |this, cx| {
-                        this.finish_filter(gen_, text, out.map(|(r, _)| r), cx)
-                    });
+                    let _ = this.update(cx, |this, cx| this.finish_filter(gen_, text, out, cx));
                 });
                 self.job = Some(FilterJob {
                     gen_,
                     cancel,
                     scanned,
                     engine: None,
+                    slow: false,
+                    before: None,
                     _task: task,
                 });
             }
@@ -1076,13 +1047,9 @@ impl Shell {
     fn apply_engine_filter(&mut self, d: Arc<Dissection>, text: String, cx: &mut Context<Self>) {
         let mut wait_gen = None;
         if d.is_busy() && !d.engine.is_live() {
-            let g = self.next_gen();
-            wait_gen = Some(g);
-            self.filter_msg = Some((
-                "Filtering starts once every packet is dissected; a packet can match because of packets after it."
-                    .into(),
-                PALETTE().muted,
-                g,
+            wait_gen = Some(self.say(
+                NoteKind::Info,
+                "Filtering starts once every packet is dissected; a packet can match because of packets after it.",
             ));
         }
         let gen_ = self.next_gen();
@@ -1093,26 +1060,20 @@ impl Shell {
         });
         let scanned2 = scanned.clone();
         let task = cx.spawn(async move |this, cx| {
-            let started = Instant::now();
             let mut rows: Vec<u64> = Vec::new();
             let mut shown_at: Option<Instant> = None;
-            let mut dim = std::pin::pin!(cx.background_executor().timer(LOADING_GRACE));
-            let mut dimmed = false;
+            let mut grace = std::pin::pin!(cx.background_executor().timer(LOADING_GRACE));
+            let mut slow = false;
             loop {
                 let mut next = std::pin::pin!(rx.recv());
-                let ev = if dimmed {
+                let ev = if slow {
                     next.await.ok()
                 } else {
-                    match futures_lite_select(&mut next, &mut dim).await {
+                    match futures_lite_select(&mut next, &mut grace).await {
                         Some(ev) => ev.ok(),
                         None => {
-                            dimmed = true;
-                            let _ = this.update(cx, |this, cx| {
-                                if this.job.as_ref().is_some_and(|j| j.gen_ == gen_) {
-                                    this.rows_fx = RowsFx::Dimming(gen_);
-                                    cx.notify();
-                                }
-                            });
+                            slow = true;
+                            let _ = this.update(cx, |this, cx| this.filter_is_slow(gen_, cx));
                             continue;
                         }
                     }
@@ -1124,19 +1085,27 @@ impl Shell {
                         }
                         rows.extend(m);
                         // A slow filter shows what it has found so far, a few times a second.
-                        if dimmed && shown_at.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
+                        if slow && shown_at.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
                             shown_at = Some(Instant::now());
                             let snap = Arc::new(rows.clone());
                             let _ = this.update(cx, |this, cx| {
-                                if this.job.as_ref().is_some_and(|j| j.gen_ == gen_) {
-                                    this.table.update(cx, |t, _| t.state.borrow_mut().set_rows(Some(snap)));
+                                let Some(job) = this.job.as_mut().filter(|j| j.gen_ == gen_) else {
+                                    return;
+                                };
+                                let table = this.table.clone();
+                                table.update(cx, |t, cx| {
+                                    let mut s = t.state.borrow_mut();
+                                    if job.before.is_none() {
+                                        job.before = Some(s.rows.clone());
+                                    }
+                                    s.set_rows(Some(snap));
                                     cx.notify();
-                                }
+                                });
+                                cx.notify();
                             });
                         }
                     }
                     Some(FilterEvent::Done { scanned_to, cancelled, one_pass, error, .. }) => {
-                        let _ = started;
                         let out = match (cancelled, error) {
                             (true, _) => None,
                             (_, Some(e)) => Some(Err(std::io::Error::other(e))),
@@ -1145,29 +1114,23 @@ impl Shell {
                         let _ = this.update(cx, |this, cx| {
                             let total = this.capture.as_ref().map_or(0, |c| c.frame_count());
                             this.finish_filter(gen_, text.clone(), out, cx);
-                            if this.filter_msg.as_ref().is_some_and(|m| Some(m.2) == wait_gen) {
-                                this.filter_msg = None;
+                            if this.note.as_ref().is_some_and(|m| Some(m.gen_) == wait_gen) {
+                                this.note = None;
                             }
-                            if one_pass && !cancelled && this.filter_msg.is_none() {
-                                let g = this.next_gen();
-                                this.filter_msg = Some((
-                                    "Filtered as packets arrived. A packet can match differently once later packets are known; apply again after the capture stops."
-                                        .into(),
-                                    PALETTE().muted,
-                                    g,
-                                ));
-                            } else if scanned_to < total && this.filter_msg.is_none() {
-                                let g = this.next_gen();
-                                this.filter_msg = Some((
+                            if one_pass && !cancelled && this.note.is_none() {
+                                this.say(
+                                    NoteKind::Info,
+                                    "Filtered as packets arrived. A packet can match differently once later packets are known; apply again after the capture stops.",
+                                );
+                            } else if scanned_to < total && !cancelled && this.note.is_none() {
+                                this.say(
+                                    NoteKind::Info,
                                     format!(
                                         "Filtered the first {} of {} packets; the rest are still being dissected. Apply again when dissection finishes.",
                                         thousands(scanned_to),
                                         thousands(total)
-                                    )
-                                    .into(),
-                                    PALETTE().muted,
-                                    g,
-                                ));
+                                    ),
+                                );
                             }
                         });
                         break;
@@ -1191,8 +1154,18 @@ impl Shell {
             cancel: Arc::new(AtomicBool::new(false)),
             scanned,
             engine: Some((d, req)),
+            slow: false,
+            before: None,
             _task: task,
         });
+    }
+
+    /// The filter outlived the grace period: its progress shows from now on.
+    fn filter_is_slow(&mut self, gen_: u64, cx: &mut Context<Self>) {
+        if let Some(j) = self.job.as_mut().filter(|j| j.gen_ == gen_) {
+            j.slow = true;
+            cx.notify();
+        }
     }
 
     fn finish_filter(
@@ -1202,41 +1175,26 @@ impl Shell {
         rows: Option<std::io::Result<Vec<u64>>>,
         cx: &mut Context<Self>,
     ) {
-        if !self.job.as_ref().is_some_and(|j| j.gen_ == gen_) {
-            return;
-        }
-        self.job = None;
-        let Some(rows) = rows else {
-            self.rows_fx = RowsFx::Idle;
-            cx.notify();
+        let Some(job) = self.job.take_if(|j| j.gen_ == gen_) else {
             return;
         };
+        let show = |this: &mut Self, rows, cx: &mut Context<Self>| {
+            this.table
+                .update(cx, |t, _| t.state.borrow_mut().set_rows(rows));
+        };
         match rows {
-            Ok(rows) => {
-                let n = rows.len() as u64;
-                let was_dim = matches!(self.rows_fx, RowsFx::Dimming(_));
-                self.table.update(cx, |t, _| {
-                    t.state.borrow_mut().set_rows(Some(Arc::new(rows)))
-                });
-                let from = self.displayed_now(cx);
-                let g = self.next_gen();
-                self.displayed = (from, n, g);
-                self.rows_fx = RowsFx::FadeIn {
-                    gen_: g,
-                    from: if was_dim { DIMMED } else { 0.75 },
-                };
-                let _ = text;
-                if n == 0 {
-                    self.filter_msg =
-                        Some(("No packets match this filter.".into(), PALETTE().muted, g));
-                }
+            Some(Ok(rows)) => {
+                show(self, Some(Arc::new(rows)), cx);
+                self.applied = Some(text);
                 self.sync_selection(cx);
             }
-            Err(e) => {
-                self.rows_fx = RowsFx::Idle;
-                let g = self.next_gen();
-                self.filter_msg =
-                    Some((format!("The filter stopped: {e}").into(), PALETTE().red, g));
+            stopped => {
+                if let Some(before) = job.before {
+                    show(self, before, cx);
+                }
+                if let Some(Err(e)) = stopped {
+                    self.say(NoteKind::Error, format!("The filter stopped: {e}"));
+                }
             }
         }
         cx.notify();
@@ -1244,20 +1202,12 @@ impl Shell {
 
     fn clear_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_filter(cx);
-        let had = self.table.read(cx).state.borrow().rows.is_some();
         self.filter.update(cx, |f, cx| f.set_value("", window, cx));
         self.on_filter_change("", cx);
-        if had {
-            let from = self.displayed_now(cx);
+        self.applied = None;
+        if self.table.read(cx).state.borrow().rows.is_some() {
             self.table
                 .update(cx, |t, _| t.state.borrow_mut().set_rows(None));
-            let total = self.capture.as_ref().map_or(0, |c| c.frame_count());
-            let g = self.next_gen();
-            self.displayed = (from, total, g);
-            self.rows_fx = RowsFx::FadeIn {
-                gen_: g,
-                from: 0.75,
-            };
             self.sync_selection(cx);
         }
         cx.notify();
@@ -1268,11 +1218,6 @@ impl Shell {
         if sel.is_none() {
             self.on_select(None, cx);
         }
-    }
-
-    fn displayed_now(&self, cx: &App) -> u64 {
-        let s = self.table.read(cx).state.borrow();
-        s.row_count()
     }
 
     // ---------------------------------------------------------------- actions
@@ -1300,15 +1245,64 @@ impl Shell {
         };
         c.cancel();
         c.stop_live();
-        if c.live.is_none() {
-            let g = self.next_gen();
-            if !c.is_indexing() {
-                recents::touch(&mut self.recents, &c.path, c.file_len, c.frame_count());
-                recents::save(&self.recents);
-            }
-            self.recent_flash = Some((c.path.clone(), g));
+        if c.live.is_none() && !c.is_indexing() {
+            recents::touch(&mut self.recents, &c.path, c.file_len, c.frame_count());
+            recents::save(&self.recents);
         }
         self.go_to(Screen::Welcome, window, cx);
+    }
+
+    fn act_reload(&mut self, _: &Reload, window: &mut Window, cx: &mut Context<Self>) {
+        match self.capture.as_ref() {
+            Some(c) if c.live.is_some() && c.is_indexing() => {
+                self.act_restart(&RestartCapture, window, cx)
+            }
+            Some(c) => {
+                let path = c.path.clone();
+                self.open_path(path, window, cx)
+            }
+            None => {}
+        }
+    }
+
+    fn act_restart(&mut self, _: &RestartCapture, window: &mut Window, cx: &mut Context<Self>) {
+        if let (Some(c), Some(i)) = (&self.capture, self.last_iface)
+            && c.live.is_some()
+        {
+            c.stop_live();
+            self.start_capture(i, window, cx);
+        }
+    }
+
+    fn act_auto_scroll(&mut self, cx: &mut Context<Self>) {
+        self.table.update(cx, |t, cx| {
+            let mut s = t.state.borrow_mut();
+            if !s.live {
+                return;
+            }
+            if s.follow_tail {
+                s.follow_tail = false;
+            } else {
+                s.jump_to_tail();
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn act_history(&mut self, by: isize, cx: &mut Context<Self>) {
+        // Packets the current filter hides are passed over.
+        while let Some(f) = self.history.go(by) {
+            let ok = self.table.update(cx, |t, cx| {
+                let ok = t.state.borrow_mut().go_to_frame(f);
+                cx.notify();
+                ok
+            });
+            if ok {
+                self.on_select(Some(f), cx);
+                return;
+            }
+        }
     }
 
     fn act_toggle_capture(
@@ -1344,7 +1338,6 @@ impl Shell {
         match Capture::open_live(&dc, &iface.name, &label, self.waker()) {
             Ok(c) => {
                 self.attach(c, true, window, cx);
-                self.set_chip(Some(Chip::Capturing { iface: label }), cx);
             }
             Err(e) => {
                 window.push_notification(
@@ -1361,102 +1354,120 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let first = !self.options_seen;
-        self.options_seen = true;
         let this = cx.entity().downgrade();
         let sel = std::rc::Rc::new(std::cell::Cell::new(self.last_iface.unwrap_or(0)));
         window.open_dialog(cx, move |dialog, _window, cx| {
-            let p = PALETTE();
-            let Some(shell) = this.upgrade() else { return dialog };
+            let p = palette();
+            let Some(shell) = this.upgrade() else {
+                return dialog;
+            };
+            let note =
+                |t: SharedString| vec![div().text_color(p.secondary).child(t).into_any_element()];
             let (rows, can_start): (Vec<AnyElement>, bool) = match &shell.read(cx).ifaces {
-                Ifaces::Loading => (vec![div().text_color(p.muted).child("Looking for interfaces …").into_any_element()], false),
-                Ifaces::Unavailable(m) => (vec![div().text_color(p.yellow).child(m.clone()).into_any_element()], false),
-                Ifaces::Ready(list) if list.is_empty() => (
-                    vec![div().text_color(p.muted).child("No interfaces found. On Windows, install Npcap; on Linux, add yourself to the wireshark group.").into_any_element()],
-                    false,
-                ),
+                Ifaces::Loading => (note("Looking for interfaces…".into()), false),
+                Ifaces::Unavailable(m) => (note(m.clone().into()), false),
+                Ifaces::Ready(list) if list.is_empty() => (note(NO_INTERFACES.into()), false),
                 Ifaces::Ready(list) => (
                     list.iter()
                         .enumerate()
                         .map(|(i, f)| {
                             let active = sel.get() == i;
-                            let (sel2, sel3, this2) = (sel.clone(), sel.clone(), this.clone());
-                            let row = h_flex()
-                                .id(("iface", i))
-                                .h(px(40.0))
+                            let (sel2, this2) = (sel.clone(), this.clone());
+                            pressable(("iface", i), cx)
+                                .relative()
+                                .h(px(36.0))
                                 .px_3()
                                 .gap_3()
-                                .rounded_md()
-                                .cursor_pointer()
-                                .when(active, |d| d.bg(p.selection))
-                                .hover(|d| d.bg(p.surface))
-                                .child(Icon::new(IconName::Network).size_4().text_color(if active { p.accent } else { p.muted }))
+                                .map(|d| {
+                                    if active {
+                                        d.bg(p.selected).child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top_0()
+                                                .bottom_0()
+                                                .w(px(2.0))
+                                                .bg(p.accent),
+                                        )
+                                    } else {
+                                        d.hover(|d| d.bg(p.hover))
+                                    }
+                                })
+                                .child(div().flex_1().min_w_0().truncate().child(iface_label(f)))
                                 .child(
-                                    v_flex()
-                                        .min_w_0()
-                                        .child(div().text_color(p.fg).child(iface_label(f)))
-                                        .child(div().text_xs().text_color(p.subtle).font_family(MONO_FONT).child(f.name.clone())),
+                                    div()
+                                        .max_w(px(220.0))
+                                        .truncate()
+                                        .text_size(LABEL)
+                                        .text_color(p.secondary)
+                                        .font_family(theme::tide::font::DATA)
+                                        .child(f.name.clone()),
                                 )
                                 .on_click(move |ev, window, cx| {
                                     sel2.set(i);
                                     if ev.click_count() >= 2 {
-                                        let _ = this2.update(cx, |s, cx| s.start_capture(sel3.get(), window, cx));
+                                        let _ = this2
+                                            .update(cx, |s, cx| s.start_capture(i, window, cx));
                                     }
                                     window.refresh();
-                                });
-                            if first && i < 8 {
-                                // First open only: rows arrive 20 ms apart (180 ms each).
-                                let (dur, ease) = motion::curve(Motion::Enter, cx);
-                                if dur.is_zero() {
-                                    row.into_any_element()
-                                } else {
-                                    let lag = Duration::from_millis(20 * i as u64);
-                                    let total = dur + lag;
-                                    let start = lag.as_secs_f32() / total.as_secs_f32();
-                                    row.with_animation(
-                                        ("iface-in", i),
-                                        Animation::new(total),
-                                        move |r, t| {
-                                            let k = ease(((t - start) / (1.0 - start)).clamp(0.0, 1.0));
-                                            r.opacity(k).relative().top(px(4.0 * (1.0 - k)))
-                                        },
-                                    )
-                                    .into_any_element()
-                                }
-                            } else {
-                                row.into_any_element()
-                            }
+                                })
+                                .into_any_element()
                         })
                         .collect(),
                     true,
                 ),
             };
             let (this3, sel4) = (this.clone(), sel.clone());
-            dialog
-                .title("Start a capture")
+            tide_dialog(dialog, "Start a capture")
                 .w(px(520.0))
                 .child(
                     v_flex()
-                        .gap_1()
-                        .child(div().text_sm().text_color(p.muted).mb_2().child("Choose an interface. Double-click to start right away."))
-                        .children(rows),
-                )
-                .footer(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
-                        .child(Button::new("cancel").label("Cancel").ghost().on_click(|_, window, cx| window.close_dialog(cx)))
                         .child(
-                            Button::new("start")
-                                .label("Start capture")
-                                .primary()
-                                .disabled(!can_start)
-                                .on_click(move |_, window, cx| {
-                                    let _ = this3.update(cx, |s, cx| s.start_capture(sel4.get(), window, cx));
-                                }),
+                            div()
+                                .text_color(p.secondary)
+                                .mb_3()
+                                .child("Choose an interface. Double-click to start right away."),
+                        )
+                        .child(
+                            v_flex()
+                                .id("iface-list")
+                                .max_h(px(360.0))
+                                .overflow_y_scroll()
+                                .children(rows),
                         ),
                 )
+                .footer(
+                    dialog_buttons().child(cancel_button()).child(
+                        Button::new("start")
+                            .label("Start capture")
+                            .primary()
+                            .disabled(!can_start)
+                            .on_click(move |_, window, cx| {
+                                let _ = this3
+                                    .update(cx, |s, cx| s.start_capture(sel4.get(), window, cx));
+                            }),
+                    ),
+                )
+        });
+    }
+
+    fn act_about(&mut self, _: &About, window: &mut Window, cx: &mut Context<Self>) {
+        window.open_dialog(cx, |dialog, _, _| {
+            let p = palette();
+            dialog.w(px(420.0)).p_6().bg(p.raised).text_size(BODY).child(
+                v_flex()
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .child(img(crate::assets::APP_ICON).size(px(32.0)))
+                            .child(wordmark()),
+                    )
+                    .child(format!("Version {}", env!("CARGO_PKG_VERSION")))
+                    .child(div().text_color(p.secondary).child(
+                        "A native packet analyzer for Windows. Packets are dissected by libwireshark and captured by dumpcap, both from the Wireshark project.",
+                    )),
+            )
         });
     }
 
@@ -1488,27 +1499,16 @@ impl Shell {
         self._subs.push(sub);
         window.open_dialog(cx, move |dialog, _, _| {
             let submit = submit.clone();
-            dialog
-                .title("Go to packet")
+            tide_dialog(dialog, "Go to packet")
                 .w(px(360.0))
                 .child(Input::new(&input))
                 .footer(
-                    h_flex()
-                        .w_full()
-                        .justify_end()
-                        .gap_2()
-                        .child(
-                            Button::new("cancel")
-                                .label("Cancel")
-                                .ghost()
-                                .on_click(|_, window, cx| window.close_dialog(cx)),
-                        )
-                        .child(
-                            Button::new("go")
-                                .label("Go to packet")
-                                .primary()
-                                .on_click(move |_, window, cx| submit(window, cx)),
-                        ),
+                    dialog_buttons().child(cancel_button()).child(
+                        Button::new("go")
+                            .label("Go to packet")
+                            .primary()
+                            .on_click(move |_, window, cx| submit(window, cx)),
+                    ),
                 )
         });
     }
@@ -1518,7 +1518,7 @@ impl Shell {
             return;
         }
         let ok = self.table.update(cx, |t, cx| {
-            let ok = t.state.borrow_mut().go_to_frame(n - 1, cx);
+            let ok = t.state.borrow_mut().go_to_frame(n - 1);
             cx.notify();
             ok
         });
@@ -1528,9 +1528,14 @@ impl Shell {
             let total = self.capture.as_ref().map_or(0, |c| c.frame_count());
             let msg = if n > total {
                 format!(
-                    "Packet {} doesn't exist. This capture has {} packets.",
+                    "Packet {} doesn't exist. This capture has {} packets{}.",
                     thousands(n),
-                    thousands(total)
+                    thousands(total),
+                    if self.capture.as_ref().is_some_and(|c| c.is_indexing()) {
+                        " so far"
+                    } else {
+                        ""
+                    }
                 )
             } else {
                 format!(
@@ -1551,7 +1556,7 @@ impl Shell {
             let row = if last { n - 1 } else { 0 };
             let f = t.state.borrow().frame_at(row);
             if let Some(f) = f {
-                t.state.borrow_mut().go_to_frame(f, cx);
+                t.state.borrow_mut().go_to_frame(f);
             }
             cx.notify();
             f
@@ -1561,1116 +1566,34 @@ impl Shell {
         }
     }
 
-    fn select_detail_tab(&mut self, i: usize, cx: &mut Context<Self>) {
-        if self.detail_tab.1 != i {
-            let g = self.next_gen();
-            self.detail_tab = (self.detail_tab.1, i, g);
-            cx.notify();
-        }
-    }
-
-    // ---------------------------------------------------------------- render: welcome
-
-    fn render_welcome(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = PALETTE();
-        let now = recents::now_unix();
-
-        let error = self.open_error.clone().map(|(msg, g)| {
-            h_flex()
-                .gap_3()
-                .p_3()
-                .rounded_lg()
-                .border_1()
-                .border_color(p.red.opacity(0.5))
-                .bg(p.red.opacity(0.08))
-                .child(Icon::new(IconName::CircleAlert).size_4().text_color(p.red))
-                .child(div().flex_1().text_color(p.fg).child(msg))
-                .child(
-                    Button::new("err-choose")
-                        .label("Choose another file")
-                        .small()
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.act_open(&OpenFile, window, cx)),
-                        ),
-                )
-                .with_animation(("err", g), motion::animation(Motion::Enter, cx), |e, t| {
-                    e.opacity(t).relative().top(px(-4.0 * (1.0 - t)))
-                })
-        });
-
-        let recent_rows: Vec<AnyElement> = self
-            .recents
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let name = r
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let dir = r
-                    .path
-                    .parent()
-                    .map(|d| d.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let path = r.path.clone();
-                let row = h_flex()
-                    .id(("recent", i))
-                    .h(px(48.0))
-                    .px_3()
-                    .gap_3()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(p.surface))
-                    .child(Icon::new(IconName::FileText).size_4().text_color(p.muted))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_color(p.fg).truncate().child(name))
-                            .child(div().text_xs().text_color(p.subtle).truncate().child(dir)),
-                    )
-                    .child(
-                        v_flex()
-                            .items_end()
-                            .text_xs()
-                            .text_color(p.muted)
-                            .child(format!(
-                                "{} · {} packets",
-                                human_size(r.size),
-                                thousands(r.frames)
-                            ))
-                            .child(
-                                div()
-                                    .text_color(p.subtle)
-                                    .child(human_ago(r.opened_unix, now)),
-                            ),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_path(path.clone(), window, cx)
-                    }));
-                match &self.recent_flash {
-                    Some((fp, g)) if *fp == r.path => row
-                        .with_animation(
-                            ("recent-flash", *g),
-                            motion::animation(Motion::Emphasis, cx),
-                            move |d, t| d.bg(p.accent.opacity(0.18 * (1.0 - t))),
-                        )
-                        .into_any_element(),
-                    _ => row.into_any_element(),
-                }
-            })
-            .collect();
-
-        let open_col = v_flex()
-            .flex_1()
-            .min_w_0()
-            .gap_4()
-            .children(error)
-            .child(
-                v_flex()
-                    .id("drop-zone")
-                    .items_center()
-                    .justify_center()
-                    .gap_3()
-                    .h(px(168.0))
-                    .rounded_lg()
-                    .border_1()
-                    .border_dashed()
-                    .border_color(p.border)
-                    .drag_over::<ExternalPaths>(move |s, _, _, _| {
-                        s.border_color(p.accent).bg(p.accent_soft)
-                    })
-                    .child(
-                        Button::new("open")
-                            .primary()
-                            .icon(IconName::FolderOpen)
-                            .label("Open capture file")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.act_open(&OpenFile, window, cx)
-                            })),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(p.muted)
-                            .child("or drop a .pcapng or .pcap file here  ·  Ctrl+O"),
-                    ),
-            )
-            .child(section_title("Recent files"))
-            .child(if recent_rows.is_empty() {
-                div()
-                    .px_3()
-                    .text_sm()
-                    .text_color(p.subtle)
-                    .child("Files you open appear here.")
-                    .into_any_element()
-            } else {
-                v_flex().children(recent_rows).into_any_element()
-            });
-
-        let capture_col = v_flex()
-            .w(px(340.0))
-            .gap_4()
-            .child(section_title("Capture"))
-            .child(match &self.ifaces {
-                Ifaces::Loading => div()
-                    .px_3()
-                    .text_sm()
-                    .text_color(p.muted)
-                    .child("Looking for interfaces …")
-                    .into_any_element(),
-                Ifaces::Unavailable(m) => div()
-                    .px_3()
-                    .text_sm()
-                    .text_color(p.muted)
-                    .child(m.clone())
-                    .into_any_element(),
-                Ifaces::Ready(list) => v_flex()
-                    .children(list.iter().enumerate().take(8).map(|(i, f)| {
-                        h_flex()
-                            .id(("w-iface", i))
-                            .h(px(36.0))
-                            .px_3()
-                            .gap_3()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .hover(|d| d.bg(p.surface))
-                            .child(Icon::new(IconName::Network).size_4().text_color(p.muted))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_color(p.fg)
-                                    .child(iface_label(f)),
-                            )
-                            .tooltip(|window, cx| {
-                                Tooltip::new("Double-click to start capturing").build(window, cx)
-                            })
-                            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
-                                this.last_iface = Some(i);
-                                if ev.click_count() >= 2 {
-                                    this.start_capture(i, window, cx);
-                                }
-                                cx.notify();
-                            }))
-                    }))
-                    .into_any_element(),
-            })
-            .child(
-                Button::new("opts")
-                    .ghost()
-                    .icon(IconName::SlidersHorizontal)
-                    .label("Capture options …  Ctrl+K")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.act_capture_options(&CaptureOptions, window, cx)
-                    })),
-            );
-
-        div()
-            .id("welcome")
-            .flex_1()
-            .overflow_y_scroll()
-            .child(
-                v_flex()
-                    .max_w(px(1040.0))
-                    .mx_auto()
-                    .px_8()
-                    .pt(px(56.0))
-                    .pb_8()
-                    .gap_8()
-                    .child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_2xl()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.fg)
-                                    .child("Packetide"),
-                            )
-                            .child(div().text_color(p.muted).child(
-                                "Open a capture or start capturing. Large files open in seconds.",
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .items_start()
-                            .gap_10()
-                            .child(open_col)
-                            .child(capture_col),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    // ---------------------------------------------------------------- render: analyzer
-
-    fn render_toolbar(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = PALETTE();
-        let live_running = self
-            .capture
-            .as_ref()
-            .is_some_and(|c| c.live.is_some() && c.is_indexing());
-        let tb = |id: &'static str, icon: IconName, tip: &'static str| {
-            Button::new(id).ghost().icon(icon).small().tooltip(tip)
-        };
-        let start_stop = {
-            let icon = if live_running {
-                Icon::new(IconName::Square).text_color(p.red)
-            } else {
-                Icon::new(IconName::Play).text_color(p.green)
-            };
-            // Start ⇄ Stop: the icon crossfades in (120 ms).
-            let g = self.capture_gen;
-            Button::new("startstop")
-                .ghost()
-                .small()
-                .tooltip(if live_running {
-                    "Stop capture (Ctrl+E)"
-                } else {
-                    "Start capture (Ctrl+E)"
-                })
-                .child(icon.with_animation(
-                    ("ss", g),
-                    motion::animation(Motion::Swap, cx),
-                    |i, t| i.opacity(t),
-                ))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.act_toggle_capture(&ToggleCapture, window, cx)
-                }))
-        };
-        let sep = || div().w(px(1.0)).h(px(18.0)).mx_1p5().bg(p.border);
-
-        let chip = self
-            .chip
-            .clone()
-            .map(|(c, g)| self.render_chip(&c, g, false, cx));
-        let leaving = self
-            .chip_leaving
-            .clone()
-            .map(|(c, g)| self.render_chip(&c, g, true, cx));
-
-        h_flex()
-            .h(px(44.0))
-            .px_2()
-            .gap_0p5()
-            .border_b_1()
-            .border_color(p.border)
-            .child(
-                tb("tb-open", IconName::FolderOpen, "Open (Ctrl+O)")
-                    .on_click(cx.listener(|this, _, w, cx| this.act_open(&OpenFile, w, cx))),
-            )
-            .child(
-                tb("tb-close", IconName::X, "Close (Ctrl+W)")
-                    .on_click(cx.listener(|this, _, w, cx| this.act_close(&CloseFile, w, cx))),
-            )
-            .child(sep())
-            .child(start_stop)
-            .child(
-                tb(
-                    "tb-opts",
-                    IconName::SlidersHorizontal,
-                    "Capture options (Ctrl+K)",
-                )
-                .on_click(
-                    cx.listener(|this, _, w, cx| this.act_capture_options(&CaptureOptions, w, cx)),
-                ),
-            )
-            .child(sep())
-            .child(
-                tb(
-                    "tb-goto",
-                    IconName::CornerDownRight,
-                    "Go to packet (Ctrl+G)",
-                )
-                .on_click(cx.listener(|this, _, w, cx| this.act_go_to(&GoToPacket, w, cx))),
-            )
-            .child(
-                tb(
-                    "tb-first",
-                    IconName::ArrowUpToLine,
-                    "First packet (Ctrl+Home)",
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.act_go_edge(false, cx))),
-            )
-            .child(
-                tb(
-                    "tb-last",
-                    IconName::ArrowDownToLine,
-                    "Last packet (Ctrl+End)",
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.act_go_edge(true, cx))),
-            )
-            .child(sep())
-            .child(
-                tb(
-                    "tb-expand",
-                    IconName::ChevronsUpDown,
-                    "Expand all (Ctrl+Right)",
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.details.update(cx, |d, cx| d.set_all(true, cx))
-                })),
-            )
-            .child(
-                tb(
-                    "tb-collapse",
-                    IconName::ChevronsDownUp,
-                    "Collapse all (Ctrl+Left)",
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.details.update(cx, |d, cx| d.set_all(false, cx))
-                })),
-            )
-            .child(div().flex_1())
-            .children(leaving)
-            .children(chip)
-            .into_any_element()
-    }
-
-    fn render_chip(
-        &self,
-        chip: &Chip,
-        g: u64,
-        leaving: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = PALETTE();
-        let (color, content): (Hsla, AnyElement) = match chip {
-            Chip::Indexing => {
-                // Pass 0 (frame index), then Pass 1 (columns) for the rest of the file.
-                let (verb, frac) = match &self.capture {
-                    // Instant reopen: the list is ready; trees and filters wait for the
-                    // worker to re-dissect the file.
-                    Some(c)
-                        if let Some((done, total)) = c.dissection().and_then(|d| d.warming()) =>
-                    {
-                        (
-                            "Re-dissecting",
-                            (done as f64 / total.max(1) as f64).min(1.0) as f32,
-                        )
-                    }
-                    Some(c) if !c.is_indexing() => (
-                        "Dissecting",
-                        c.dissection().map_or(1.0, |d| {
-                            (d.rows() as f64 / c.frame_count().max(1) as f64).min(1.0) as f32
-                        }),
-                    ),
-                    Some(c) => ("Indexing", c.indexed_fraction()),
-                    None => ("Indexing", 0.0),
-                };
-                // Hidden during the grace period: cached reopens never show it.
-                if self.opened_at.elapsed() < LOADING_GRACE && !leaving {
-                    return div().into_any_element();
-                }
-                (
-                    p.accent,
-                    h_flex()
-                        .gap_2()
-                        .child(format!("{verb} {:.0}%", (frac * 100.0).floor()))
-                        .child(
-                            div()
-                                .w(px(72.0))
-                                .h(px(4.0))
-                                .rounded_full()
-                                .bg(p.border)
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .rounded_full()
-                                        .bg(p.accent)
-                                        .w(px(72.0 * frac)),
-                                ),
-                        )
-                        .into_any_element(),
-                )
-            }
-            Chip::Capturing { iface } => (
-                p.red,
-                h_flex()
-                    .gap_2()
-                    .child(div().size(px(7.0)).rounded_full().bg(p.red))
-                    .child(format!(
-                        "Capturing on {iface}, {} packets/s",
-                        thousands(self.rate.2.round() as u64)
-                    ))
-                    .into_any_element(),
-            ),
-            Chip::Saved(path) => (
-                p.green,
-                h_flex()
-                    .gap_2()
-                    .child(Icon::new(IconName::Check).size_3p5())
-                    .child(format!(
-                        "Saved to {}",
-                        path.file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_default()
-                    ))
-                    .into_any_element(),
-            ),
-        };
-        let el = h_flex()
-            .h(px(26.0))
-            .px_2p5()
-            .rounded_md()
-            .bg(color.opacity(0.15))
-            .text_color(color)
-            .text_xs()
-            .font_weight(FontWeight::MEDIUM)
-            .whitespace_nowrap()
-            .child(content);
-        if leaving {
-            el.with_animation(
-                ("chip-out", g),
-                motion::animation(Motion::Exit, cx),
-                |e, t| e.opacity(1.0 - t),
-            )
-            .into_any_element()
-        } else {
-            el.with_animation(
-                ("chip-in", g),
-                motion::animation(Motion::Enter, cx),
-                |e, t| e.opacity(t).relative().left(px(8.0 * (1.0 - t))),
-            )
-            .into_any_element()
-        }
-    }
-
-    fn render_filter(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = PALETTE();
-        let (from, to, g) = self.border;
-        let text = self.filter.read(cx).value().to_string();
-        let tag = self.filter_verdict(&text);
-        // libwireshark's own words while typing, until Apply has something to say.
-        let hint: Option<(SharedString, Hsla)> = match &self.wcheck {
-            Some((t, FilterCheck::Ok { warning: Some(w) })) if *t == text => {
-                Some((w.clone().into(), p.yellow))
-            }
-            Some((t, FilterCheck::Invalid { message, span })) if *t == text => Some((
-                match span {
-                    Some((a, _)) => format!("{message} (column {})", a + 1),
-                    None => message.clone(),
-                }
-                .into(),
-                p.red,
-            )),
-            _ => None,
-        }
-        .filter(|_| self.check != Check::Empty && !matches!(self.check, Check::Valid(_)));
-        let field_box = h_flex()
-            .flex_1()
-            .h(px(34.0))
-            .px_2p5()
-            .gap_2()
-            .rounded_md()
-            .border_1()
-            .bg(p.bg_dark)
-            .child(Icon::new(IconName::Funnel).size_4().text_color(p.muted))
-            .child(
-                div()
-                    .flex_1()
-                    .font_family(MONO_FONT)
-                    .child(Input::new(&self.filter).appearance(false)),
-            )
-            .children(tag.map(|(t, c)| {
-                div()
-                    .px_1p5()
-                    .h(px(20.0))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .bg(c.opacity(0.14))
-                    .text_color(c)
-                    .text_xs()
-                    .child(t)
-            }))
-            .child(
-                div()
-                    .px_1p5()
-                    .h(px(20.0))
-                    .flex()
-                    .items_center()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(p.border)
-                    .text_xs()
-                    .text_color(p.muted)
-                    .child("Ctrl /"),
-            )
-            .with_animation(
-                ("filter-border", g),
-                motion::animation(Motion::Swap, cx),
-                move |d, t| d.border_color(motion::mix(from, to, t)),
-            );
-
-        let popover = self.ac.as_ref().map(|ac| {
-            let has_worker = self.wfields.is_some();
-            let rows = ac
-                .items
-                .iter()
-                .enumerate()
-                .map(|(i, (name, desc, runnable))| {
-                    let (name, desc, runnable) = (name.clone(), desc.clone(), *runnable);
-                    h_flex()
-                        .id(("ac", i))
-                        .justify_between()
-                        .gap_4()
-                        .px_2()
-                        .py_1p5()
-                        .rounded_sm()
-                        .when(i == ac.sel, |d| d.bg(p.selection))
-                        .child(div().font_family(MONO_FONT).text_color(p.fg).child(name))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .text_color(p.muted)
-                                .child(desc)
-                                .when(!runnable && !has_worker, |d| {
-                                    d.child(div().text_color(p.yellow).child("Needs worker"))
-                                }),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, window, cx| {
-                                if let Some(a) = &mut this.ac {
-                                    a.sel = i;
-                                }
-                                this.accept_completion(window, cx);
-                                cx.stop_propagation();
-                            }),
-                        )
-                });
-            deferred(
-                div()
-                    .absolute()
-                    .top(px(44.0))
-                    .left(px(34.0))
-                    .w(px(520.0))
-                    .p_1()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.surface)
-                    .shadow_lg()
-                    .text_xs()
-                    .children(rows)
-                    .with_animation(
-                        ("ac", ac.gen_),
-                        motion::animation(Motion::Popover, cx),
-                        |d, t| d.opacity(t).mt(px(-2.0 * (1.0 - t))),
-                    ),
-            )
-            .with_priority(1)
-        });
-
-        let msg = self
-            .filter_msg
-            .clone()
-            .or_else(|| hint.map(|(m, c)| (m, c, 0)))
-            .map(|(m, c, g)| {
-                div()
-                    .px_3()
-                    .pb_2()
-                    .text_xs()
-                    .text_color(c)
-                    .child(m)
-                    .with_animation(("fmsg", g), motion::animation(Motion::Enter, cx), |d, t| {
-                        d.opacity(t)
-                    })
-            });
-
-        v_flex()
-            .border_b_1()
-            .border_color(p.border)
-            .child(
-                h_flex()
-                    .relative()
-                    .p_2()
-                    .gap_2()
-                    .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                        this.on_filter_key(ev, window, cx)
-                    }))
-                    .child(field_box)
-                    .child(
-                        Button::new("apply").primary().label("Apply").on_click(
-                            cx.listener(|this, _, window, cx| this.apply_filter(window, cx)),
-                        ),
-                    )
-                    .child(
-                        Button::new("clear").ghost().label("Clear").on_click(
-                            cx.listener(|this, _, window, cx| this.clear_filter(window, cx)),
-                        ),
-                    )
-                    .children(popover),
-            )
-            .children(msg)
-            .into_any_element()
-    }
-
-    fn render_table_area(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = PALETTE();
-        let c = self.capture.clone();
-        let count = c.as_ref().map_or(0, |c| c.frame_count());
-        let indexing = c.as_ref().is_some_and(|c| c.is_indexing());
-        let live = c.as_ref().is_some_and(|c| c.live.is_some());
-
-        let table = div().size_full().child(self.table.clone());
-        let table: AnyElement = match self.rows_fx {
-            RowsFx::Idle => table.into_any_element(),
-            RowsFx::Dimming(g) => table
-                .with_animation(("dim", g), motion::animation(Motion::Swap, cx), |d, t| {
-                    d.opacity(lerp(1.0, DIMMED, t))
-                })
-                .into_any_element(),
-            RowsFx::FadeIn { gen_, from } => table
-                .with_animation(
-                    ("fade", gen_),
-                    motion::animation(Motion::Enter, cx),
-                    move |d, t| d.opacity(lerp(from, 1.0, t)),
-                )
-                .into_any_element(),
-        };
-
-        // Progress line while a slow filter runs (only after the grace period, with the dim).
-        let progress = match (&self.job, self.rows_fx) {
-            (Some(job), RowsFx::Dimming(_)) => {
-                let frac = (job.scanned.load(Ordering::Relaxed) as f32 / count.max(1) as f32)
-                    .clamp(0.02, 1.0);
-                Some(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .h(px(2.0))
-                        .w(relative(frac))
-                        .bg(p.accent),
-                )
-            }
+    fn render_title(&mut self, window: &mut Window) -> AnyElement {
+        let p = palette();
+        let name = match (self.screen, &self.capture) {
+            (Screen::Analyzer, Some(c)) => Some(match &c.live {
+                Some(l) if c.is_indexing() => format!("Capturing from {}", l.iface),
+                _ => c.file_name(),
+            }),
             _ => None,
         };
-
-        // Nothing yet after the grace period: skeleton rows, which give way to real rows.
-        let skeleton =
-            (count == 0 && indexing && !live && self.opened_at.elapsed() >= LOADING_GRACE).then(
-                || {
-                    v_flex()
-                        .absolute()
-                        .top(px(crate::panes::packet_table::HEADER_H))
-                        .left_0()
-                        .right_0()
-                        .px_3()
-                        .children((0..14).map(|i| {
-                            h_flex().h(px(24.0)).gap_6().children(
-                                [40.0, 72.0, 110.0, 110.0, 56.0, 32.0, 220.0].map(|w| {
-                                    div()
-                                        .w(px(w))
-                                        .h(px(8.0))
-                                        .rounded_full()
-                                        .bg(p.surface)
-                                        .opacity(1.0 - i as f32 * 0.05)
-                                }),
-                            )
-                        }))
-                },
-            );
-        let empty_live = (count == 0 && live && indexing).then(|| {
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(p.muted)
-                .child("Waiting for the first packet …")
-        });
-
-        let unseen = {
-            let s = self.table.read(cx).state.borrow();
-            s.unseen_from
-                .map(|n| s.row_count().saturating_sub(n))
-                .filter(|n| *n > 0)
+        let title = match name {
+            Some(n) => format!("{n} — Packetide"),
+            None => "Packetide".into(),
         };
-        let new_btn = unseen.map(|n| {
-            div()
-                .absolute()
-                .bottom(px(16.0))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    Button::new("new-packets")
-                        .primary()
-                        .small()
-                        .icon(IconName::ArrowDown)
-                        .label(format!("{} new packets", thousands(n)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.table.update(cx, |t, cx| {
-                                t.state.borrow_mut().jump_to_tail(cx);
-                                cx.notify();
-                            });
-                        })),
-                )
-                .with_animation(
-                    "new-packets-in",
-                    motion::animation(Motion::Popover, cx),
-                    |d, t| d.opacity(t),
-                )
-        });
-
-        div()
-            .relative()
-            .size_full()
-            .child(table)
-            .children(progress)
-            .children(skeleton)
-            .children(empty_live)
-            .children(new_btn)
-            .into_any_element()
-    }
-
-    fn render_tabs(
-        &self,
-        names: &[&'static str],
-        active: (usize, usize, u64),
-        id: &'static str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = PALETTE();
-        const TAB_W: f32 = 120.0;
-        let (from, to, g) = active;
-        h_flex()
-            .relative()
-            .h(px(32.0))
-            .px_2()
-            .bg(p.bg_dark)
-            .border_b_1()
-            .border_color(p.border)
-            .children(names.iter().enumerate().map(|(i, n)| {
-                let is = i == to;
-                div()
-                    .id((id, i))
-                    .w(px(TAB_W))
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.5))
-                    .cursor_pointer()
-                    .text_color(if is { p.fg } else { p.muted })
-                    .when(is, |d| d.font_weight(FontWeight::MEDIUM))
-                    .hover(|d| d.text_color(p.fg))
-                    .child(*n)
-                    .on_click(cx.listener(move |this, _, _, cx| this.select_detail_tab(i, cx)))
-            }))
-            .child(
-                div()
-                    .absolute()
-                    .bottom_0()
-                    .h(px(2.0))
-                    .w(px(TAB_W - 24.0))
-                    .bg(p.accent)
-                    .with_animation((id, g), motion::animation(Motion::Move, cx), move |d, t| {
-                        d.left(px(8.0 + 12.0 + lerp(from as f32, to as f32, t) * TAB_W))
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn render_analyzer(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = PALETTE();
-        let tab = self.detail_tab.1;
-        let details_body: AnyElement = match tab {
-            0 => self.details.clone().into_any_element(),
-            1 => placeholder("The expert info list arrives with the M4 analysis workflows. Expert items are coloured in Packet details.")
-                .into_any_element(),
-            _ => placeholder("Packet comments are shown here in a later milestone.").into_any_element(),
-        };
-        let (tabs, active) = {
-            let h = self.hex.read(cx);
-            (h.tabs(), h.active())
-        };
-        let tabs = if tabs.is_empty() {
-            vec![("Frame".to_string(), self.selected_bytes.unwrap_or(0))]
-        } else {
-            tabs
-        };
-        let show_len = self.selected_bytes.is_some();
-        let bytes_tab = h_flex()
-            .id("btabs")
-            .h(px(32.0))
-            .px_2()
-            .gap_1()
-            .bg(p.bg_dark)
-            .border_b_1()
-            .border_color(p.border)
-            .overflow_x_scroll()
-            .children(tabs.into_iter().enumerate().map(|(i, (name, len))| {
-                let is = i == active;
-                let label = if show_len {
-                    format!("{name} ({} bytes)", thousands(len as u64))
-                } else {
-                    name
-                };
-                div()
-                    .id(("btab", i))
-                    .px_3()
-                    .h_full()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .text_size(px(12.5))
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .text_color(if is { p.fg } else { p.muted })
-                    .hover(|d| d.text_color(p.fg))
-                    .when(is, |d| {
-                        d.font_weight(FontWeight::MEDIUM)
-                            .border_b_2()
-                            .border_color(p.accent)
-                    })
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.hex.update(cx, |h, cx| h.set_active(i, cx));
-                        cx.notify();
-                    }))
-            }));
-
-        v_flex()
-            .size_full()
-            .child(self.render_toolbar(cx))
-            .child(self.render_filter(cx))
-            .child(
-                div().flex_1().min_h_0().child(
-                    v_resizable("panes")
-                        .child(
-                            resizable_panel()
-                                .size(px(380.0))
-                                .size_range(px(120.0)..Pixels::MAX)
-                                .child(self.render_table_area(cx)),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size(px(220.0))
-                                .size_range(px(64.0)..Pixels::MAX)
-                                .child(
-                                    v_flex()
-                                        .size_full()
-                                        .child(self.render_tabs(
-                                            &["Packet details", "Expert info", "Comments"],
-                                            self.detail_tab,
-                                            "dtab",
-                                            cx,
-                                        ))
-                                        .child(div().flex_1().min_h_0().child(details_body)),
-                                ),
-                        )
-                        .child(
-                            resizable_panel()
-                                .size(px(180.0))
-                                .size_range(px(64.0)..Pixels::MAX)
-                                .child(
-                                    v_flex()
-                                        .size_full()
-                                        .child(bytes_tab)
-                                        .child(div().flex_1().min_h_0().child(self.hex.clone())),
-                                ),
-                        ),
-                ),
-            )
-            .child(self.render_status(cx))
-            .into_any_element()
-    }
-
-    fn render_status(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = PALETTE();
-        let Some(c) = self.capture.clone() else {
-            return div().into_any_element();
-        };
-        let total = c.frame_count();
-        let (sel, filtered) = {
-            let s = self.table.read(cx).state.borrow();
-            (s.selected, s.rows.as_ref().map(|r| r.len() as u64))
-        };
-        let left = match sel.and_then(|f| c.entry(f).map(|e| (f, e))) {
-            Some((f, e)) => format!(
-                "Frame {} · {} bytes on wire",
-                thousands(f + 1),
-                thousands(e.orig_len as u64)
-            ),
-            None if c.live.is_some() => c.path.to_string_lossy().into_owned(),
-            None => format!("{} · {}", c.path.to_string_lossy(), human_size(c.file_len)),
-        };
-        let displayed_target = filtered.unwrap_or(total);
-        let (dfrom, dto, dg) = self.displayed;
-        let displayed: AnyElement = if dg != 0 && dto == displayed_target {
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.fg)
-                .with_animation(
-                    ("displayed", dg),
-                    motion::animation(Motion::Emphasis, cx),
-                    move |d, t| {
-                        d.child(thousands(lerp(dfrom as f32, dto as f32, t).round() as u64))
-                    },
-                )
-                .into_any_element()
-        } else {
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.fg)
-                .child(thousands(displayed_target))
-                .into_any_element()
-        };
-        let drops = c
-            .live
-            .as_ref()
-            .map(|l| l.drops.load(Ordering::Relaxed))
-            .filter(|d| *d > 0);
-        let load_error = c.load_error();
-        let provisional = self.details.read(cx).is_provisional();
-        let engine_note: Option<(Tag, SharedString)> = match c.dissection() {
-            None => c
-                .dissect_error
-                .lock()
-                .unwrap()
-                .clone()
-                .map(|e| (Tag::warning().small().child("Frame columns only"), e.into())),
-            Some(_) if provisional => Some((
-                Tag::warning().small().child("Provisional"),
-                "This packet was dissected on its own because Pass 1 hasn't reached it yet. \
-                 Reassembly, decryption and conversation state may be missing; select it \
-                 again once dissection gets here."
-                    .into(),
-            )),
-            Some(d) => match d.state() {
-                packetide_engine::Pass1State::Failed(why) => Some((
-                    Tag::danger().small().child("Dissection stopped"),
-                    format!("{why}. Packets dissected so far are shown.").into(),
-                )),
-                _ => {
-                    let q = d.engine.quarantined();
-                    (!q.is_empty()).then(|| {
-                        let list = q
-                            .iter()
-                            .take(8)
-                            .map(|f| (f + 1).to_string())
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                        (
-                            Tag::danger().small().child(format!(
-                                "{} packet{} skipped",
-                                q.len(),
-                                if q.len() == 1 { "" } else { "s" }
-                            )),
-                            format!(
-                                "The dissector crashed on packet {list}. {} skipped so the rest of the file could be dissected.",
-                                if q.len() == 1 { "It was" } else { "They were" }
-                            )
-                            .into(),
-                        )
-                    })
-                }
-            },
-        };
-        h_flex()
-            .h(px(30.0))
-            .px_3()
-            .gap_4()
-            .bg(p.bg_dark)
-            .border_t_1()
-            .border_color(p.border)
-            .text_xs()
-            .text_color(p.muted)
-            .whitespace_nowrap()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(p.fg)
-                    .child(left),
-            )
-            .children(engine_note.map(|(tag, tip)| {
-                div()
-                    .id("engine-note")
-                    .child(tag)
-                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
-            }))
-            .children(drops.map(|d| {
-                Tag::danger()
-                    .small()
-                    .child(format!("{} dropped", thousands(d)))
-            }))
-            .children(load_error.map(|e| {
-                div()
-                    .id("load-error")
-                    .child(Tag::danger().small().child("Some rows can't be read"))
-                    .tooltip(move |window, cx| Tooltip::new(e.clone()).build(window, cx))
-            }))
-            .child(
-                h_flex().gap_1().child("Packets").child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(p.fg)
-                        .child(thousands(total)),
-                ),
-            )
-            .child(h_flex().gap_1().child("Displayed").child(displayed))
-            .child(
-                Button::new("profile")
-                    .ghost()
-                    .xsmall()
-                    .label("Default profile"),
-            )
-            .into_any_element()
-    }
-
-    fn render_title(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let p = PALETTE();
-        let file = match (self.screen, &self.capture) {
-            (Screen::Analyzer, Some(c)) => match &c.live {
-                Some(l) => format!("Live: {}", l.iface),
-                None => c.file_name(),
-            },
-            _ => String::new(),
-        };
-        let menu =
-            |id: &'static str, label: &'static str| Button::new(id).ghost().small().label(label);
-        let this = cx.entity().downgrade();
-        let _ = this;
+        if title != self.title {
+            window.set_window_title(&title);
+            self.title.clone_from(&title);
+        }
         TitleBar::new()
+            .h(px(30.0))
+            .bg(p.app)
+            .border_b_0()
             .child(
                 h_flex()
-                    .gap_1()
-                    .child(
-                        div()
-                            .size(px(22.0))
-                            .rounded_md()
-                            .bg(p.accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                Icon::new(IconName::Activity)
-                                    .size_3p5()
-                                    .text_color(p.on_accent),
-                            ),
-                    )
-                    .children(wireshark_menus().into_iter().map(|(id, label, build)| {
-                        menu(id, label).dropdown_menu(move |m: PopupMenu, _, _| build(m))
-                    })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .justify_center()
-                    .text_size(px(12.5))
-                    .text_color(p.muted)
-                    .child(file),
+                    .gap_2()
+                    .text_size(LABEL)
+                    .text_color(p.secondary)
+                    .child(img(crate::assets::APP_ICON).size(px(16.0)))
+                    .child(title),
             )
             .into_any_element()
     }
@@ -2728,90 +1651,189 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.flush_pending(window, cx);
-        let p = PALETTE();
+        let p = palette();
         let body = match self.screen {
             Screen::Welcome => self.render_welcome(cx),
-            Screen::Analyzer => self.render_analyzer(cx),
+            Screen::Analyzer => self.render_analyzer(window, cx),
         };
-        let g = self.screen_gen;
-        let body = div().flex_1().min_h_0().flex().flex_col().child(body);
-        let body: AnyElement = if self.leaving {
-            body.with_animation(
-                ("screen-out", g),
-                motion::animation(Motion::Exit, cx),
-                |d, t| d.opacity(1.0 - t),
-            )
-            .into_any_element()
-        } else {
-            body.with_animation(
-                ("screen-in", g),
-                motion::animation(Motion::Enter, cx),
-                |d, t| d.opacity(t).relative().top(px(6.0 * (1.0 - t))),
-            )
-            .into_any_element()
-        };
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(body)
+            .with_animation(
+                ("screen-in", self.screen_gen),
+                motion::animation(Motion::Calm, cx),
+                |d, t| d.opacity(t),
+            );
+        let title = self.render_title(window);
 
-        v_flex()
+        let look = |f: fn(&mut Settings)| {
+            move |this: &mut Self, cx: &mut Context<Self>| {
+                let mut s = settings::get();
+                f(&mut s);
+                this.change_settings(s, cx);
+            }
+        };
+        macro_rules! on {
+            ($d:expr, $($action:ident => $f:expr),* $(,)?) => {
+                $d$(.on_action(cx.listener({
+                    let f = $f;
+                    move |this, _: &$action, _, cx| f(this, cx)
+                })))*
+            };
+        }
+        let root = v_flex()
             .id("shell")
             .key_context("Packetide")
             .track_focus(&self.focus)
             .size_full()
-            .bg(p.bg)
-            .text_color(p.fg)
-            .font_family(UI_FONT)
-            .text_size(px(13.0))
+            .bg(p.app)
+            .text_color(p.text)
+            .font(theme::ui_font())
+            .text_size(BODY)
             .on_action(cx.listener(Self::act_open))
             .on_action(cx.listener(Self::act_close))
+            .on_action(cx.listener(Self::act_reload))
             .on_action(cx.listener(|_, _: &Quit, _, cx| cx.quit()))
             .on_action(cx.listener(Self::act_toggle_capture))
+            .on_action(cx.listener(Self::act_restart))
             .on_action(cx.listener(Self::act_capture_options))
             .on_action(cx.listener(Self::act_go_to))
+            .on_action(cx.listener(Self::act_about))
             .on_action(cx.listener(|this, _: &FocusFilter, window, cx| {
                 if this.screen == Screen::Analyzer {
                     this.filter.update(cx, |f, cx| f.focus(window, cx));
                 }
             }))
-            .on_action(cx.listener(|this, _: &ExpandAll, _, cx| this.details.update(cx, |d, cx| d.set_all(true, cx))))
-            .on_action(cx.listener(|this, _: &CollapseAll, _, cx| this.details.update(cx, |d, cx| d.set_all(false, cx))))
-            .on_action(cx.listener(|this, _: &GoFirst, _, cx| this.act_go_edge(false, cx)))
-            .on_action(cx.listener(|this, _: &GoLast, _, cx| this.act_go_edge(true, cx)))
-            .on_action(cx.listener(|_, _: &About, window, cx| {
-                window.push_notification(
-                    Notification::info(format!(
-                        "Version {}. A native packet analyzer for Windows. Capture uses Wireshark's dumpcap.",
-                        env!("CARGO_PKG_VERSION")
-                    ))
-                    .title("Packetide"),
-                    cx,
-                )
-            }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
-                if let Some(p) = paths.paths().first() {
-                    this.open_path(p.clone(), window, cx);
-                }
-            }))
-            .child(self.render_title(cx))
-            .child(body)
+            .on_action(
+                cx.listener(|this, _: &FocusNextPane, window, cx| this.focus_pane(1, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &FocusPrevPane, window, cx| this.focus_pane(-1, window, cx)),
+            );
+        let root = on!(root,
+            GoBack => |this: &mut Self, cx: &mut Context<Self>| this.act_history(-1, cx),
+            GoForward => |this: &mut Self, cx: &mut Context<Self>| this.act_history(1, cx),
+            GoFirst => |this: &mut Self, cx: &mut Context<Self>| this.act_go_edge(false, cx),
+            GoLast => |this: &mut Self, cx: &mut Context<Self>| this.act_go_edge(true, cx),
+            AutoScroll => Self::act_auto_scroll,
+            ExpandAll => |this: &mut Self, cx: &mut Context<Self>| this.details.update(cx, |d, cx| d.set_all(true, cx)),
+            CollapseAll => |this: &mut Self, cx: &mut Context<Self>| this.details.update(cx, |d, cx| d.set_all(false, cx)),
+            ResizeColumns => Self::resize_columns,
+            ToggleColorize => look(|s| s.colorize = !s.colorize),
+            ZoomIn => look(|s| *s = s.zoomed(1)),
+            ZoomOut => look(|s| *s = s.zoomed(-1)),
+            ZoomReset => look(|s| s.data_px = Settings::default().data_px),
+            ThemeSystem => look(|s| s.theme = ThemeChoice::System),
+            ThemeDark => look(|s| s.theme = ThemeChoice::Dark),
+            ThemeLight => look(|s| s.theme = ThemeChoice::Light),
+            DensityCompact => look(|s| s.density = Density::Compact),
+            DensityDefault => look(|s| s.density = Density::Default),
+            DensityComfortable => look(|s| s.density = Density::Comfortable),
+            LayoutStacked => look(|s| s.layout = Layout::Stacked),
+            LayoutSide => look(|s| s.layout = Layout::Side),
+        );
+        root.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+            if let Some(p) = paths.paths().first() {
+                this.open_path(p.clone(), window, cx);
+            }
+        }))
+        .child(title)
+        .child(self.render_menu_bar(cx))
+        .child(body)
     }
 }
 
-fn section_title(t: &'static str) -> impl IntoElement {
-    div()
-        .text_sm()
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(PALETTE().muted)
-        .px_3()
-        .child(t)
+const NO_INTERFACES: &str = "No interfaces found. On Windows, install Npcap; on Linux, add yourself to the wireshark group.";
+
+/// The name in the logo's typeface: start page and About only.
+fn wordmark() -> Svg {
+    // Martian Mono at 24 px.
+    svg()
+        .path(crate::assets::WORDMARK)
+        .w(px(158.1))
+        .h(px(21.5))
+        .flex_none()
+        .text_color(palette().text)
 }
 
-fn placeholder(t: &'static str) -> impl IntoElement {
-    div()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_color(PALETTE().subtle)
-        .child(t)
+/// A small outlined label. Its text always says what the colour does.
+pub(crate) fn badge(text: impl IntoElement, color: Hsla, text_color: Hsla) -> Div {
+    h_flex()
+        .flex_none()
+        .h(px(18.0))
+        .px_2()
+        .gap(px(5.0))
+        .rounded(px(theme::tide::radius::SM))
+        .border_1()
+        .border_color(color)
+        .bg(color.opacity(0.1))
+        .font(theme::ui_medium())
+        .text_size(CAPTION)
+        .text_color(text_color)
+        .whitespace_nowrap()
+        .child(text)
+}
+
+/// A row that works like a button, for the mouse and the keyboard.
+fn pressable(id: impl Into<ElementId>, _cx: &App) -> Stateful<Div> {
+    let p = palette();
+    h_flex()
+        .id(id)
+        .tab_index(0)
+        .cursor_pointer()
+        .border_1()
+        .border_color(transparent_black())
+        .focus_visible(move |s| s.border_color(p.focus))
+}
+
+fn tide_dialog(
+    dialog: gpui_kit::component::dialog::Dialog,
+    title: &'static str,
+) -> gpui_kit::component::dialog::Dialog {
+    dialog.p_6().bg(palette().raised).text_size(BODY).title(
+        div()
+            .text_size(TITLE)
+            .line_height(px(20.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(title),
+    )
+}
+
+fn dialog_buttons() -> Div {
+    h_flex().w_full().justify_end().gap_2()
+}
+
+fn cancel_button() -> Button {
+    Button::new("cancel")
+        .label("Cancel")
+        .outline()
+        .on_click(|_, window, cx| window.close_dialog(cx))
+}
+
+/// Plainer words for a misspelt field, and where it is in `text`:
+/// "Unknown field `tcp.prot`. Did you mean `tcp.port`?"
+fn suggestion(
+    text: &str,
+    span: Option<(usize, usize)>,
+    message: &str,
+    names: &[packetide_engine::Field],
+) -> Option<(String, (usize, usize))> {
+    let word = message
+        .strip_suffix(" is not a valid protocol or protocol field.")?
+        .strip_prefix('"')?
+        .strip_suffix('"')?;
+    // libwireshark marks the whole comparison; only the name is wrong.
+    let from = span.map_or(0, |s| s.0);
+    let at = from + text.get(from..)?.find(word)?;
+    let near = filter::nearest(word, names.iter().map(|f| f.abbrev.as_str()));
+    let text = match near {
+        Some(n) => format!("Unknown field `{word}`. Did you mean `{n}`?"),
+        None => format!("Unknown field `{word}`."),
+    };
+    Some((text, (at, word.len())))
 }
 
 fn iface_label(f: &DumpcapInterface) -> String {
@@ -2926,7 +1948,19 @@ impl Shell {
                         "live" => this.start_capture(arg.parse().unwrap_or(0), window, cx),
                         "stop" => this.act_toggle_capture(&ToggleCapture, window, cx),
                         "close" => this.act_close(&CloseFile, window, cx),
-                        "tab" => this.select_detail_tab(arg.parse().unwrap_or(0), cx),
+                        "tab" => this
+                            .hex
+                            .update(cx, |h, cx| h.set_active(arg.parse().unwrap_or(0), cx)),
+                        "look" => {
+                            // Settings as JSON, for example look:{"theme":"light"}
+                            if let Ok(s) = serde_json::from_str(&arg) {
+                                this.change_settings(s, cx)
+                            }
+                        }
+                        "columns" => this.resize_columns(cx),
+                        "pane" => this.focus_pane(1, window, cx),
+                        "back" => this.act_history(-1, cx),
+                        "about" => this.act_about(&About, window, cx),
                         "expand" => this.details.update(cx, |d, cx| d.set_all(true, cx)),
                         "pick" => this.details.update(cx, |d, cx| d.pick_abbrev(&arg, cx)),
                         "escape" => this.cancel_filter(cx),
@@ -2941,5 +1975,63 @@ impl Shell {
             }
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{History, Rate, suggestion};
+
+    #[test]
+    fn history_goes_back_and_forward() {
+        let mut h = History::default();
+        assert!(!h.can_go(-1) && !h.can_go(1));
+        for f in [1, 5, 5, 9] {
+            h.visit(f);
+        }
+        assert_eq!(h.go(-1), Some(5));
+        // Showing the packet again doesn't add it.
+        h.visit(5);
+        assert_eq!(h.go(1), Some(9));
+        assert_eq!(h.go(1), None);
+        assert_eq!((h.go(-1), h.go(-1), h.go(-1)), (Some(5), Some(1), None));
+        h.visit(7);
+        assert!(!h.can_go(1), "a new packet drops what was ahead");
+        for f in 100..3000 {
+            h.visit(f);
+        }
+        assert_eq!(h.frames.len(), History::MAX);
+    }
+
+    #[test]
+    fn rates_are_differences() {
+        let mut r = Rate::default();
+        for n in [100, 100, 130, 5] {
+            r.add(n);
+        }
+        assert_eq!(r.samples, [0, 30, 0]);
+    }
+
+    #[test]
+    fn unknown_fields_are_explained() {
+        let f = |abbrev: &str| packetide_engine::Field {
+            kind: packetide_engine::FieldKind::Field,
+            abbrev: abbrev.into(),
+            name: String::new(),
+            type_name: String::new(),
+        };
+        let names = [f("tcp.port"), f("udp.port")];
+        let msg = "\"tcp.prot\" is not a valid protocol or protocol field.";
+        assert_eq!(
+            suggestion("udp && tcp.prot == 443", Some((7, 15)), msg, &names),
+            Some((
+                "Unknown field `tcp.prot`. Did you mean `tcp.port`?".into(),
+                (7, 8)
+            ))
+        );
+        assert_eq!(
+            suggestion("tcp.port ==", None, "Unexpected end", &names),
+            None
+        );
     }
 }

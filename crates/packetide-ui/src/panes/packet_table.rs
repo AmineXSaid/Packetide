@@ -1,49 +1,106 @@
-//! The packet list: the M0 benchmark's custom-painted table, re-skinned for Tokyo Night and fed
-//! from [`Capture`] instead of synthetic data.
-//!
-//! Per the motion rules, rows never animate. The only motion here is a smooth scroll for short
-//! jumps (go-to, live follow) and a one-off flash on a go-to target.
+//! The packet list: the M0 benchmark's custom-painted table in the Tide design, fed from
+//! [`Capture`] instead of synthetic data. Nothing here animates: selection, scrolling and
+//! jumps are instant.
 
 use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui_kit::*;
 
-use crate::dissect::rgb16;
+use crate::dissect::Overview;
 use crate::model::{BLOCK_ROWS, Capture, link_type_name};
-use crate::motion::{self, Motion};
 use crate::render::addressing::{
-    DEFAULT_ROW_HEIGHT_PX, effective_row_height_px_f64, map_scroll_y_dpi, max_scroll_y_dpi,
-    sanitize_scale_factor,
+    effective_row_height_px_f64, map_scroll_y_dpi, max_scroll_y_dpi, sanitize_scale_factor,
 };
 use crate::render::text_cache::{
     AsciiMonoAtlas, DEFAULT_SHAPED_CACHE_CAPACITY, ShapedLineCache, TextStyleId,
 };
-use crate::theme::{MONO_FONT, PALETTE, UI_FONT};
+use crate::settings;
+use crate::theme::{self, LABEL, palette, row_colors};
 
-pub const HEADER_H: f32 = 26.0;
+pub const HEADER_H: f32 = 24.0;
 const SCROLLBAR_W: f32 = 10.0;
 const CHUNK: u32 = BLOCK_ROWS as u32;
-/// (title, x offset). Info takes the rest.
-const COLS: [(&str, f32); 7] = [
-    ("No.", 12.0),
-    ("Time", 96.0),
-    ("Source", 206.0),
-    ("Destination", 376.0),
-    ("Protocol", 546.0),
-    ("Length", 666.0),
-    ("Info", 742.0),
-];
+/// The scrollbar's thumb never gets shorter than this, even over 60M rows.
+const MIN_THUMB: f64 = 24.0;
+/// Space left and right of a cell's text.
+const CELL_PAD: f32 = 8.0;
+/// Marks on the scrollbar are placed on this many steps.
+const MARK_STEPS: usize = 2048;
 
-struct ScrollAnim {
-    from: f64,
-    to: f64,
-    start: Instant,
-    dur: Duration,
-    ease: Rc<dyn Fn(f32) -> f32>,
+/// (title, numbers: right-aligned, width at the default text size). Info takes the rest.
+const COLS: [(&str, bool, f32); 7] = [
+    ("No.", true, 72.0),
+    ("Time", true, 92.0),
+    ("Source", false, 124.0),
+    ("Destination", false, 124.0),
+    ("Protocol", false, 76.0),
+    ("Length", true, 64.0),
+    ("Info", false, 0.0),
+];
+/// The No. column also holds the row's markers.
+const NO_GUTTER: f32 = 16.0;
+/// Columns fitted to their text get no wider than this many characters.
+const MAX_FIT: usize = 40;
+
+/// When to size the columns to the text on screen.
+#[derive(Clone, Copy, PartialEq)]
+enum Fit {
+    No,
+    /// A capture was just opened: widen what doesn't fit, once its rows are here.
+    Grow,
+    /// The user asked for it.
+    Exact,
+}
+
+/// Column width for text of `chars` characters.
+fn fit_width(col: usize, chars: usize, advance: f32) -> f32 {
+    let gutter = if col == 0 { NO_GUTTER } else { 0.0 };
+    (chars.min(MAX_FIT) as f32 * advance).ceil() + 2.0 * CELL_PAD + gutter
+}
+
+/// Which of [`MARK_STEPS`] steps along the scrollbar have a marked frame, for a list of
+/// `count` rows showing `rows` (or every frame).
+fn mark_steps(frames: &[u64], rows: Option<&[u64]>, count: u64) -> Vec<bool> {
+    let mut out = vec![false; MARK_STEPS];
+    if count == 0 {
+        return out;
+    }
+    let mut set = |row: u64| {
+        if row < count {
+            out[(row as u128 * MARK_STEPS as u128 / count as u128) as usize] = true;
+        }
+    };
+    match rows {
+        None => frames.iter().for_each(|f| set(*f)),
+        // Both are sorted: look the shorter one up in the longer one.
+        Some(rows) if rows.len() < frames.len() => {
+            for (i, f) in rows.iter().enumerate() {
+                if frames.binary_search(f).is_ok() {
+                    set(i as u64);
+                }
+            }
+        }
+        Some(rows) => {
+            for f in frames {
+                if let Ok(i) = rows.binary_search(f) {
+                    set(i as u64);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Marks for one overview over one set of rows, kept until either changes.
+struct Marks {
+    overview: Arc<Overview>,
+    rows: Option<Arc<Vec<u64>>>,
+    count: u64,
+    steps: Vec<bool>,
 }
 
 /// `PACKETIDE_BENCH=frames`: scroll a full page every frame and report table paint cost.
@@ -68,9 +125,16 @@ pub struct TableState {
     pub unseen_from: Option<u64>,
     bounds: Option<Bounds<Pixels>>,
     scale: f32,
-    anim: Option<ScrollAnim>,
-    flash: Option<(u64, Instant, Duration)>,
     dragging_scrollbar: bool,
+    over_scrollbar: bool,
+    /// Row under the pointer.
+    hovered: Option<u64>,
+    /// Column widths at the current text size; Info takes the rest.
+    widths: [f32; 6],
+    /// Text size the widths are for.
+    widths_px: f32,
+    fit: Fit,
+    marks: Option<Marks>,
     text_cache: ShapedLineCache,
     atlas: AsciiMonoAtlas,
     s: [String; 4],
@@ -98,9 +162,13 @@ impl TableState {
             unseen_from: None,
             bounds: None,
             scale: 1.0,
-            anim: None,
-            flash: None,
             dragging_scrollbar: false,
+            over_scrollbar: false,
+            hovered: None,
+            widths: std::array::from_fn(|i| COLS[i].2),
+            widths_px: theme::tide::font::DATA_DEFAULT,
+            fit: Fit::No,
+            marks: None,
             text_cache: ShapedLineCache::new(DEFAULT_SHAPED_CACHE_CAPACITY),
             atlas: AsciiMonoAtlas::new(),
             s: Default::default(),
@@ -129,8 +197,26 @@ impl TableState {
         }
     }
 
+    /// A new capture is shown: back to the default columns, widened once its rows are here.
+    pub fn reset_columns(&mut self) {
+        let k = settings::get().data_px / theme::tide::font::DATA_DEFAULT;
+        self.widths = std::array::from_fn(|i| COLS[i].2 * k);
+        self.widths_px = settings::get().data_px;
+        self.fit = Fit::Grow;
+    }
+
+    /// Sizes the columns to the rows on screen.
+    pub fn fit_columns(&mut self) {
+        self.fit = Fit::Exact;
+    }
+
+    /// Row height before snapping to device pixels.
+    fn logical_row_h(&self) -> f64 {
+        f64::from(settings::get().row_h())
+    }
+
     fn row_h(&self) -> f64 {
-        effective_row_height_px_f64(DEFAULT_ROW_HEIGHT_PX, self.scale)
+        effective_row_height_px_f64(self.logical_row_h(), self.scale)
     }
 
     fn body_h(&self) -> f64 {
@@ -144,7 +230,7 @@ impl TableState {
         max_scroll_y_dpi(
             self.row_count(),
             self.body_h(),
-            DEFAULT_ROW_HEIGHT_PX,
+            self.logical_row_h(),
             self.scale,
         )
     }
@@ -154,7 +240,6 @@ impl TableState {
     }
 
     pub fn scroll_by(&mut self, dy: f64) {
-        self.anim = None;
         self.scroll_y = (self.scroll_y + dy).clamp(0.0, self.max_scroll());
         self.update_follow();
     }
@@ -173,25 +258,6 @@ impl TableState {
         }
     }
 
-    /// Smooth scroll when the target is within about one screen, otherwise jump (plan rule).
-    fn scroll_to(&mut self, y: f64, cx: &App) {
-        let y = y.clamp(0.0, self.max_scroll());
-        let (dur, ease) = motion::curve(Motion::Move, cx);
-        if dur.is_zero() || (y - self.scroll_y).abs() > self.body_h() * 1.2 {
-            self.anim = None;
-            self.scroll_y = y;
-        } else {
-            self.anim = Some(ScrollAnim {
-                from: self.scroll_y,
-                to: y,
-                start: Instant::now(),
-                dur,
-                ease,
-            });
-        }
-    }
-
-    /// Instant: keyboard navigation must never lag.
     fn ensure_visible(&mut self, row: u64) {
         let rh = self.row_h();
         let top = row as f64 * rh;
@@ -200,29 +266,26 @@ impl TableState {
         } else if top + rh > self.scroll_y + self.body_h() {
             self.scroll_y = top + rh - self.body_h();
         }
-        self.anim = None;
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll());
         self.update_follow();
     }
 
-    /// Go to packet: centre it, smooth or jump by distance, then flash it once.
-    pub fn go_to_frame(&mut self, frame: u64, cx: &App) -> bool {
+    /// Go to packet: select it and centre it.
+    pub fn go_to_frame(&mut self, frame: u64) -> bool {
         let Some(row) = self.row_of_frame(frame) else {
             return false;
         };
         self.selected = Some(frame);
         let target = row as f64 * self.row_h() - (self.body_h() - self.row_h()) / 2.0;
-        self.scroll_to(target, cx);
-        let (dur, _) = motion::curve(Motion::Emphasis, cx);
-        self.flash = (!dur.is_zero()).then(|| (frame, Instant::now(), dur));
+        self.scroll_y = target.clamp(0.0, self.max_scroll());
+        self.update_follow();
         true
     }
 
-    pub fn jump_to_tail(&mut self, cx: &App) {
+    pub fn jump_to_tail(&mut self) {
         self.follow_tail = true;
         self.unseen_from = None;
-        let m = self.max_scroll();
-        self.scroll_to(m, cx);
+        self.scroll_y = self.max_scroll();
     }
 
     /// Replaces the displayed rows (filter applied or cleared), staying on the selection when
@@ -230,7 +293,6 @@ impl TableState {
     pub fn set_rows(&mut self, rows: Option<Arc<Vec<u64>>>) {
         let keep = self.selected;
         self.rows = rows;
-        self.anim = None;
         match keep.and_then(|f| self.row_of_frame(f)) {
             Some(row) => {
                 let target = row as f64 * self.row_h() - (self.body_h() - self.row_h()) / 2.0;
@@ -250,6 +312,11 @@ impl TableState {
         Some(f)
     }
 
+    fn on_scrollbar(&self, at: Point<Pixels>) -> bool {
+        self.bounds
+            .is_some_and(|b| at.x >= b.origin.x + b.size.width - px(SCROLLBAR_W))
+    }
+
     fn selected_row(&self) -> Option<u64> {
         self.selected.and_then(|f| self.row_of_frame(f))
     }
@@ -262,7 +329,7 @@ impl TableState {
         }
         let a = map_scroll_y_dpi(
             self.scroll_y + local,
-            DEFAULT_ROW_HEIGHT_PX,
+            self.logical_row_h(),
             self.scale,
             self.row_count(),
             CHUNK,
@@ -276,7 +343,6 @@ impl TableState {
         let thumb = thumb_h(body_h, self.row_count(), self.row_h());
         let local = window_y - f64::from(b.origin.y) - HEADER_H as f64 - thumb / 2.0;
         let ratio = (local / (body_h - thumb).max(1.0)).clamp(0.0, 1.0);
-        self.anim = None;
         self.scroll_y = ratio * self.max_scroll();
         self.update_follow();
     }
@@ -287,7 +353,7 @@ fn thumb_h(body_h: f64, rows: u64, row_h: f64) -> f64 {
     if content <= 0.0 {
         return body_h;
     }
-    (body_h * body_h / content).clamp(28.0_f64.min(body_h), body_h)
+    (body_h * body_h / content).clamp(MIN_THUMB.min(body_h), body_h)
 }
 
 pub enum TableEvent {
@@ -316,6 +382,9 @@ impl PacketTable {
     }
 
     fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if ev.keystroke.modifiers.modified() {
+            return;
+        }
         let (count, cur, page) = {
             let s = self.state.borrow();
             (
@@ -343,8 +412,9 @@ impl PacketTable {
 }
 
 impl Render for PacketTable {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.clone();
+        let focused = self.focus.is_focused(window);
         div()
             .id("packet-table")
             .key_context("PacketTable")
@@ -367,11 +437,10 @@ impl Render for PacketTable {
                     window.focus(&this.focus, cx);
                     let (on_bar, row) = {
                         let s = this.state.borrow();
-                        let on_bar = s.bounds.is_some_and(|b| {
-                            f32::from(ev.position.x)
-                                >= f32::from(b.origin.x + b.size.width) - SCROLLBAR_W - 4.0
-                        });
-                        (on_bar, s.row_at_y(f64::from(ev.position.y)))
+                        (
+                            s.on_scrollbar(ev.position),
+                            s.row_at_y(f64::from(ev.position.y)),
+                        )
                     };
                     if on_bar {
                         let mut s = this.state.borrow_mut();
@@ -392,6 +461,22 @@ impl Render for PacketTable {
                         s.scrollbar_drag(f64::from(ev.position.y));
                     }
                     cx.notify();
+                    return;
+                }
+                let over = s.on_scrollbar(ev.position);
+                let row = (!over)
+                    .then(|| s.row_at_y(f64::from(ev.position.y)))
+                    .flatten();
+                if (over, row) != (s.over_scrollbar, s.hovered) {
+                    (s.over_scrollbar, s.hovered) = (over, row);
+                    cx.notify();
+                }
+            }))
+            .on_hover(cx.listener(|this, on: &bool, _, cx| {
+                if !on {
+                    let mut s = this.state.borrow_mut();
+                    (s.over_scrollbar, s.hovered) = (false, None);
+                    cx.notify();
                 }
             }))
             .on_mouse_up_out(
@@ -408,12 +493,13 @@ impl Render for PacketTable {
                     cx.notify();
                 }),
             )
-            .child(TableElement { state })
+            .child(TableElement { state, focused })
     }
 }
 
 struct TableElement {
     state: Rc<RefCell<TableState>>,
+    focused: bool,
 }
 
 impl Element for TableElement {
@@ -448,54 +534,16 @@ impl Element for TableElement {
         bounds: Bounds<Pixels>,
         _: &mut (),
         window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) {
         let mut s = self.state.borrow_mut();
         s.bounds = Some(bounds);
         s.scale = sanitize_scale_factor(window.scale_factor());
         let max = s.max_scroll();
-        // Live follow: glide to the new tail with the move curve.
-        if s.live && s.follow_tail && s.scroll_y < max - 0.5 {
-            match &mut s.anim {
-                Some(a) => a.to = max,
-                None => {
-                    let (dur, ease) = motion::curve(Motion::Move, cx);
-                    if dur.is_zero() {
-                        s.scroll_y = max;
-                    } else {
-                        let from = s.scroll_y;
-                        s.anim = Some(ScrollAnim {
-                            from,
-                            to: max,
-                            start: Instant::now(),
-                            dur,
-                            ease,
-                        });
-                    }
-                }
-            }
-        }
-        if let Some(a) = &s.anim {
-            let t = (a.start.elapsed().as_secs_f32() / a.dur.as_secs_f32()).min(1.0);
-            let y = a.from + (a.to - a.from) * (a.ease)(t) as f64;
-            let done = t >= 1.0;
-            s.scroll_y = y;
-            if done {
-                s.anim = None;
-            } else {
-                window.request_animation_frame();
-            }
+        if s.live && s.follow_tail {
+            s.scroll_y = max;
         }
         s.scroll_y = s.scroll_y.clamp(0.0, max);
-        if s.flash
-            .as_ref()
-            .is_some_and(|(_, at, d)| at.elapsed() >= *d)
-        {
-            s.flash = None;
-        }
-        if s.flash.is_some() {
-            window.request_animation_frame();
-        }
         if s.row_count() > 0 && s.capture.as_ref().is_some_and(|c| !c.is_indexing()) {
             let page = s.body_h() * 1.37;
             let max = s.max_scroll();
@@ -507,8 +555,14 @@ impl Element for TableElement {
                 window.request_animation_frame();
             }
         }
-        let mono = font(MONO_FONT);
-        s.atlas.ensure_built(&mono, px(12.0), window);
+        let size = settings::get().data_px;
+        if s.widths_px != size {
+            // Zoomed: columns keep their size in characters.
+            let k = size / s.widths_px;
+            s.widths.iter_mut().for_each(|w| *w *= k);
+            s.widths_px = size;
+        }
+        s.atlas.ensure_built(&theme::data_font(), px(size), window);
     }
 
     fn paint(
@@ -521,25 +575,38 @@ impl Element for TableElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let p = PALETTE();
+        let p = palette();
+        let set = settings::get();
         let t0 = Instant::now();
         let mut guard = self.state.borrow_mut();
         let s = &mut *guard;
-        let mono = font(MONO_FONT);
-        let ui = Font {
-            weight: FontWeight::MEDIUM,
-            ..font(UI_FONT)
-        };
+        let data = theme::data_font();
+        let data_px = px(set.data_px);
+        let ui = theme::ui_medium();
         let phys = px(1.0 / s.scale);
         let header_h = px(HEADER_H);
-        let total_w = f32::from(bounds.size.width);
-        let content_w = (total_w - SCROLLBAR_W).max(0.0);
+        let content_w = (f32::from(bounds.size.width) - SCROLLBAR_W).max(0.0);
+        let advance = f32::from(s.atlas.advance_px()).max(1.0);
 
-        window.paint_quad(fill(bounds, p.bg));
+        window.paint_quad(fill(bounds, p.surface));
+
+        let count = s.row_count();
+        // The highest packet number always fits.
+        let total = s.capture.as_ref().map_or(0, |c| c.frame_count());
+        let digits = total.max(1).ilog10() as usize + 1;
+        s.widths[0] = s.widths[0].max(fit_width(0, digits, advance));
+        let mut x = 0.0;
+        // Each column's left edge and width.
+        let cells: [(f32, f32); 7] = std::array::from_fn(|i| {
+            let w = s.widths.get(i).copied().unwrap_or((content_w - x).max(0.0));
+            let at = x;
+            x += w;
+            (at, w)
+        });
 
         // Header
         let header = Bounds::new(bounds.origin, size(bounds.size.width, header_h));
-        window.paint_quad(fill(header, p.bg_dark));
+        window.paint_quad(fill(header, p.raised));
         window.paint_quad(fill(
             Bounds::new(
                 point(bounds.origin.x, bounds.origin.y + header_h - phys),
@@ -547,18 +614,10 @@ impl Element for TableElement {
             ),
             p.border,
         ));
-        let col_w = |i: usize| -> f32 {
-            let end = if i + 1 < COLS.len() {
-                COLS[i + 1].1 - 10.0
-            } else {
-                content_w
-            };
-            (end - COLS[i].1).max(0.0)
-        };
-        for (i, (title, x)) in COLS.iter().enumerate() {
+        for ((title, right, _), (x, w)) in COLS.iter().zip(cells) {
             let cell = Bounds::new(
-                point(bounds.origin.x + px(*x), bounds.origin.y),
-                size(px(col_w(i)), header_h),
+                point(bounds.origin.x + px(x + CELL_PAD), bounds.origin.y),
+                size(px((w - 2.0 * CELL_PAD).max(0.0)), header_h),
             )
             .intersect(&header);
             if cell.size.width <= px(0.0) {
@@ -569,12 +628,17 @@ impl Element for TableElement {
                     TextStyleId::HeaderText,
                     title,
                     &ui,
-                    px(12.0),
-                    p.muted,
+                    LABEL,
+                    p.secondary,
                     window,
                 );
+                let dx = if *right {
+                    (cell.size.width - line.width).max(px(0.0))
+                } else {
+                    px(0.0)
+                };
                 let _ = line.paint(
-                    point(cell.origin.x, cell.origin.y + px(5.0)),
+                    point(cell.origin.x + dx, cell.origin.y + px(4.0)),
                     px(16.0),
                     TextAlign::Left,
                     None,
@@ -582,15 +646,12 @@ impl Element for TableElement {
                     cx,
                 );
             });
-            if i > 0 {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(bounds.origin.x + px(x - 6.0), bounds.origin.y + px(7.0)),
-                        size(phys, header_h - px(14.0)),
-                    ),
-                    p.border,
-                ));
-            }
+        }
+        if self.focused {
+            window.paint_quad(fill(
+                Bounds::new(bounds.origin, size(bounds.size.width, px(1.0))),
+                p.focus,
+            ));
         }
 
         let body = Bounds::new(
@@ -601,7 +662,6 @@ impl Element for TableElement {
             ),
         );
         let body_content = Bounds::new(body.origin, size(px(content_w), body.size.height));
-        let count = s.row_count();
         let Some(capture) = s.capture.clone() else {
             return;
         };
@@ -609,7 +669,7 @@ impl Element for TableElement {
             return;
         }
 
-        let a = map_scroll_y_dpi(s.scroll_y, DEFAULT_ROW_HEIGHT_PX, s.scale, count, CHUNK);
+        let a = map_scroll_y_dpi(s.scroll_y, s.logical_row_h(), s.scale, count, CHUNK);
         let row_h = a.effective_row_height_px;
         let line_h = px(row_h);
         let visible = ((f32::from(body.size.height) / row_h).ceil() as u64 + 2)
@@ -633,13 +693,11 @@ impl Element for TableElement {
             }
         }
         let selected = s.selected;
-        let flash = s.flash.as_ref().map(|(f, at, d)| {
-            (
-                *f,
-                1.0 - (at.elapsed().as_secs_f32() / d.as_secs_f32()).min(1.0),
-            )
-        });
+        let hovered = s.hovered.filter(|_| !s.dragging_scrollbar);
         let has_iface_names = capture.interface(0).is_some();
+        // Longest text on screen per column, and whether every row had its columns.
+        let mut longest = [0usize; 6];
+        let mut complete = true;
         let mut scratch = std::mem::take(&mut s.s);
         let [s_no, s_time, s_len, s_info] = &mut scratch;
 
@@ -656,40 +714,24 @@ impl Element for TableElement {
                         continue;
                     };
                     let is_sel = selected == Some(frame);
-                    let entry = capture.entry(frame);
-                    if is_sel {
-                        window.paint_quad(fill(rb, p.selection));
-                        window.paint_quad(fill(
-                            Bounds::new(rb.origin, size(px(2.0), line_h)),
-                            p.accent,
-                        ));
-                    }
-                    if let Some((ff, k)) = flash
-                        && ff == frame
-                    {
-                        window.paint_quad(fill(rb, p.accent.opacity(0.35 * k)));
-                    }
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(body.origin.x, y + line_h - phys),
-                            size(px(content_w), phys),
-                        ),
-                        p.row_border,
-                    ));
-                    let Some(e) = entry else {
+                    let line = |x: f32, w: f32| {
+                        Bounds::new(point(body.origin.x + px(x), y), size(px(w), line_h))
+                    };
+                    let Some(e) = capture.entry(frame) else {
                         // Block still loading: quiet skeleton bars, no text.
-                        for (ci, (_, x)) in COLS.iter().enumerate().take(6) {
-                            let w = [40.0, 72.0, 96.0, 96.0, 56.0, 32.0][ci];
-                            window.paint_quad(
-                                fill(
-                                    Bounds::new(
-                                        point(body.origin.x + px(*x), y + px(row_h / 2.0 - 4.0)),
-                                        size(px(w), px(8.0)),
+                        complete = false;
+                        for (ci, w) in [32.0, 64.0, 96.0, 96.0, 48.0, 24.0].into_iter().enumerate()
+                        {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(
+                                        body.origin.x + px(cells[ci].0 + CELL_PAD),
+                                        y + px(row_h / 2.0 - 3.0),
                                     ),
-                                    p.surface,
-                                )
-                                .corner_radii(px(4.0)),
-                            );
+                                    size(px(w), px(6.0)),
+                                ),
+                                p.raised,
+                            ));
                         }
                         continue;
                     };
@@ -709,11 +751,11 @@ impl Element for TableElement {
                         s_info.push_str("[Packet size limited during capture]");
                     }
                     let cols = dissect.as_ref().and_then(|d| d.block(frame));
-                    let mut row = cols
+                    let mut row_cols = cols
                         .as_ref()
                         .and_then(|b| b.row((frame % BLOCK_ROWS) as usize));
                     let last = dissect.as_ref().and_then(|d| d.final_row(frame));
-                    if let Some(r) = &mut row
+                    if let Some(r) = &mut row_cols
                         && let Some(f) = last.as_ref().and_then(|l| l.row())
                     {
                         (r.src, r.dst, r.protocol, r.info) = (&f.src, &f.dst, &f.protocol, &f.info);
@@ -729,84 +771,173 @@ impl Element for TableElement {
                     } else {
                         ""
                     };
-                    // Wireshark's colouring rules are pastel backgrounds for a light theme:
-                    // here they tint the row, and only a bright rule foreground (the
-                    // "bad packet" rules) recolours the text.
-                    let base_fg = if is_sel { p.fg } else { p.fg.opacity(0.92) };
-                    let mut text_fg = base_fg;
-                    if let Some(r) = &row {
-                        if r.quarantined {
-                            text_fg = p.red;
-                        } else if let Some(bg) = r.bg
-                            && !is_sel
-                        {
-                            let bg = rgb16(bg);
-                            let a = if bg.l < 0.25 { 0.45 } else { 0.13 };
+                    let colors = row_cols
+                        .as_ref()
+                        .and_then(|r| row_colors(r.fg?, r.bg?, r.protocol));
+
+                    // Fill: the selection's, or else the colouring rule's tint.
+                    if is_sel {
+                        window.paint_quad(fill(
+                            rb,
+                            if self.focused {
+                                p.selected
+                            } else {
+                                p.selected_unfocused
+                            },
+                        ));
+                        let bar = if self.focused { 2.0 } else { 0.0 };
+                        if let Some(c) = &colors {
+                            window.paint_quad(fill(line(bar, 3.0), c.stripe));
+                        }
+                        if self.focused {
+                            window.paint_quad(fill(line(0.0, bar), p.accent));
+                        }
+                    } else {
+                        if let Some(c) = &colors {
+                            window.paint_quad(fill(rb, c.bg));
+                        }
+                        if hovered == Some(row) {
+                            // Over a tint this lightens it, so the rule still shows.
                             window.paint_quad(fill(
-                                Bounds::new(rb.origin, size(px(content_w), line_h - phys)),
-                                bg.opacity(a),
+                                rb,
+                                if colors.is_some() {
+                                    p.text.opacity(0.07)
+                                } else {
+                                    p.hover
+                                },
                             ));
                         }
-                        if let Some(fg) = r.fg {
-                            let fg = rgb16(fg);
-                            if fg.l > 0.35 && fg.s > 0.3 {
-                                text_fg = fg;
-                            }
+                    }
+                    // Not analyzed yet: a dotted left edge until it is.
+                    if dissect.is_some() && row_cols.is_none() && !is_sel {
+                        let mut dy = 0.0;
+                        while dy < row_h {
+                            window.paint_quad(fill(
+                                Bounds::new(
+                                    point(body.origin.x, y + px(dy)),
+                                    size(px(1.0), px(2.0_f32.min(row_h - dy))),
+                                ),
+                                p.accent,
+                            ));
+                            dy += 4.0;
                         }
                     }
-                    let fg = text_fg;
-                    let (src, dst, proto, proto_color) = match &row {
-                        Some(r) => (r.src, r.dst, r.protocol, p.cyan),
-                        None => ("", "", link_proto, p.subtle),
+
+                    let quarantined = row_cols.as_ref().is_some_and(|r| r.quarantined);
+                    let fg = if is_sel {
+                        p.text
+                    } else if quarantined {
+                        p.danger
+                    } else {
+                        colors.and_then(|c| c.fg).unwrap_or(p.text)
                     };
-                    if let Some(r) = &row {
+                    let no_fg = if is_sel || colors.is_some_and(|c| c.fg.is_some()) {
+                        fg
+                    } else {
+                        p.secondary
+                    };
+                    let (src, dst, proto) = match &row_cols {
+                        Some(r) => (r.src, r.dst, r.protocol),
+                        None => {
+                            complete &= dissect.is_none();
+                            ("", "", link_proto)
+                        }
+                    };
+                    if let Some(r) = &row_cols {
                         s_info.clear();
                         s_info.push_str(r.info);
                     }
-                    let info_color = if row.is_some() { fg } else { p.yellow };
-                    let cells: [(&str, Hsla); 7] = [
-                        (s_no, p.muted),
+                    let early = if row_cols.is_some() { fg } else { p.secondary };
+                    let texts: [(&str, Hsla); 7] = [
+                        (s_no, no_fg),
                         (s_time, fg),
                         (src, fg),
                         (dst, fg),
-                        (proto, if fg != base_fg { fg } else { proto_color }),
+                        (proto, early),
                         (s_len, fg),
-                        (s_info, info_color),
+                        (s_info, early),
                     ];
-                    for (ci, (txt, color)) in cells.iter().enumerate() {
+                    let style = if is_sel {
+                        TextStyleId::RowSelectedText
+                    } else {
+                        TextStyleId::RowDarkText
+                    };
+                    for (ci, (txt, color)) in texts.iter().enumerate() {
                         if txt.is_empty() {
                             continue;
                         }
-                        let x = body.origin.x + px(COLS[ci].1);
-                        let clip = Bounds::new(point(x, y), size(px(col_w(ci)), line_h))
-                            .intersect(&body_content);
+                        let (x, w) = cells[ci];
+                        let inner = w - 2.0 * CELL_PAD;
+                        let room = (inner / advance + 0.01).floor().max(0.0) as usize;
+                        let chars = if txt.is_ascii() {
+                            txt.len()
+                        } else {
+                            // Only whether it fits matters past the end of the cell.
+                            txt.chars().take(room.max(MAX_FIT) + 1).count()
+                        };
+                        if let Some(l) = longest.get_mut(ci) {
+                            *l = (*l).max(chars);
+                        }
+                        if room == 0 {
+                            continue;
+                        }
+                        let (shown, cut) = if chars > room {
+                            let end = txt
+                                .char_indices()
+                                .nth(room - 1)
+                                .map_or(txt.len(), |(i, _)| i);
+                            (&txt[..end], true)
+                        } else {
+                            (*txt, false)
+                        };
+                        let left = body.origin.x + px(x + CELL_PAD);
+                        let at = if COLS[ci].1 && !cut {
+                            left + px(inner - chars as f32 * advance)
+                        } else {
+                            left
+                        };
+                        let clip =
+                            Bounds::new(point(left, y), size(px(inner + CELL_PAD * 0.5), line_h))
+                                .intersect(&body_content);
                         if clip.size.width <= px(0.0) {
                             continue;
                         }
-                        let style = if is_sel {
-                            TextStyleId::RowSelectedText
-                        } else {
-                            TextStyleId::RowDarkText
-                        };
                         window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                            s.atlas.paint_ascii_or_cached(
-                                &mut s.text_cache,
-                                style,
-                                txt,
-                                point(x, y),
-                                line_h,
-                                &mono,
-                                px(12.0),
-                                *color,
-                                window,
-                                cx,
-                            );
+                            let mut paint = |t: &str, x: Pixels, window: &mut Window| {
+                                s.atlas.paint_ascii_or_cached(
+                                    &mut s.text_cache,
+                                    style,
+                                    t,
+                                    point(x, y),
+                                    line_h,
+                                    &data,
+                                    data_px,
+                                    *color,
+                                    window,
+                                    cx,
+                                );
+                            };
+                            paint(shown, at, window);
+                            if cut {
+                                paint("…", at + px((room - 1) as f32 * advance), window);
+                            }
                         });
                     }
                 }
             },
         );
 
+        if s.fit != Fit::No && complete {
+            for (i, chars) in longest.into_iter().enumerate() {
+                let want = fit_width(i, chars.max(COLS[i].0.len()), advance);
+                s.widths[i] = match s.fit {
+                    Fit::Exact => want,
+                    _ => s.widths[i].max(want),
+                };
+            }
+            s.fit = Fit::No;
+            window.request_animation_frame();
+        }
         s.s = scratch;
         if let Some(b) = &mut s.bench
             && s.capture.as_ref().is_some_and(|c| !c.is_indexing())
@@ -840,28 +971,105 @@ impl Element for TableElement {
             }
         }
 
-        // Scrollbar
+        // Scrollbar, with marks where the errors are.
         let track_x = body.origin.x + body.size.width - px(SCROLLBAR_W);
         let body_h = f64::from(body.size.height);
+        if let Some(o) = dissect.as_ref().and_then(|d| d.overview()) {
+            let same_rows = |a: &Option<Arc<Vec<u64>>>, b: &Option<Arc<Vec<u64>>>| match (a, b) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            };
+            let fresh = s.marks.as_ref().is_some_and(|m| {
+                Arc::ptr_eq(&m.overview, &o) && same_rows(&m.rows, &s.rows) && m.count == count
+            });
+            if !fresh {
+                s.marks = Some(Marks {
+                    steps: mark_steps(&o.errors, s.rows.as_deref().map(|r| r.as_slice()), count),
+                    overview: o,
+                    rows: s.rows.clone(),
+                    count,
+                });
+            }
+            let mut last = -1;
+            for i in s
+                .marks
+                .iter()
+                .flat_map(|m| m.steps.iter().enumerate().filter(|(_, on)| **on))
+                .map(|(i, _)| i)
+            {
+                let y = ((body_h - 2.0) * i as f64 / MARK_STEPS as f64) as i32;
+                if y != last {
+                    last = y;
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(track_x + px(2.0), body.origin.y + px(y as f32)),
+                            size(px(6.0), px(2.0)),
+                        ),
+                        p.danger,
+                    ));
+                }
+            }
+        }
         let th = thumb_h(body_h, count, row_h as f64);
-        let max = max_scroll_y_dpi(count, body_h, DEFAULT_ROW_HEIGHT_PX, s.scale).max(1.0);
+        let max = max_scroll_y_dpi(count, body_h, s.logical_row_h(), s.scale).max(1.0);
         let ratio = (s.scroll_y / max).clamp(0.0, 1.0);
         let ty = (body_h - th) * ratio;
         if th < body_h {
             window.paint_quad(
                 fill(
                     Bounds::new(
-                        point(track_x + px(3.0), body.origin.y + px(ty as f32)),
-                        size(px(5.0), px(th as f32)),
+                        point(track_x + px(2.0), body.origin.y + px(ty as f32)),
+                        size(px(6.0), px(th as f32)),
                     ),
-                    if s.dragging_scrollbar {
-                        p.accent
+                    if s.dragging_scrollbar || s.over_scrollbar {
+                        p.secondary
                     } else {
-                        p.subtle.opacity(0.6)
+                        p.border_strong
                     },
                 )
                 .corner_radii(px(3.0)),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MARK_STEPS, MIN_THUMB, fit_width, mark_steps, thumb_h};
+
+    #[test]
+    fn columns_fit_their_text() {
+        assert_eq!(fit_width(1, 10, 7.5), 91.0);
+        // An IPv6 address fits; a runaway name doesn't take over the list.
+        assert_eq!(fit_width(2, 39, 7.5), 293.0 + 16.0);
+        assert_eq!(fit_width(2, 500, 7.5), 300.0 + 16.0);
+    }
+
+    #[test]
+    fn marks_land_where_the_rows_are() {
+        let on = |v: Vec<bool>| -> Vec<usize> {
+            v.iter()
+                .enumerate()
+                .filter(|(_, b)| **b)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let n = MARK_STEPS as u64;
+        assert_eq!(on(mark_steps(&[0, n], None, 2 * n)), [0, MARK_STEPS / 2]);
+        // Filtered: frame 7 is row 1 of 2, whichever list is shorter.
+        assert_eq!(on(mark_steps(&[7], Some(&[3, 7]), 2)), [MARK_STEPS / 2]);
+        assert_eq!(
+            on(mark_steps(&[1, 2, 7, 9], Some(&[3, 7]), 2)),
+            [MARK_STEPS / 2]
+        );
+        assert!(on(mark_steps(&[1], None, 0)).is_empty());
+    }
+
+    #[test]
+    fn the_thumb_stays_grabbable() {
+        assert_eq!(thumb_h(500.0, 60_000_000, 20.0), MIN_THUMB);
+        assert_eq!(thumb_h(500.0, 1, 20.0), 500.0);
+        assert_eq!(thumb_h(10.0, 60_000_000, 20.0), 10.0);
     }
 }

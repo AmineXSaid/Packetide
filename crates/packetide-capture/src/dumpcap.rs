@@ -531,6 +531,82 @@ pub fn run_dumpcap_list_interfaces(
     Ok(parse_dumpcap_interfaces_machine(&stdout))
 }
 
+/// `dumpcap -S`: packets received so far on every interface, about once a second. Dropping
+/// this stops it.
+pub struct DumpcapStats {
+    child: std::process::Child,
+    /// Ends dumpcap with this process, even if it crashes. On Unix the closed pipe does.
+    #[cfg(windows)]
+    _job: Option<platform::HandleGuard>,
+}
+
+impl DumpcapStats {
+    /// `on_line` gets each (interface name, packets received) from a reader thread, and
+    /// returns false to stop reading.
+    pub fn spawn(
+        dumpcap_path: &Path,
+        mut on_line: impl FnMut(&str, u64) -> bool + Send + 'static,
+    ) -> io::Result<Self> {
+        use std::io::BufRead as _;
+        use std::process::{Command, Stdio};
+        let dir = dumpcap_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut cmd = Command::new(dumpcap_path);
+        // Machine readable: only then is every line sent as it is printed.
+        cmd.args(["-S", "-M"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let path = std::env::var("PATH").ok();
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW_FLAG: u32 = 0x0800_0000;
+            cmd.env("PATH", sanitize_windows_path(path.as_deref(), dir, None));
+            cmd.creation_flags(CREATE_NO_WINDOW_FLAG);
+        }
+        #[cfg(unix)]
+        cmd.env("PATH", sanitize_unix_path(path.as_deref(), dir));
+        let mut child = cmd.spawn()?;
+        let out = child.stdout.take().expect("stdout is piped");
+        let me = Self {
+            #[cfg(windows)]
+            _job: platform::kill_with_parent(&child),
+            child,
+        };
+        std::thread::Builder::new()
+            .name("dumpcap-stats".into())
+            .spawn(move || {
+                for line in io::BufReader::new(out).lines() {
+                    let Ok(line) = line else { break };
+                    if let Some((name, received)) = parse_stats_line(&line)
+                        && !on_line(name, received)
+                    {
+                        break;
+                    }
+                }
+            })?;
+        Ok(me)
+    }
+}
+
+impl Drop for DumpcapStats {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// `eth0\t59\t0`: name, received, dropped.
+fn parse_stats_line(line: &str) -> Option<(&str, u64)> {
+    let mut it = line.trim_end().split('\t');
+    let (name, received) = (it.next()?, it.next()?.parse().ok()?);
+    it.next()?.parse::<u64>().ok()?;
+    Some((name, received))
+}
+
 #[derive(Debug, Clone)]
 pub struct DumpcapSpawnConfig {
     pub executable: PathBuf,
@@ -1145,7 +1221,28 @@ mod platform {
 
     static SIGNAL_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    struct HandleGuard(HANDLE);
+    pub(super) struct HandleGuard(HANDLE);
+
+    /// A job that ends `child` when it is closed. None if Windows refuses.
+    pub(super) fn kill_with_parent(child: &std::process::Child) -> Option<HandleGuard> {
+        use std::os::windows::io::AsRawHandle;
+        let job = HandleGuard(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) });
+        if job.0.is_null() {
+            return None;
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = unsafe {
+            SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
+                && AssignProcessToJobObject(job.0, child.as_raw_handle() as HANDLE) != 0
+        };
+        ok.then_some(job)
+    }
 
     impl HandleGuard {
         fn into_raw(mut self) -> HANDLE {
@@ -1639,6 +1736,18 @@ pub use platform::DumpcapController;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stats_lines_parse() {
+        assert_eq!(parse_stats_line("eth0\t59\t0"), Some(("eth0", 59)));
+        assert_eq!(
+            parse_stats_line("\\Device\\NPF_{0A1B}\t4294967295\t4294967295\r"),
+            Some(("\\Device\\NPF_{0A1B}", 4_294_967_295))
+        );
+        assert_eq!(parse_stats_line("Interface  Received  Dropped"), None);
+        assert_eq!(parse_stats_line(""), None);
+    }
+
     use std::io::Cursor;
 
     #[test]

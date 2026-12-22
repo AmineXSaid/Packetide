@@ -47,6 +47,23 @@ impl Final {
     }
 }
 
+/// What the packet list's scrollbar and the status bar say about the whole file.
+#[derive(Debug, Default, PartialEq)]
+pub struct Overview {
+    /// Frames with errors: an expert error, a broken-packet colouring rule, or skipped after a
+    /// crash. Increasing.
+    pub errors: Vec<u64>,
+    /// Worst expert severity (0 none, 2 chat, 4 note, 6 warning, 8 error).
+    pub worst: u8,
+}
+
+#[derive(Default)]
+struct OverviewSlot {
+    epoch: u64,
+    started: bool,
+    done: Option<Arc<Overview>>,
+}
+
 #[derive(Default)]
 struct ColTable {
     blocks: HashMap<u64, Arc<ColBlock>>,
@@ -63,6 +80,8 @@ pub struct Dissection {
     tx: mpsc::Sender<u64>,
     finals: Mutex<FinalTable>,
     final_tx: mpsc::Sender<u64>,
+    overview: Mutex<OverviewSlot>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 /// Where the worker is, or why there isn't one.
@@ -98,6 +117,8 @@ impl Dissection {
             tx,
             finals: Mutex::default(),
             final_tx,
+            overview: Mutex::default(),
+            wake: Arc::clone(&wake),
         });
         let weak = Arc::downgrade(&me);
         let final_wake = Arc::clone(&wake);
@@ -228,6 +249,75 @@ impl Dissection {
     }
 }
 
+impl Dissection {
+    /// The whole file at a glance, once Pass 1 is done; the first call reads the column blocks
+    /// in the background.
+    pub fn overview(self: &Arc<Self>) -> Option<Arc<Overview>> {
+        if self.engine.state() != Pass1State::Done {
+            return None;
+        }
+        let epoch = self.engine.epoch();
+        let mut o = self.overview.lock().unwrap();
+        if o.epoch != epoch {
+            *o = OverviewSlot {
+                epoch,
+                ..Default::default()
+            };
+        }
+        if !o.started {
+            o.started = true;
+            let weak = Arc::downgrade(self);
+            // Without the thread the marks are only missing, so a failure is fine.
+            let _ = std::thread::Builder::new()
+                .name("overview".into())
+                .spawn(move || overview_scan(weak, epoch));
+        }
+        o.done.clone()
+    }
+}
+
+fn overview_scan(weak: Weak<Dissection>, epoch: u64) {
+    let mut out = Overview::default();
+    for block in 0.. {
+        // Upgraded per block: closing the capture ends the scan.
+        let Some(d) = weak.upgrade() else { return };
+        if d.engine.epoch() != epoch {
+            return;
+        }
+        match d.engine.block(block) {
+            Ok(Some(b)) => out.add(block as u64 * BLOCK_ROWS, &b),
+            Ok(None) => {
+                d.overview.lock().unwrap().finish(epoch, out);
+                (d.wake)();
+                return;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+impl OverviewSlot {
+    fn finish(&mut self, epoch: u64, o: Overview) {
+        if self.epoch == epoch {
+            self.done = Some(Arc::new(o));
+        }
+    }
+}
+
+impl Overview {
+    fn add(&mut self, first: u64, b: &ColBlock) {
+        for i in 0..b.len() {
+            let Some(r) = b.row(i) else { break };
+            self.worst = self.worst.max(r.severity);
+            let broken =
+                matches!((r.fg, r.bg), (Some(f), Some(b)) if crate::theme::is_error_rule(f, b));
+            if r.quarantined || r.severity >= 8 || broken {
+                self.errors.push(first + i as u64);
+            }
+        }
+    }
+}
+
 /// Fetches the chunks [`Dissection::final_row`] asked for, newest first.
 fn final_loop(weak: Weak<Dissection>, rx: mpsc::Receiver<u64>, wake: Arc<dyn Fn() + Send + Sync>) {
     let mut queue: Vec<u64> = Vec::new();
@@ -279,8 +369,33 @@ fn final_loop(weak: Weak<Dissection>, rx: mpsc::Receiver<u64>, wake: Arc<dyn Fn(
     }
 }
 
-/// Wireshark colours are 16-bit per channel.
-pub fn rgb16(c: [u16; 3]) -> gpui_kit::Hsla {
-    let to8 = |v: u16| (v >> 8) as u32;
-    gpui_kit::rgb((to8(c[0]) << 16) | (to8(c[1]) << 8) | to8(c[2])).into()
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use packetide_core::cols::{ColRow, block_from_rows};
+
+    #[test]
+    fn the_overview_lists_broken_packets_and_the_worst_severity() {
+        let row = |severity, quarantined, fg, bg| ColRow {
+            severity,
+            quarantined,
+            fg,
+            bg,
+            ..Default::default()
+        };
+        let bad = (
+            Some([0xf7f7, 0x8787, 0x8787]),
+            Some([0x1212, 0x2727, 0x2e2e]),
+        );
+        let b = block_from_rows(&[
+            row(2, false, None, None),
+            row(6, false, bad.0, bad.1),
+            row(4, true, None, None),
+            row(8, false, None, None),
+        ]);
+        let mut o = Overview::default();
+        o.add(4096, &b);
+        assert_eq!(o.errors, [4097, 4098, 4099]);
+        assert_eq!(o.worst, 8);
+    }
 }

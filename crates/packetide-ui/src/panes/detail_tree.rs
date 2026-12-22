@@ -1,17 +1,15 @@
 //! Packet details: the dissection tree, fetched one level at a time from the engine as
 //! nodes are expanded. Without a worker it falls back to frame-level fields.
 //!
-//! Subtrees stay open across packets by field name, as in Wireshark. Motion: chevrons rotate
-//! in 120 ms and children open by height in 180 ms. Expand all / collapse all are instant, as
-//! are selection changes.
+//! Subtrees stay open across packets by field name, as in Wireshark. Rows are virtualised.
+//! Motion: a toggled chevron turns and its rows fade in over 80 ms; everything else is instant.
 
 use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName;
-use gpui_kit::component::Icon;
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use packetide_core::pcapng::{FrameIndexEntry, InterfaceRecord};
@@ -19,9 +17,10 @@ use packetide_core::pcapng::{FrameIndexEntry, InterfaceRecord};
 use crate::dissect::Dissection;
 use crate::model::{block_kind_name, link_type_name};
 use crate::motion::{self, Motion};
-use crate::theme::{MONO_FONT, PALETTE};
-
-pub const ROW_H: f32 = 22.0;
+use crate::panes::focus_line;
+use crate::panes::hex_view::Span;
+use crate::theme::{self, BODY, LABEL, palette};
+use crate::{assets, settings};
 
 pub struct Selected {
     pub frame: u64,
@@ -162,12 +161,31 @@ struct Item {
     has_children: bool,
     severity: u8,
     /// (data source, start, len) of the bytes this field covers.
-    bytes: Option<(usize, usize, usize)>,
+    bytes: Option<Span>,
 }
 
 pub enum DetailEvent {
-    /// Bytes to highlight in the bytes pane: (data source, start, len).
-    Highlight(Option<(usize, usize, usize)>),
+    /// The bytes of the selected field and of the one under the pointer changed.
+    Marks {
+        picked: Option<Span>,
+        hovered: Option<Span>,
+    },
+}
+
+/// A row on screen: `kids[parent][at]`.
+#[derive(Clone, Copy)]
+struct Row {
+    parent: u32,
+    at: usize,
+    depth: u16,
+    /// Below the node opened last.
+    fresh: bool,
+}
+
+/// Splits `Name: value` for display. Only leaves read that way: a subtree's label is a summary.
+fn split_label(label: &str) -> Option<(&str, &str)> {
+    let i = label.find(": ")?;
+    Some((&label[..i + 1], &label[i + 1..]))
 }
 
 impl EventEmitter<DetailEvent> for DetailTree {}
@@ -177,6 +195,8 @@ const TREE_TIMEOUT: Duration = Duration::from_secs(60);
 const GRACE: Duration = Duration::from_millis(150);
 
 pub struct DetailTree {
+    pub focus: FocusHandle,
+    scroll: UniformListScrollHandle,
     selected: Option<Selected>,
     dissect: Option<Arc<Dissection>>,
     /// Children by parent id (0 = roots).
@@ -192,7 +212,7 @@ pub struct DetailTree {
     picked: Option<u32>,
     hovered: Option<u32>,
     /// Node toggled last, and whether it opened: drives its one animation.
-    toggled: Option<(u32, bool, u64)>,
+    toggled: Option<(u32, bool, u64, Instant)>,
     gen_: u64,
     /// Bumped per selection; replies for an older one are dropped.
     sel_gen: u64,
@@ -200,8 +220,10 @@ pub struct DetailTree {
 }
 
 impl DetailTree {
-    pub fn new() -> Self {
+    pub fn new(cx: &mut Context<Self>) -> Self {
         Self {
+            focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
             selected: None,
             dissect: None,
             kids: HashMap::new(),
@@ -265,8 +287,23 @@ impl DetailTree {
                 self.reopen(0);
             }
         }
-        cx.emit(DetailEvent::Highlight(None));
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.emit_marks(cx);
         cx.notify();
+    }
+
+    fn emit_marks(&self, cx: &mut Context<Self>) {
+        let bytes = |id: Option<u32>| id.and_then(|i| self.find(i)).and_then(|i| i.bytes);
+        cx.emit(DetailEvent::Marks {
+            picked: bytes(self.picked),
+            hovered: bytes(self.hovered),
+        });
+    }
+
+    /// The selected field: (label, filter name, bytes covered).
+    pub fn picked_field(&self) -> Option<(&str, &str, usize)> {
+        let i = self.find(self.picked?)?;
+        Some((&i.label, &i.abbrev, i.bytes.map_or(0, |b| b.2)))
     }
 
     /// Opens remembered subtrees among `parent`'s (loaded) children.
@@ -377,13 +414,13 @@ impl DetailTree {
             self.remember.remove(&item.abbrev);
         }
         self.gen_ += 1;
-        self.toggled = Some((id, open, self.gen_));
+        self.toggled = Some((id, open, self.gen_, Instant::now()));
         cx.notify();
     }
 
     fn pick(&mut self, item: &Item, cx: &mut Context<Self>) {
         self.picked = Some(item.id);
-        cx.emit(DetailEvent::Highlight(item.bytes));
+        self.emit_marks(cx);
         cx.notify();
     }
 
@@ -403,40 +440,122 @@ impl DetailTree {
     fn hover(&mut self, item: &Item, on: bool, cx: &mut Context<Self>) {
         if on {
             self.hovered = Some(item.id);
-            cx.emit(DetailEvent::Highlight(item.bytes));
         } else if self.hovered == Some(item.id) {
             self.hovered = None;
-            // Back to the selected field's bytes, if any.
-            let picked = self.picked.and_then(|p| self.find(p)).and_then(|i| i.bytes);
-            cx.emit(DetailEvent::Highlight(picked));
+        } else {
+            return;
         }
+        self.emit_marks(cx);
     }
 
     fn find(&self, id: u32) -> Option<&Item> {
         self.kids.values().flatten().find(|i| i.id == id)
     }
 
-    fn render_item(
+    /// Every row on screen or scrolled out of it, top to bottom.
+    fn rows(&self) -> Vec<Row> {
+        fn walk(t: &DetailTree, parent: u32, depth: u16, fresh: bool, out: &mut Vec<Row>) {
+            let Some(kids) = t.kids.get(&parent) else {
+                return;
+            };
+            for (at, k) in kids.iter().enumerate() {
+                out.push(Row {
+                    parent,
+                    at,
+                    depth,
+                    fresh,
+                });
+                if k.has_children && t.open.contains(&k.id) {
+                    let opened = t.toggled.is_some_and(|(id, open, ..)| open && id == k.id);
+                    walk(t, k.id, depth + 1, fresh || opened, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, 0, 0, false, &mut out);
+        out
+    }
+
+    fn item(&self, r: Row) -> Option<&Item> {
+        self.kids.get(&r.parent)?.get(r.at)
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        if ev.keystroke.modifiers.modified() {
+            return;
+        }
+        let rows = self.rows();
+        let Some(last) = rows.len().checked_sub(1) else {
+            return;
+        };
+        let cur = self.picked.and_then(|p| {
+            rows.iter()
+                .position(|r| self.item(*r).is_some_and(|i| i.id == p))
+        });
+        let view = f32::from(self.scroll.0.borrow().base_handle.bounds().size.height);
+        let page = ((view / settings::get().row_h()) as usize)
+            .saturating_sub(1)
+            .max(1);
+        let item = cur.and_then(|c| self.item(rows[c])).cloned();
+        let target = match ev.keystroke.key.as_str() {
+            "down" => cur.map_or(0, |c| (c + 1).min(last)),
+            "up" => cur.map_or(0, |c| c.saturating_sub(1)),
+            "pagedown" => cur.map_or(0, |c| (c + page).min(last)),
+            "pageup" => cur.map_or(0, |c| c.saturating_sub(page)),
+            "home" => 0,
+            "end" => last,
+            key @ ("right" | "left" | "enter" | "space") => {
+                let (Some(c), Some(it)) = (cur, item) else {
+                    return;
+                };
+                cx.stop_propagation();
+                let open = self.open.contains(&it.id);
+                match key {
+                    "right" if open => (c + 1).min(last),
+                    "right" | "enter" | "space" if it.has_children => {
+                        return self.toggle(&it, cx);
+                    }
+                    "left" if open && it.has_children => return self.toggle(&it, cx),
+                    // To the parent, as in Wireshark.
+                    "left" => match rows[..c].iter().rposition(|r| r.depth < rows[c].depth) {
+                        Some(up) => up,
+                        None => return,
+                    },
+                    _ => return,
+                }
+            }
+            _ => return,
+        };
+        cx.stop_propagation();
+        if let Some(it) = self.item(rows[target]).cloned() {
+            self.scroll.scroll_to_item(target, ScrollStrategy::Nearest);
+            self.pick(&it, cx);
+        }
+    }
+
+    fn render_row(
         &self,
-        n: &Item,
-        depth: usize,
-        out: &mut Vec<AnyElement>,
+        r: Row,
+        row_h: Pixels,
+        focused: bool,
         cx: &mut Context<Self>,
-    ) {
-        let p = PALETTE();
-        let has_kids = n.has_children;
-        let open = has_kids && self.open.contains(&n.id);
+    ) -> AnyElement {
+        let Some(n) = self.item(r) else {
+            return div().h(row_h).into_any_element();
+        };
+        let p = palette();
         let id = n.id;
-        let anim = self.toggled.filter(|(t, _, _)| *t == id);
-        let chevron: AnyElement = if has_kids {
-            let icon = Icon::new(IconName::ChevronRight)
-                .size_3p5()
-                .text_color(p.muted);
-            let icon = match anim {
-                Some((_, opening, g)) => icon
+        // Only while it lasts: a row scrolled back into view must not play it again.
+        let quick = motion::duration(Motion::Quick, cx);
+        let anim = self.toggled.filter(|(.., at)| at.elapsed() < quick);
+        let open = n.has_children && self.open.contains(&id);
+        let chevron: AnyElement = if n.has_children {
+            let icon = assets::icon("chev").size(px(10.0)).text_color(p.secondary);
+            let icon = match anim.filter(|(t, ..)| *t == id) {
+                Some((_, opening, g, _)) => icon
                     .with_animation(
                         ("chev", g),
-                        motion::animation(Motion::Swap, cx),
+                        motion::animation(Motion::Quick, cx),
                         move |i, t| {
                             let t = if opening { t } else { 1.0 - t };
                             i.rotate(radians(FRAC_PI_2 * t))
@@ -450,6 +569,12 @@ impl DetailTree {
             let it = n.clone();
             div()
                 .id(("chev", id))
+                .size(px(16.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(theme::tide::radius::SM))
                 .cursor_pointer()
                 .child(icon)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -458,32 +583,104 @@ impl DetailTree {
                 }))
                 .into_any_element()
         } else {
-            div().size_3p5().into_any_element()
+            div().size(px(16.0)).flex_none().into_any_element()
         };
-        let color = match n.severity {
-            8.. => p.red,
-            6..=7 => p.yellow,
-            4..=5 => p.cyan,
-            _ if depth == 0 => p.fg,
-            _ => p.fg.opacity(0.9),
+        // Expert items: a stripe, and an icon so that colour isn't the only sign.
+        let expert = match n.severity {
+            8.. => Some((p.danger, "✕")),
+            6..=7 => Some((p.accent, "!")),
+            1..=5 => Some((p.info, "i")),
+            0 => None,
+        };
+        let text: AnyElement = match split_label(&n.label) {
+            Some((k, v)) if r.depth > 0 && !n.has_children => {
+                let runs = [(k.len(), p.secondary), (v.len(), p.text)];
+                StyledText::new(n.label.clone())
+                    .with_runs(
+                        runs.into_iter()
+                            .filter(|(l, _)| *l > 0)
+                            .map(|(len, color)| TextRun {
+                                len,
+                                font: theme::data_font(),
+                                color,
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            })
+                            .collect(),
+                    )
+                    .into_any_element()
+            }
+            _ => SharedString::from(n.label.clone()).into_any_element(),
         };
         let picked = self.picked == Some(id);
-        let (it_click, it_hover) = (n.clone(), n.clone());
+        let (it_click, it_hover, it_menu) = (n.clone(), n.clone(), n.clone());
         let row = div()
             .id(("node", id))
-            .h(px(ROW_H))
+            .relative()
+            .h(row_h)
+            .w_full()
             .flex()
             .items_center()
             .gap_1()
-            .pl(px(8.0 + depth as f32 * 16.0))
+            .pl(px(4.0 + f32::from(r.depth) * 16.0))
             .pr_2()
-            .rounded_sm()
-            .text_color(color)
+            .text_color(p.text)
             .whitespace_nowrap()
-            .when(picked, |d| d.bg(p.selection))
-            .when(!picked, |d| d.hover(|s| s.bg(p.surface)))
+            .when(r.depth == 0, |d| {
+                d.font(Font {
+                    weight: FontWeight::SEMIBOLD,
+                    ..theme::ui_font()
+                })
+                .text_size(BODY)
+            })
+            .map(|d| match (picked, focused) {
+                (true, true) => d.bg(p.selected),
+                (true, false) => d.bg(p.selected_unfocused),
+                _ => d.hover(|s| s.bg(p.hover)),
+            })
+            .when_some(expert, |d, (color, _)| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(if picked && focused { 2.0 } else { 0.0 }))
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.0))
+                        .bg(color),
+                )
+            })
+            .when(picked && focused, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(2.0))
+                        .bg(p.accent),
+                )
+            })
             .child(chevron)
-            .child(n.label.clone())
+            .when_some(expert, |d, (color, sign)| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .text_color(color)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(sign),
+                )
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(text),
+            )
+            .when(self.provisional && r.depth == 0 && r.at == 0, |d| {
+                d.child(crate::app::badge("Provisional", p.accent, p.accent_text))
+            })
             .on_hover(cx.listener(move |this, on: &bool, _, cx| this.hover(&it_hover, *on, cx)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 this.pick(&it_click, cx);
@@ -491,47 +688,39 @@ impl DetailTree {
                     this.toggle(&it_click, cx);
                 }
             }));
-        out.push(row.into_any_element());
-        if open {
-            let Some(children) = self.kids.get(&id) else {
-                return;
-            };
-            let mut kids = Vec::new();
-            for c in children {
-                self.render_item(c, depth + 1, &mut kids, cx);
-            }
-            let rows = self.count_rows(id);
-            let body = div().flex().flex_col().overflow_hidden().children(kids);
-            match anim {
-                Some((_, true, g)) => {
-                    let full = rows as f32 * ROW_H;
-                    out.push(
-                        body.with_animation(
-                            ("reveal", g),
-                            motion::animation(Motion::Enter, cx),
-                            move |b, t| b.h(px(full * t)).opacity(t),
-                        )
-                        .into_any_element(),
-                    );
+        let row = match anim {
+            Some((_, true, g, _)) if r.fresh => row
+                .with_animation(
+                    ("reveal", g << 32 | u64::from(id)),
+                    motion::animation(Motion::Quick, cx),
+                    |d, t| d.opacity(t),
+                )
+                .into_any_element(),
+            _ => row.into_any_element(),
+        };
+        div()
+            .id(("menu", id))
+            .w_full()
+            .child(row)
+            .context_menu(move |m, _, _| {
+                let copy = |label: &'static str, text: String| {
+                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                    })
+                };
+                let value = split_label(&it_menu.label)
+                    .map_or(it_menu.label.as_str(), |(_, v)| v.trim_start())
+                    .to_string();
+                let m = m
+                    .item(copy("Copy full value", value))
+                    .item(copy("Copy description", it_menu.label.clone()));
+                if it_menu.abbrev.is_empty() {
+                    m
+                } else {
+                    m.item(copy("Copy field name", it_menu.abbrev.clone()))
                 }
-                _ => out.push(body.into_any_element()),
-            }
-        }
-    }
-
-    /// Rows shown under an open node.
-    fn count_rows(&self, id: u32) -> usize {
-        self.kids.get(&id).map_or(0, |kids| {
-            kids.iter()
-                .map(|k| {
-                    1 + if self.open.contains(&k.id) {
-                        self.count_rows(k.id)
-                    } else {
-                        0
-                    }
-                })
-                .sum()
-        })
+            })
+            .into_any_element()
     }
 }
 
@@ -559,60 +748,100 @@ fn fallback(nodes: &[Node], kids: &mut HashMap<u32, Vec<Item>>, next: &mut u32) 
 }
 
 impl Render for DetailTree {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = PALETTE();
-        let mut rows = Vec::new();
-        let mut note: Option<SharedString> = None;
-        if self.selected.is_some() {
-            if let Some(roots) = self.kids.get(&0).cloned() {
-                for n in &roots {
-                    self.render_item(n, 0, &mut rows, cx);
-                }
-                if self.dissect.is_none() {
-                    note = Some(
-                        "Only frame fields are shown: the dissection worker isn't running.".into(),
-                    );
-                }
-            } else if let Some(e) = &self.error {
-                note = Some(format!("This packet couldn't be dissected: {e}").into());
-            } else if self.started.elapsed() >= GRACE {
-                note = Some("Dissecting …".into());
-            }
-        }
-        if let Some(n) = note {
-            rows.push(
-                div()
-                    .mt_2()
-                    .px_2()
-                    .font_family(crate::theme::UI_FONT)
-                    .text_size(px(12.5))
-                    .text_color(p.subtle)
-                    .child(n)
-                    .into_any_element(),
-            );
-        }
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = palette();
+        let set = settings::get();
+        let row_h = px(set.row_h());
+        let focused = self.focus.is_focused(window);
+        let rows = if self.selected.is_some() {
+            self.rows()
+        } else {
+            Vec::new()
+        };
+        let note: Option<SharedString> = if self.selected.is_none() {
+            None
+        } else if self.kids.contains_key(&0) {
+            self.dissect
+                .is_none()
+                .then(|| "Only frame fields are shown: the dissection worker isn't running.".into())
+        } else if let Some(e) = &self.error {
+            Some(format!("This packet couldn't be dissected: {e}").into())
+        } else if self.started.elapsed() >= GRACE {
+            Some("Reading this packet…".into())
+        } else {
+            None
+        };
+        let n = rows.len();
         div()
             .id("detail-tree")
+            .key_context("PacketDetails")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+            )
+            .relative()
             .size_full()
-            .overflow_y_scroll()
-            .py_1()
-            .font_family(MONO_FONT)
-            .text_size(px(12.0))
+            .flex()
+            .flex_col()
+            .bg(p.surface)
+            .when(focused, |d| d.child(focus_line()))
             .when(self.selected.is_none(), |d| {
-                d.flex()
-                    .items_center()
+                d.items_center()
                     .justify_center()
-                    .font_family(crate::theme::UI_FONT)
-                    .text_size(px(13.0))
-                    .text_color(p.subtle)
+                    .text_size(BODY)
+                    .text_color(p.secondary)
                     .child("Select a packet to see its fields")
             })
-            .children(rows)
+            .when(n > 0, |d| {
+                d.child(
+                    uniform_list(
+                        "detail-rows",
+                        n,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .filter_map(|i| rows.get(i).copied())
+                                .map(|r| this.render_row(r, row_h, focused, cx))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&self.scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .py(px(2.0))
+                    .font(theme::data_font())
+                    .text_size(px(set.data_px))
+                    .line_height(row_h),
+                )
+            })
+            .when_some(note, |d, n| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .text_size(LABEL)
+                        .text_color(p.secondary)
+                        .child(n),
+                )
+            })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn labels_split_at_the_name() {
+        use super::split_label;
+        assert_eq!(split_label("Length: 15"), Some(("Length:", " 15")));
+        assert_eq!(
+            split_label("Src: a4:c3:f0:3a:9c:51"),
+            Some(("Src:", " a4:c3:f0:3a:9c:51"))
+        );
+        assert_eq!(split_label("[Checksum unverified]"), None);
+    }
+
     #[test]
     fn utc_formatting() {
         assert_eq!(super::format_utc(0, 0), "1970-01-01 00:00:00.000000000");

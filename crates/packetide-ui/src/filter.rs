@@ -151,6 +151,145 @@ pub fn word_at_end(src: &str) -> (usize, &str) {
     (start, &src[start..])
 }
 
+/// What a stretch of filter text is, for colouring it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ink {
+    Field,
+    Operator,
+    Literal,
+    Function,
+}
+
+/// Splits any filter text, finished or not, into coloured stretches that cover all of it.
+pub fn highlight(src: &str) -> Vec<(Range<usize>, Ink)> {
+    const WORDS: &[&str] = &[
+        "and",
+        "or",
+        "not",
+        "xor",
+        "eq",
+        "ne",
+        "gt",
+        "ge",
+        "lt",
+        "le",
+        "contains",
+        "matches",
+        "in",
+        "any",
+        "all",
+        "bitand",
+        "bitwise_and",
+        "any_eq",
+        "all_eq",
+        "any_ne",
+        "all_ne",
+    ];
+    let mut out: Vec<(Range<usize>, Ink)> = Vec::new();
+    let mut i = 0;
+    // The last thing was a comparison, so a bare word is a value.
+    let mut value = false;
+    while let Some(c) = src[i..].chars().next() {
+        let start = i;
+        let ink = if matches!(c, '"' | '\'') {
+            i += 1;
+            let mut escaped = false;
+            for ch in src[i..].chars() {
+                i += ch.len_utf8();
+                if !escaped && ch == c {
+                    break;
+                }
+                escaped = !escaped && ch == '\\';
+            }
+            Ink::Literal
+        } else if c.is_alphanumeric() || c == '_' {
+            i += src[i..]
+                .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | ':' | '-' | '/')))
+                .unwrap_or(src.len() - i);
+            let word = &src[start..i];
+            if WORDS.contains(&word) {
+                Ink::Operator
+            } else if src[i..].starts_with('(') {
+                Ink::Function
+            } else if c.is_ascii_digit()
+                || word.contains(':')
+                || (value && !word.contains('.'))
+                || matches!(word, "true" | "false" | "True" | "False")
+            {
+                Ink::Literal
+            } else {
+                Ink::Field
+            }
+        } else {
+            i += c.len_utf8();
+            Ink::Operator
+        };
+        let text = &src[start..i];
+        if !text.trim().is_empty() {
+            value = ink == Ink::Operator
+                && !matches!(
+                    text,
+                    "!" | "&" | "|" | "(" | ")" | "and" | "or" | "not" | "xor"
+                );
+        }
+        match out.last_mut() {
+            Some((r, k)) if *k == ink => r.end = i,
+            _ => out.push((start..i, ink)),
+        }
+    }
+    out
+}
+
+/// Edits (one character added, removed, changed, or two swapped) from `a` to `b`, or None
+/// above `max`.
+fn edits(a: &[u8], b: &[u8], max: usize) -> Option<usize> {
+    if a.len().abs_diff(b.len()) > max {
+        return None;
+    }
+    let mut rows = [
+        vec![0; b.len() + 1],
+        (0..=b.len()).collect::<Vec<usize>>(),
+        vec![0; b.len() + 1],
+    ];
+    for i in 1..=a.len() {
+        rows[2][0] = i;
+        let mut least = i;
+        for j in 1..=b.len() {
+            let same = usize::from(a[i - 1] != b[j - 1]);
+            let mut d = (rows[1][j - 1] + same)
+                .min(rows[1][j] + 1)
+                .min(rows[2][j - 1] + 1);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d = d.min(rows[0][j - 2] + 1);
+            }
+            rows[2][j] = d;
+            least = least.min(d);
+        }
+        if least > max {
+            return None;
+        }
+        rows.rotate_left(1);
+    }
+    (rows[1][b.len()] <= max).then_some(rows[1][b.len()])
+}
+
+/// The field name that `typed` most likely meant.
+pub fn nearest<'a>(typed: &str, names: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let max = if typed.len() < 5 { 1 } else { 2 };
+    names
+        .filter_map(|n| {
+            let d = edits(typed.as_bytes(), n.as_bytes(), max)?;
+            // Among equals: the same protocol, then the simplest name.
+            let proto = |s: &str| s.split('.').next().map(str::to_string);
+            Some((
+                (d, proto(typed) != proto(n), n.matches('.').count(), n.len()),
+                n,
+            ))
+        })
+        .min()
+        .map(|(_, n)| n)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
     Ident(String),
@@ -368,6 +507,66 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_is_coloured_by_what_it_is() {
+        let ink = |src: &str| -> Vec<(String, Ink)> {
+            let h = highlight(src);
+            assert_eq!(h.iter().map(|(r, _)| r.len()).sum::<usize>(), src.len());
+            h.into_iter()
+                .map(|(r, i)| (src[r].trim().to_string(), i))
+                .collect()
+        };
+        use Ink::*;
+        let own = |v: &[(&str, Ink)]| -> Vec<(String, Ink)> {
+            v.iter().map(|(s, i)| (s.to_string(), *i)).collect()
+        };
+        assert_eq!(
+            ink("!mdns && frame.time_relative < 0.25"),
+            own(&[
+                ("!", Operator),
+                ("mdns", Field),
+                ("&&", Operator),
+                ("frame.time_relative", Field),
+                ("<", Operator),
+                ("0.25", Literal)
+            ])
+        );
+        assert_eq!(
+            ink("lower(http.host) contains \"a b\""),
+            own(&[
+                ("lower", Function),
+                ("(", Operator),
+                ("http.host", Field),
+                (") contains", Operator),
+                ("\"a b\"", Literal)
+            ])
+        );
+        assert_eq!(ink("eth.addr == ff:ff")[2].1, Literal);
+        assert_eq!(ink("http.request.method == GET")[2].1, Literal);
+        // Unfinished text must not hang or panic.
+        for s in ["\"", "'é", "tcp.", "é == \"ü", "\"\\"] {
+            ink(s);
+        }
+    }
+
+    #[test]
+    fn misspelt_fields_get_a_suggestion() {
+        let names = [
+            "tcp.port",
+            "tcp.srcport",
+            "udp.port",
+            "ip.proto",
+            "tcp.pdu.size",
+        ];
+        let near = |t| nearest(t, names.iter().copied());
+        assert_eq!(near("tcp.prot"), Some("tcp.port"));
+        assert_eq!(near("tcp.port"), Some("tcp.port"));
+        assert_eq!(near("ip.porto"), Some("ip.proto"));
+        assert_eq!(near("quux.nothing"), None);
+        assert_eq!(edits(b"abc", b"abc", 2), Some(0));
+        assert_eq!(edits(b"abc", b"xyz", 2), None);
+    }
 
     fn entry(len: u32, cap: u32) -> FrameIndexEntry {
         FrameIndexEntry {
