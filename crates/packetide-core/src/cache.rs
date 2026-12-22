@@ -155,6 +155,13 @@ pub struct FileStamp {
     pub mtime: i128,
 }
 
+const CHANGED: &str = "the file changed while it was being read; reload it once it is complete";
+
+/// Another program wrote to the capture while [`open_or_scan_with`] read it.
+pub fn is_changed(e: &io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.to_string() == CHANGED)
+}
+
 #[cfg(unix)]
 pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
     use std::os::unix::fs::MetadataExt;
@@ -172,25 +179,35 @@ pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
 pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo,
+        GetFileInformationByHandle, GetFileInformationByHandleEx,
     };
     let f = std::fs::File::open(path)?;
     let h = f.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
     let mut id: FILE_ID_INFO = unsafe { std::mem::zeroed() };
+    let mut old: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let mut basic: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
     unsafe {
+        // FAT32, exFAT and some network shares have no 128-bit ids: the older 64-bit one, or
+        // none at all, and then the size and the times must do.
         if GetFileInformationByHandleEx(
             h,
             FileIdInfo,
             &mut id as *mut _ as _,
             size_of::<FILE_ID_INFO>() as u32,
         ) == 0
-            || GetFileInformationByHandleEx(
-                h,
-                FileBasicInfo,
-                &mut basic as *mut _ as _,
-                size_of::<FILE_BASIC_INFO>() as u32,
-            ) == 0
+            && GetFileInformationByHandle(h, &mut old) != 0
+        {
+            id.VolumeSerialNumber = old.dwVolumeSerialNumber.into();
+            let index = u64::from(old.nFileIndexHigh) << 32 | u64::from(old.nFileIndexLow);
+            id.FileId.Identifier = u128::from(index).to_le_bytes();
+        }
+        if GetFileInformationByHandleEx(
+            h,
+            FileBasicInfo,
+            &mut basic as *mut _ as _,
+            size_of::<FILE_BASIC_INFO>() as u32,
+        ) == 0
         {
             return Err(io::Error::last_os_error());
         }
@@ -557,7 +574,10 @@ fn index(
     worker: Option<&Path>,
     by_worker: bool,
 ) -> io::Result<Opened> {
-    std::fs::create_dir_all(dir)?;
+    std::fs::create_dir_all(dir).map_err(|e| {
+        let what = format!("the cache folder {} can't be created: {e}", dir.display());
+        io::Error::new(e.kind(), what)
+    })?;
     let (folder, hold) = new_index_folder(dir)?;
     let r = scan(capture, dir, &folder, stamp, progress, worker, by_worker);
     match r {
@@ -575,6 +595,13 @@ fn index(
             Err(e)
         }
     }
+}
+
+fn unchanged(capture: &Path, stamp: &FileStamp) -> io::Result<()> {
+    if file_stamp(capture)? == *stamp {
+        return Ok(());
+    }
+    Err(io::Error::other(CHANGED))
 }
 
 /// Indexes `capture` into the new `folder` and names it in `pass0.meta`.
@@ -621,6 +648,8 @@ fn scan(
         // Another format, or damage: libwiretap decides which packets there are, as it does
         // for the dissection. It reads the original (compressed or not) itself.
         (own, Some(worker)) => {
+            // Still being written: all of it is to be read again anyway.
+            unchanged(capture, stamp)?;
             let at = folder.join("wiretap");
             let hash = match &own {
                 Ok(r) if unpacked.is_none() => Some(r.blake3),
@@ -657,11 +686,7 @@ fn scan(
     }
     let _ = std::fs::remove_dir(folder.join("wiretap"));
     // The file must not have changed underneath the scan, or the stamp would lie.
-    if file_stamp(capture)? != *stamp {
-        return Err(io::Error::other(
-            "capture changed during Pass 0; reopen to rescan",
-        ));
-    }
+    unchanged(capture, stamp)?;
     std::fs::File::open(&result.frames_idx_path)?.sync_all()?;
     std::fs::File::open(&result.sections_idx_path)?.sync_all()?;
     let name = folder.file_name().unwrap_or_default().to_string_lossy();

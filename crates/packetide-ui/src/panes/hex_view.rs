@@ -25,6 +25,8 @@ pub struct Source {
 pub enum HexEvent {
     /// The context menu was asked for, at this point.
     Menu(Point<Pixels>),
+    /// A byte was clicked: (data source, offset).
+    Byte(usize, usize),
 }
 
 impl EventEmitter<HexEvent> for HexView {}
@@ -253,9 +255,9 @@ impl HexView {
         }
     }
 
-    /// What the context menu copies: the data source, the part of it, and whether that is the
-    /// selected field's.
-    pub fn to_copy(&self) -> Option<(Arc<Vec<u8>>, Range<usize>, bool)> {
+    /// What the context menu copies: the data source, and the part of it that is the selected
+    /// field's.
+    pub fn to_copy(&self) -> Option<(Arc<Vec<u8>>, Option<Range<usize>>)> {
         let data = self.sources.get(self.active)?.data.clone();
         let field = self
             .picked
@@ -263,8 +265,24 @@ impl HexView {
             .filter(|(ds, _)| *ds == self.active)
             .map(|(_, r)| r.start.min(data.len())..r.end.min(data.len()))
             .filter(|r| !r.is_empty());
-        let all = 0..data.len();
-        (!data.is_empty()).then(|| (data, field.clone().unwrap_or(all), field.is_some()))
+        (!data.is_empty()).then_some((data, field))
+    }
+
+    /// The byte shown at `at` in the window.
+    fn byte_under(&self, at: Point<Pixels>, window: &Window) -> Option<usize> {
+        let len = self.sources.get(self.active)?.data.len();
+        let set = settings::get();
+        let text = window.text_system();
+        let font = text.resolve_font(&theme::data_font());
+        let advance = text.ch_advance(font, px(set.data_px)).ok()?;
+        let handle = self.scroll.0.borrow().base_handle.clone();
+        let from = at - handle.bounds().origin - handle.offset();
+        let row = ((from.y - px(PAD_Y)) / px(set.hex_row_h())).floor();
+        let col = ((from.x - px(PAD_X)) / advance).floor();
+        if row < 0.0 || col < 0.0 {
+            return None;
+        }
+        byte_at(len, row as usize, col as usize)
     }
 
     fn on_menu_key(&mut self, cx: &mut Context<Self>) {
@@ -312,6 +330,27 @@ fn hex_col(i: usize) -> usize {
     i * 3 + if i >= 8 { 3 } else { 0 }
 }
 
+/// Digits of an offset: as many as the last one has, so that the columns line up.
+fn offset_digits(len: usize) -> usize {
+    format!("{:x}", len.saturating_sub(1)).len().max(4)
+}
+
+/// The byte whose digits or character are at `col` of `row`, among `len` bytes. The space
+/// after a byte's digits is its too.
+fn byte_at(len: usize, row: usize, col: usize) -> Option<usize> {
+    let col = col.checked_sub(offset_digits(len) + 4)?;
+    let i = match col.checked_sub(HEX_COLS + 2) {
+        Some(i) => i,
+        None => (0..BYTES_PER_ROW).find(|i| (hex_col(*i)..hex_col(*i) + 3).contains(&col))?,
+    };
+    let at = row * BYTES_PER_ROW + i;
+    (i < BYTES_PER_ROW && at < len).then_some(at)
+}
+
+/// Space around the rows.
+const PAD_X: f32 = 12.0;
+const PAD_Y: f32 = 4.0;
+
 /// Characters of a row's hex part.
 const HEX_COLS: usize = 16 * 3 + 3 - 1;
 
@@ -336,8 +375,7 @@ enum Ink {
 fn format_row(bytes: &[u8], row: usize) -> (String, Vec<(usize, Ink, Option<usize>)>) {
     let start = row * BYTES_PER_ROW;
     let chunk = &bytes[start..(start + BYTES_PER_ROW).min(bytes.len())];
-    // Offsets are as wide as the last one, so that the columns line up.
-    let digits = format!("{:x}", bytes.len().saturating_sub(1)).len().max(4);
+    let digits = offset_digits(bytes.len());
     let mut text = String::with_capacity(120);
     let mut runs: Vec<(usize, Ink, Option<usize>)> = Vec::with_capacity(40);
     let mut push = |s: &str, ink, byte| {
@@ -444,7 +482,12 @@ impl Render for HexView {
             )
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    if let Some(at) = this.byte_under(ev.position, window) {
+                        cx.emit(HexEvent::Byte(this.active, at));
+                    }
+                }),
             )
             .relative()
             .size_full()
@@ -480,15 +523,17 @@ impl Render for HexView {
                         div()
                             .h(row_h)
                             .line_height(row_h)
-                            .px(px(12.0))
+                            .px(px(PAD_X))
                             .whitespace_nowrap()
                             .child(styled_row(&bytes, r, picked.as_ref(), hovered.as_ref(), &p))
                     })
                     .collect()
             })
             .track_scroll(&self.scroll)
+            // A row wider than the pane scrolls sideways.
+            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
             .size_full()
-            .py_1()
+            .py(px(PAD_Y))
             .font(theme::data_font())
             .text_size(px(set.data_px)),
         )
@@ -497,7 +542,27 @@ impl Render for HexView {
 
 #[cfg(test)]
 mod tests {
-    use super::{CopyAs, copy_text, format_row};
+    use super::{CopyAs, byte_at, copy_text, format_row};
+
+    #[test]
+    fn a_place_in_a_row_leads_to_its_byte() {
+        let b: Vec<u8> = (0..40).map(|i| b'A' + i).collect();
+        for row in 0..3 {
+            let (text, runs) = format_row(&b, row);
+            let mut col = 0;
+            for (len, _, byte) in runs {
+                let n = text[..].char_indices().count().min(col + len);
+                if let Some(at) = byte {
+                    assert_eq!(byte_at(b.len(), row, col), Some(at));
+                    assert_eq!(byte_at(b.len(), row, n - 1), Some(at));
+                }
+                col += len;
+            }
+        }
+        assert_eq!(byte_at(40, 0, 0), None);
+        assert_eq!(byte_at(40, 2, 8 + 8 * 3 + 3), None, "past the end");
+        assert_eq!(byte_at(40, 0, 500), None);
+    }
 
     #[test]
     fn bytes_copy_as_wireshark_copies_them() {

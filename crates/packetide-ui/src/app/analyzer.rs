@@ -252,13 +252,13 @@ impl Shell {
         let text = self.filter.read(cx).value().to_string();
         let look = self.filter_look(&text).unwrap_or(match self.look {
             // Still being checked: keep the last look rather than flicker.
-            Look::Empty | Look::Applied => Look::Valid,
+            Look::Empty | Look::Applied => Look::Checking,
             l => l,
         });
         self.look = look;
         let empty = text.is_empty();
         let (bg, edge) = match look {
-            Look::Empty => (p.input, p.border_strong),
+            Look::Empty | Look::Checking => (p.input, p.border_strong),
             Look::Valid => (p.filter_valid, p.success),
             Look::Warn => (p.filter_warn, p.accent),
             Look::Invalid => (p.filter_invalid, p.danger),
@@ -815,6 +815,15 @@ impl Shell {
                     ));
                 }
             }
+        }
+        if !self.notices.is_empty() {
+            let n = self.notices.len();
+            out.push((
+                format!("{n} warning{}", if n == 1 { "" } else { "s" }),
+                p.accent,
+                p.accent_text,
+                self.notices.join("\n").into(),
+            ));
         }
         if let Some(e) = c.load_error() {
             out.push((

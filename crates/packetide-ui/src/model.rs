@@ -165,6 +165,8 @@ pub enum OpenState {
         elapsed_ms: u128,
     },
     Failed(String),
+    /// Another program was still writing the file.
+    Changed,
     Cancelled,
 }
 
@@ -415,6 +417,7 @@ impl Capture {
                             let _ = e;
                             OpenState::Cancelled
                         }
+                        Err(e) if cache::is_changed(&e) => OpenState::Changed,
                         Err(e) => {
                             // What Pass 0 had found, before the worker refused the file.
                             if e.kind() == std::io::ErrorKind::InvalidData {
@@ -476,7 +479,10 @@ impl Capture {
             .unwrap_or_default()
             .as_millis();
         let dir = root.join("live").join(format!("{stamp}"));
-        std::fs::create_dir_all(&dir)?;
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            let what = format!("the folder {} can't be created: {e}", dir.display());
+            std::io::Error::new(e.kind(), what)
+        })?;
         let path = dir.join(format!("capture-{stamp}.pcapng"));
         let progress = Arc::new(Pass0Progress::default());
         let shared = Arc::new(Shared {
@@ -852,7 +858,12 @@ impl Capture {
     /// interface only after the first packet, which that worker hasn't read.
     pub fn peek_offset(&self, e: &FrameIndexEntry) -> Option<u64> {
         let off = Some(e.block_offset());
-        if e.section_id() == 0 && e.global_iface_id() == 0 {
+        // Nor a later section, which that worker hasn't got to: its byte order and its
+        // interfaces are its own.
+        if e.section_id() != 0 {
+            return None;
+        }
+        if e.global_iface_id() == 0 {
             return off;
         }
         let first = self.entry(0)?.block_offset();

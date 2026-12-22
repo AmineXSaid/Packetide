@@ -2,7 +2,7 @@
 //! as a line from its first packet to its last (dashed past packets that aren't in it), and
 //! the packets the selected one refers to.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use gpui_kit::*;
 use packetide_engine::{About, Relation};
@@ -16,6 +16,8 @@ pub struct Related {
     pub frame: u64,
     pub about: About,
     frames: HashMap<u64, Relation>,
+    /// The conversation's packets, while the rows don't say so yet.
+    members: HashSet<u32>,
 }
 
 /// A row's part of the conversation's line.
@@ -43,6 +45,7 @@ impl Related {
         }
         Self {
             frame,
+            members: about.members.iter().copied().collect(),
             about,
             frames,
         }
@@ -64,7 +67,11 @@ impl Related {
             Line::Start
         } else if n == last {
             Line::End
-        } else if conversation? == a.conversation {
+        } else if match conversation {
+            Some(c) => c == a.conversation,
+            None if self.members.is_empty() => return None,
+            None => self.members.contains(&u32::try_from(n).ok()?),
+        } {
             Line::Through
         } else {
             Line::Past
@@ -180,6 +187,16 @@ mod tests {
         assert_eq!(at(3, Some(9)), Some(Line::Past));
         assert_eq!(at(3, None), None);
         assert_eq!(at(4, None), Some(Line::End));
+        // While capturing, the worker names the conversation's packets instead.
+        let live = Related::new(
+            1,
+            About {
+                members: vec![2, 4, 5],
+                ..r.about.clone()
+            },
+        );
+        assert_eq!(live.line(2, None), Some(Line::Past));
+        assert_eq!(live.line(3, None), Some(Line::Through));
         assert_eq!(at(5, Some(4)), None);
         // The one it names is the response, so the selected one is the request.
         assert_eq!(r.relation(2), Some(Relation::Response));

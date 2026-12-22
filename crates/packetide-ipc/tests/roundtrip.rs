@@ -108,6 +108,7 @@ fn every_request_and_message_round_trips() {
             value: "GET".into(),
             filter: "http.request.method == \"GET\"".into(),
         },
+        Message::Notice("a coloring rule was turned off".into()),
         Message::About {
             req: 9,
             frame: 4,
@@ -118,7 +119,12 @@ fn every_request_and_message_round_trips() {
                 related: vec![(5, Relation::Response), (3, Relation::RetransNext)],
                 columns: ["ip.src == 10.0.0.1".into(), "".into(), "".into(), "".into()],
                 conversations: vec![("IPv4".into(), "ip.addr eq 10.0.0.1".into())],
+                members: vec![4, 1],
             },
+        },
+        Message::FieldAt {
+            req: 10,
+            path: vec![1, 5, 9],
         },
         Message::Tree {
             req: 1,

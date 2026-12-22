@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::component::menu::ShowContextMenu;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::dissect::Overview;
@@ -50,6 +51,12 @@ pub const COLS: [(&str, bool, f32); 8] = [
 const ARROW_W: f32 = 12.0;
 /// The No. column also holds the row's markers.
 const NO_GUTTER: f32 = 16.0;
+/// Info gets no narrower than this: the list scrolls sideways instead.
+const MIN_INFO: f32 = 180.0;
+/// A column can't be dragged narrower than this.
+const MIN_COL: f32 = 28.0;
+/// Around a column's right edge, where it can be dragged.
+const EDGE: f32 = 4.0;
 /// Columns fitted to their text get no wider than this many characters.
 const MAX_FIT: usize = 40;
 
@@ -155,6 +162,15 @@ pub struct TableState {
     hovered: Option<u64>,
     /// Column widths at the current text size; Info takes the rest.
     widths: [f32; 7],
+    /// The user chose the width: it is no longer changed for them.
+    sized: [bool; 7],
+    /// How far the columns are scrolled to the left, and how far they can be.
+    scroll_x: f32,
+    max_x: f32,
+    /// The column being resized, and from its right edge to the pointer.
+    resizing: Option<(usize, f32)>,
+    /// The pointer is over an edge that can be dragged.
+    over_edge: bool,
     /// Each column's left edge and width, as last painted.
     cells: [(f32, f32); 8],
     /// Column title under the pointer.
@@ -200,6 +216,11 @@ impl TableState {
             over_scrollbar: false,
             hovered: None,
             widths: std::array::from_fn(|i| COLS[i].2),
+            sized: [false; 7],
+            scroll_x: 0.0,
+            max_x: 0.0,
+            resizing: None,
+            over_edge: false,
             cells: [(0.0, 0.0); 8],
             over_title: None,
             widths_px: theme::tide::font::DATA_DEFAULT,
@@ -327,12 +348,42 @@ impl TableState {
         let k = settings::get().data_px / theme::tide::font::DATA_DEFAULT;
         self.widths = std::array::from_fn(|i| COLS[i].2 * k);
         self.widths_px = settings::get().data_px;
+        self.sized = [false; 7];
+        self.scroll_x = 0.0;
         self.fit = Fit::Grow;
     }
 
     /// Sizes the columns to the rows on screen.
     pub fn fit_columns(&mut self) {
+        self.sized = [false; 7];
         self.fit = Fit::Exact;
+    }
+
+    pub fn scroll_x_by(&mut self, dx: f32) {
+        self.scroll_x = (self.scroll_x + dx).clamp(0.0, self.max_x);
+    }
+
+    /// The column whose right edge is at `at`, in the titles.
+    fn edge_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let o = self.bounds?.origin;
+        let (x, y) = (f32::from(at.x - o.x), f32::from(at.y - o.y));
+        if !(0.0..HEADER_H).contains(&y) {
+            return None;
+        }
+        let ends = self.cells[..7].iter().map(|(at, w)| at + w);
+        ends.enumerate()
+            .filter(|(_, end)| (x - end).abs() <= EDGE)
+            .map(|(i, _)| i)
+            .last()
+    }
+
+    fn resize(&mut self, x: Pixels) {
+        let (Some((col, grab)), Some(b)) = (self.resizing, self.bounds) else {
+            return;
+        };
+        let end = f32::from(x - b.origin.x) - grab;
+        self.widths[col] = (end - self.cells[col].0).clamp(MIN_COL, 2000.0);
+        self.sized[col] = true;
     }
 
     /// Row height before snapping to device pixels.
@@ -675,7 +726,7 @@ impl PacketTable {
         let Some(c) = s.capture.clone().filter(|c| !c.is_indexing()) else {
             return;
         };
-        if let Some(why) = s.too_many(by) {
+        if let Some(why) = s.too_many(by).or_else(|| order::never(&c, by)) {
             s.sort = Sort::default();
             cx.emit(TableEvent::CantSort(why));
             return;
@@ -789,6 +840,12 @@ impl PacketTable {
             "pageup" => cur.map_or(0, |r| r.saturating_sub(page)),
             "home" => 0,
             "end" => last,
+            key @ ("left" | "right") => {
+                let by = if key == "left" { -48.0 } else { 48.0 };
+                self.state.borrow_mut().scroll_x_by(by);
+                cx.stop_propagation();
+                return cx.notify();
+            }
             _ => return,
         };
         cx.stop_propagation();
@@ -801,12 +858,17 @@ impl Render for PacketTable {
         self.keep_sorted(cx);
         let state = self.state.clone();
         let focused = self.focus.is_focused(window);
+        let edge = {
+            let s = state.borrow();
+            s.over_edge || s.resizing.is_some()
+        };
         div()
             .id("packet-table")
             .key_context("PacketTable")
             .track_focus(&self.focus)
             .size_full()
             .overflow_hidden()
+            .when(edge, |d| d.cursor_col_resize())
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.on_key(ev, cx)))
             .on_action(cx.listener(|this, _: &ShowContextMenu, _, cx| this.on_menu_key(cx)))
             .on_mouse_down(
@@ -838,17 +900,40 @@ impl Render for PacketTable {
             )
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                 let mut s = this.state.borrow_mut();
-                let dy = match ev.delta {
-                    ScrollDelta::Pixels(p) => -f64::from(p.y),
-                    ScrollDelta::Lines(l) => -(l.y as f64) * s.row_h() * 3.0,
+                let (mut dx, mut dy) = match ev.delta {
+                    ScrollDelta::Pixels(p) => (-f64::from(p.x), -f64::from(p.y)),
+                    ScrollDelta::Lines(l) => {
+                        let step = s.row_h() * 3.0;
+                        (-(l.x as f64) * step, -(l.y as f64) * step)
+                    }
                 };
-                s.scroll_by(dy);
+                if ev.modifiers.shift && dx == 0.0 {
+                    (dx, dy) = (dy, 0.0);
+                }
+                if dy != 0.0 {
+                    s.scroll_by(dy);
+                }
+                s.scroll_x_by(dx as f32);
                 cx.notify();
             }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     window.focus(&this.focus, cx);
+                    let edge = this.state.borrow().edge_at(ev.position);
+                    if let Some(col) = edge {
+                        let mut s = this.state.borrow_mut();
+                        if ev.click_count == 2 {
+                            // To the text on screen, as in any list.
+                            s.sized[col] = false;
+                            s.widths[col] = MIN_COL;
+                            s.fit = Fit::Grow;
+                        } else if let Some(b) = s.bounds {
+                            let end = s.cells[col].0 + s.cells[col].1;
+                            s.resizing = Some((col, f32::from(ev.position.x - b.origin.x) - end));
+                        }
+                        return cx.notify();
+                    }
                     let (title, on_bar, row) = {
                         let s = this.state.borrow();
                         (
@@ -875,6 +960,14 @@ impl Render for PacketTable {
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 let mut s = this.state.borrow_mut();
+                if s.resizing.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        s.resize(ev.position.x);
+                    } else {
+                        s.resizing = None;
+                    }
+                    return cx.notify();
+                }
                 if s.dragging_scrollbar {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         s.dragging_scrollbar = false;
@@ -888,9 +981,13 @@ impl Render for PacketTable {
                 let row = (!over)
                     .then(|| s.row_at_y(f64::from(ev.position.y)))
                     .flatten();
-                let title = s.title_at(ev.position);
-                if (over, row, title) != (s.over_scrollbar, s.hovered, s.over_title) {
+                let edge = s.edge_at(ev.position).is_some();
+                let title = s.title_at(ev.position).filter(|_| !edge);
+                if (over, row, title, edge)
+                    != (s.over_scrollbar, s.hovered, s.over_title, s.over_edge)
+                {
                     (s.over_scrollbar, s.hovered, s.over_title) = (over, row, title);
+                    s.over_edge = edge;
                     cx.notify();
                 }
             }))
@@ -898,20 +995,25 @@ impl Render for PacketTable {
                 if !on {
                     let mut s = this.state.borrow_mut();
                     (s.over_scrollbar, s.hovered, s.over_title) = (false, None, None);
+                    s.over_edge = false;
                     cx.notify();
                 }
             }))
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.state.borrow_mut().dragging_scrollbar = false;
+                    let mut s = this.state.borrow_mut();
+                    s.dragging_scrollbar = false;
+                    s.resizing = None;
                     cx.notify();
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    this.state.borrow_mut().dragging_scrollbar = false;
+                    let mut s = this.state.borrow_mut();
+                    s.dragging_scrollbar = false;
+                    s.resizing = None;
                     cx.notify();
                 }),
             )
@@ -1016,11 +1118,17 @@ impl Element for TableElement {
         // The highest packet number always fits.
         let total = s.capture.as_ref().map_or(0, |c| c.frame_count());
         let digits = total.max(1).ilog10() as usize + 1;
-        s.widths[0] = s.widths[0].max(fit_width(0, digits, advance));
-        let mut x = 0.0;
+        if !s.sized[0] {
+            s.widths[0] = s.widths[0].max(fit_width(0, digits, advance));
+        }
+        let fixed: f32 = s.widths.iter().sum();
+        let info = (content_w - fixed).max(MIN_INFO);
+        s.max_x = (fixed + info - content_w).max(0.0);
+        s.scroll_x = s.scroll_x.clamp(0.0, s.max_x);
+        let mut x = -s.scroll_x;
         // Each column's left edge and width.
         let cells: [(f32, f32); 8] = std::array::from_fn(|i| {
-            let w = s.widths.get(i).copied().unwrap_or((content_w - x).max(0.0));
+            let w = s.widths.get(i).copied().unwrap_or(info);
             let at = x;
             x += w;
             (at, w)
@@ -1043,7 +1151,18 @@ impl Element for TableElement {
                 point(bounds.origin.x + px(x), bounds.origin.y),
                 size(px(w), header_h - phys),
             );
-            window.paint_quad(fill(over, p.hover));
+            window.paint_quad(fill(over.intersect(&header), p.hover));
+        }
+        if s.over_edge || s.resizing.is_some() {
+            // Where the columns end, while one can be dragged.
+            for (x, w) in &cells[..7] {
+                let at = point(
+                    bounds.origin.x + px(x + w) - phys,
+                    bounds.origin.y + px(5.0),
+                );
+                let line = Bounds::new(at, size(phys, header_h - px(10.0)));
+                window.paint_quad(fill(line.intersect(&header), p.border_strong));
+            }
         }
         // Dim until the rows are in that order.
         let sort = s.sort;
@@ -1109,8 +1228,8 @@ impl Element for TableElement {
             });
         }
         // The title is as wide at any zoom.
-        for (w, title) in s.widths.iter_mut().zip(titles) {
-            if *w < title {
+        for ((w, title), sized) in s.widths.iter_mut().zip(titles).zip(s.sized) {
+            if *w < title && !sized {
                 *w = title;
                 window.request_animation_frame();
             }
@@ -1306,6 +1425,9 @@ impl Element for TableElement {
                     }
 
                     if let Some(r) = related {
+                        // In the No. column, which may be scrolled out of sight.
+                        let left = body.origin.x + px(cells[0].0);
+                        let rb = Bounds::new(point(left, y), rb.size);
                         // A line between two packets means something only while they are in
                         // the order they came in.
                         let conv = last.as_ref().and_then(|l| l.row()).map(|r| r.conversation);
@@ -1439,8 +1561,28 @@ impl Element for TableElement {
             },
         );
 
+        // Numbers cut short say something else, so those columns grow with what is shown, the
+        // times at once to the last packet's.
+        if s.fit != Fit::No
+            && !capture.is_indexing()
+            && let Some(t) = capture
+                .entry(total.saturating_sub(1))
+                .and_then(|e| capture.relative_time(&e))
+        {
+            longest[order::TIME] = longest[order::TIME].max(t.to_string().len());
+        }
+        for (i, chars) in longest.iter().enumerate() {
+            let want = fit_width(i, *chars, advance);
+            if COLS[i].1 && !s.sized[i] && s.widths[i] < want {
+                s.widths[i] = want;
+                window.request_animation_frame();
+            }
+        }
         if s.fit != Fit::No && complete {
             for (i, chars) in longest.into_iter().enumerate() {
+                if s.sized[i] {
+                    continue;
+                }
                 let want = fit_width(i, chars.max(COLS[i].0.len()), advance);
                 s.widths[i] = match s.fit {
                     Fit::Exact => want,

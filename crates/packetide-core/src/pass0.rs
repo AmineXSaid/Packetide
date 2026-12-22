@@ -78,6 +78,8 @@ struct Pacing {
     /// Indexer position to pace against, or `None` to read freely.
     indexed: Option<Arc<AtomicU64>>,
     max_lead: u64,
+    /// The file's size at the start: what a program still writing it adds is not waited for.
+    limit: Option<u64>,
 }
 
 fn hash_paced(
@@ -131,7 +133,7 @@ fn hash_paced(
                 }
                 total += n as u64;
                 pacing.read.store(total, Ordering::Release);
-                let eof = n < buf.len();
+                let eof = n < buf.len() || pacing.limit.is_some_and(|l| total >= l);
                 if tx_full.send((buf, n)).is_err() || eof {
                     break;
                 }
@@ -195,6 +197,7 @@ pub(crate) fn run_with(
         indexer_failed: AtomicBool::new(false),
         indexed: Some(Arc::clone(&progress.indexed_bytes)),
         max_lead,
+        limit: Some(file_len),
     };
     progress.indexed_bytes.store(0, Ordering::Release);
 
@@ -275,6 +278,8 @@ pub(crate) fn run_with(
                 .store(tailer.cursor(), Ordering::Relaxed);
             Ok((tailer, n, damage))
         })();
+        // Done, one way or the other: the reader has nobody to keep pace with.
+        pacing.indexer_starved.store(true, Ordering::Release);
         if index.is_err() {
             pacing.indexer_failed.store(true, Ordering::Relaxed);
         }
@@ -377,6 +382,37 @@ mod tests {
 
     /// A read error (here: the path is a folder) ends Pass 0 with that error, not a hang.
     #[cfg(unix)]
+    #[test]
+    fn a_growing_file_is_read_to_where_it_ended() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("pi-pass0-grow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("c.pcapng");
+        let bytes = capture(3_000);
+        std::fs::write(&path, &bytes).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (p, s) = (path.clone(), Arc::clone(&stop));
+        let writer = std::thread::spawn(move || {
+            let mut f = std::fs::OpenOptions::new().append(true).open(p).unwrap();
+            while !s.load(Ordering::Relaxed) {
+                f.write_all(&[0; 65_536]).unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (p, d) = (path.clone(), dir.clone());
+        std::thread::spawn(move || {
+            let r = run_with(&p, &d.join("idx"), &Pass0Progress::default(), 4096, 8192);
+            let _ = tx.send(r.map(|r| r.frames));
+        });
+        let r = rx.recv_timeout(Duration::from_secs(20));
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert_eq!(r.expect("Pass 0 hung on a growing file").unwrap(), 3_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_read_error_fails_instead_of_hanging() {
         let dir = std::env::temp_dir().join(format!("pi-pass0-eio-{}", std::process::id()));

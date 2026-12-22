@@ -123,6 +123,13 @@ fn a_fields_whole_value_is_there_though_its_label_is_cut() {
     let v = e.value(6, None, payload.id, t).unwrap().value;
     assert_eq!(v.len(), 320);
     assert_eq!(v.len(), payload.len as usize * 2);
+    // Its bytes lead back to it, or to nothing past the packet's end.
+    let path = e.field_at(6, None, 0, payload.start as usize, t).unwrap();
+    assert_eq!(path, [rtp.id, payload.id]);
+    assert_eq!(
+        e.field_at(6, None, 0, 1 << 20, t).unwrap(),
+        Vec::<u32>::new()
+    );
     // Old names of protocols are pointed out.
     let FilterCheck::Ok { warning } = e.check_filter("bootp.option.type == 53", t).unwrap() else {
         panic!()

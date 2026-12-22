@@ -238,7 +238,20 @@ fn texts(
     Ok(Some(keys))
 }
 
-/// What the sort still waits for, if it can't start.
+/// Why the list will never be sorted this way, if it won't: the worker, which has the text of
+/// every packet once it has read the whole file, stopped before that.
+pub fn never(c: &Arc<Capture>, by: Sort) -> Option<String> {
+    let d = c.dissection().filter(|_| by.needs_text())?;
+    let failed = matches!(d.state(), packetide_engine::Pass1State::Failed(_));
+    (failed && !d.is_busy() && !d.engine.session_done()).then(|| {
+        format!(
+            "The list can't be sorted by {}: the dissection stopped.",
+            crate::panes::packet_table::COLS[by.col].0
+        )
+    })
+}
+
+/// The sort can start: nothing it needs is still to come.
 pub fn is_ready(c: &Arc<Capture>, by: Sort) -> bool {
     !c.is_indexing()
         && (!by.needs_text()

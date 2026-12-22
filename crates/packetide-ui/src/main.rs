@@ -52,6 +52,8 @@ fn main() {
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    // Below this the panes have no room for what they show.
+                    window_min_size: Some(size(px(760.), px(480.))),
                     ..TitleBar::window_options()
                 },
                 cx,

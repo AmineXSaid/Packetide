@@ -66,8 +66,10 @@
 
 #include <wsutil/bits_ctz.h>
 #include <wsutil/cmdarg_err.h>
+#include <wsutil/file_util.h>
 #include <wsutil/filesystem.h>
 #include <wsutil/privileges.h>
+#include <wsutil/report_message.h>
 #include <wsutil/socket.h>
 #include <wsutil/str_util.h>
 #include <wsutil/strtoi.h>
@@ -136,6 +138,7 @@ typedef struct {
 	uint32_t frame;
 	uint64_t file_off;
 	uint32_t node;
+	uint32_t offset;
 	char *expr;
 } request_t;
 
@@ -187,6 +190,10 @@ static gpointer reader_thread(gpointer data _U_)
 			r->expr = g_strndup((const char *)p + 24, n); /* the parent's field name */
 			break;
 		}
+		case PI_REQ_FIELD_AT:
+			NEED(24); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->file_off = rd_u64(p + 8);
+			r->node = rd_u32(p + 16); r->offset = rd_u32(p + 20);
+			break;
 		case PI_REQ_ABOUT:
 		case PI_REQ_BYTES: NEED(16); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->file_off = rd_u64(p + 8); break;
 		case PI_REQ_FIELDS: NEED(4); r->req = rd_u32(p); break;
@@ -444,6 +451,17 @@ static void put_color(buf_t *b, const color_filter_t *c)
 	put_u16(b, c ? c->bg_color.red : 0); put_u16(b, c ? c->bg_color.green : 0); put_u16(b, c ? c->bg_color.blue : 0);
 }
 
+/* The conversation of each packet of a live capture, for the marks beside its packet list: the
+ * rows that say so (PI_MSG_ROWS) come once the file is complete. */
+#define CONVERSATION_FRAMES 20000u
+static GArray *g_live_conv; /* uint32_t per frame */
+
+static uint32_t conversation_of(epan_dissect_t *edt, const conversation_t **c)
+{
+	*c = find_conversation_pinfo_ro(&edt->pi, 0);
+	return *c ? (*c)->conv_index + 1 : 0;
+}
+
 static const char *col_text(int i)
 {
 	return i >= 0 ? cf.cinfo.columns[i].col_data : "";
@@ -504,6 +522,12 @@ static bool pass1_slice(uint32_t limit)
 			epan_dissect_fill_in_columns(g_p1_edt, false, true);
 			color = fd.color_filter;
 			sev = severity_of(g_p1_edt);
+		}
+		if (g_live) {
+			const conversation_t *c;
+			uint32_t conv = quarantined ? 0 : conversation_of(g_p1_edt, &c);
+			if (!g_live_conv) g_live_conv = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+			g_array_append_val(g_live_conv, conv);
 		}
 
 		if (framenum >= g_emit_from) {
@@ -741,12 +765,6 @@ static void serve_value(const request_t *r)
 	g_free(v);
 }
 
-static uint32_t conversation_of(epan_dissect_t *edt, const conversation_t **c)
-{
-	*c = find_conversation_pinfo_ro(&edt->pi, 0);
-	return *c ? (*c)->conv_index + 1 : 0;
-}
-
 /* The packets the tree refers to ("Response in", "ACK to"), hidden items included, as the
  * packet list of Wireshark marks them (ProtoTree's foreachTreeNode). */
 static uint32_t put_related(buf_t *b, const proto_node *parent)
@@ -807,7 +825,8 @@ static void serve_about(const request_t *r)
 	frame_data *fd = g_peek ? &g_peek_fd : frame_data_sequence_find(cf.provider.frames, r->frame);
 	breadcrumb(2, r->frame);
 	want_afresh(WANTS_ROWS);
-	epan_dissect_t *edt = epan_dissect_new(cf.epan, false, false);
+	/* With a tree, as the rows are: a few columns read differently without one. */
+	epan_dissect_t *edt = epan_dissect_new(cf.epan, true, false);
 	epan_dissect_run(edt, cf.cd_t, &sel.rec, fd, &cf.cinfo);
 	col_fill_in(&edt->pi, true, true);
 	breadcrumb(0, 0);
@@ -830,6 +849,43 @@ static void serve_about(const request_t *r)
 		n++;
 	}
 	put_u32_at(b, n_pos, n);
+	n_pos = b->len;
+	put_u32(b, 0);
+	n = 0;
+	if (c && g_live_conv && !g_pass1_done) {
+		for (unsigned i = g_live_conv->len; i > 0 && i >= c->setup_frame && n < CONVERSATION_FRAMES; i--) {
+			if (g_array_index(g_live_conv, uint32_t, i - 1) != c->conv_index + 1) continue;
+			put_u32(b, i);
+			n++;
+		}
+	}
+	put_u32_at(b, n_pos, n);
+	msg_send(b);
+}
+
+/* The field the byte belongs to: the last one, in tree order, that covers it, as
+ * proto_find_field_from_offset has it. */
+static void serve_field_at(const request_t *r)
+{
+	char *e = sel_load(r->frame, r->file_off);
+	if (e) { send_error(r->req, e); g_free(e); return; }
+	uint32_t id = 0;
+	for (unsigned i = 0; !sel.quarantined && i < sel.nodes->len; i++) {
+		const tnode_t *t = &g_array_index(sel.nodes, tnode_t, i);
+		const field_info *fi = PNODE_FINFO(t->node);
+		if (proto_item_is_hidden(t->node) || proto_item_is_generated(t->node) || !fi->ds_tvb) continue;
+		if (fi->length <= 0 || r->offset < (uint32_t)fi->start ||
+		    r->offset - (uint32_t)fi->start >= (uint32_t)fi->length) continue;
+		if ((uint32_t)get_data_source_index_by_tvb(&sel.edt->pi, fi->ds_tvb) == r->node) id = i + 1;
+	}
+	uint32_t path[256];
+	uint32_t n = 0;
+	for (; id != 0 && n < G_N_ELEMENTS(path); id = g_array_index(sel.nodes, tnode_t, id - 1).parent)
+		path[n++] = id;
+	buf_t *b = msg_begin(PI_MSG_FIELD_AT);
+	put_u32(b, r->req);
+	put_u32(b, n);
+	while (n > 0) put_u32(b, path[--n]);
 	msg_send(b);
 }
 
@@ -903,11 +959,9 @@ static void serve_bytes(const request_t *r)
 		char *err_info = NULL;
 		if (fd && wtap_seek_read(cf.provider.wth, fd->file_off, &sel.rec, &err, &err_info)) {
 			const uint32_t len = (uint32_t)ws_buffer_length(&sel.rec.data);
-			char *name = g_strdup_printf("Frame (%u byte%s)", len, len == 1 ? "" : "s");
 			put_u16(b, 1);
-			put_str(b, name);
+			put_str(b, "Frame");
 			put_bytes(b, len ? ws_buffer_start_ptr(&sel.rec.data) : NULL, len);
-			g_free(name);
 		} else {
 			g_free(err_info);
 			put_u16(b, 0);
@@ -1349,6 +1403,93 @@ static void serve_cmdarg_err_cont(const char *fmt, va_list ap)
 	fprintf(stderr, "\n");
 }
 
+/* ---------- what libwireshark reports to the user ----------
+ *
+ * It does so through a table of routines the program must register: without one, the first
+ * warning (a coloring rule that no longer compiles, a bad line in a key table, a damaged
+ * block in the file) is a call through NULL. */
+
+#define MAX_NOTICES 32u
+static bool g_said_hello; /* the app expects Hello first: notices before it wait */
+static GPtrArray *g_early_notices;
+
+static void send_notice(const char *text)
+{
+	buf_t *b = msg_begin(PI_MSG_NOTICE);
+	put_str(b, text);
+	msg_send(b);
+}
+
+static void notice(char *text)
+{
+	static unsigned n;
+	fprintf(stderr, "packetide-worker: %s\n", text);
+	/* The same trouble in every packet needs saying only so often. */
+	if (n++ < MAX_NOTICES) {
+		if (g_said_hello) {
+			send_notice(text);
+		} else {
+			if (!g_early_notices) g_early_notices = g_ptr_array_new_with_free_func(g_free);
+			g_ptr_array_add(g_early_notices, g_strdup(text));
+		}
+	}
+	g_free(text);
+}
+
+static void report_v(const char *fmt, va_list ap)
+{
+	notice(ws_strdup_vprintf(fmt, ap));
+}
+
+static void report_open(const char *name, int err, bool for_writing)
+{
+	notice(ws_strdup_printf(file_open_error_message(err, for_writing), name));
+}
+
+static void report_read(const char *name, int err)
+{
+	notice(g_strdup_printf("Reading the file \"%s\" failed: %s", name, g_strerror(err)));
+}
+
+static void report_write(const char *name, int err)
+{
+	notice(g_strdup_printf("Writing the file \"%s\" failed: %s", name, g_strerror(err)));
+}
+
+static void report_rename(const char *from, const char *to, int err)
+{
+	notice(g_strdup_printf("Renaming the file \"%s\" to \"%s\" failed: %s", from, to, g_strerror(err)));
+}
+
+static void report_cfile(const char *name, int err, char *err_info)
+{
+	notice(g_strdup_printf("The capture file \"%s\" can't be used: %s%s%s", name, wtap_strerror(err),
+			       err_info ? ": " : "", err_info ? err_info : ""));
+	g_free(err_info);
+}
+
+static void report_cfile_dump_open(const char *name, int err, char *err_info, int file_type _U_)
+{
+	report_cfile(name, err, err_info);
+}
+
+static void report_cfile_write(const char *in _U_, const char *out, int err, char *err_info,
+			       uint64_t framenum _U_, int file_type _U_)
+{
+	report_cfile(out, err, err_info);
+}
+
+static const struct report_message_routines REPORT_ROUTINES = {
+	report_v, report_v, report_open, report_read, report_write, report_rename,
+	report_cfile, report_cfile_dump_open, report_cfile, report_cfile_write, report_cfile,
+};
+
+/* The packet list's columns. The user's own (gui.column.format) may lack one of these or show
+ * another kind of address in it; the app has its columns whatever the profile says. */
+static char COLUMNS_PREF[] =
+	"gui.column.format:\"No.\",\"%m\",\"Time\",\"%t\",\"Source\",\"%s\",\"Destination\",\"%d\","
+	"\"Protocol\",\"%p\",\"Length\",\"%L\",\"Info\",\"%i\"";
+
 /* kind: 0 the files in a folder, 1 everything below a folder, 2 one file */
 typedef struct { uint8_t kind; const char *path; } config_input_t;
 
@@ -1409,6 +1550,9 @@ static void send_hello(void)
 	g_array_free(all, TRUE);
 	g_free(profile);
 	msg_send(b);
+	g_said_hello = true;
+	for (unsigned i = 0; g_early_notices && i < g_early_notices->len; i++)
+		send_notice(g_ptr_array_index(g_early_notices, i));
 }
 
 /* Requests for frames Pass 1 hasn't reached yet wait here. */
@@ -1424,6 +1568,7 @@ static bool handle(request_t *r, uint32_t *available)
 	case PI_REQ_BYTES:
 	case PI_REQ_VALUE:
 	case PI_REQ_ABOUT:
+	case PI_REQ_FIELD_AT:
 		if (!g_peek && (r->frame == 0 || r->frame > cf.count)) {
 			if (g_pass1_done || r->frame == 0) {
 				send_error(r->req, "no such frame");
@@ -1437,6 +1582,8 @@ static bool handle(request_t *r, uint32_t *available)
 			serve_value(r);
 		} else if (r->type == PI_REQ_ABOUT) {
 			serve_about(r);
+		} else if (r->type == PI_REQ_FIELD_AT) {
+			serve_field_at(r);
 		} else {
 			serve_bytes(r);
 		}
@@ -1626,6 +1773,7 @@ packetide_serve_main(int argc, char *argv[])
 	ws_tzset();
 	cmdarg_err_init(serve_cmdarg_err, serve_cmdarg_err_cont);
 	ws_log_init(vcmdarg_err, "Packetide Worker");
+	init_report_message("Packetide", &REPORT_ROUTINES);
 	init_process_policies();
 	relinquish_special_privs_perm();
 
@@ -1656,6 +1804,7 @@ packetide_serve_main(int argc, char *argv[])
 	if (!epan_init(NULL, NULL, true, &app_data)) { fprintf(stderr, "epan_init failed\n"); return deliberate_exit(WS_EXIT_INIT_FAILED); }
 
 	e_prefs *prefs_p = epan_load_settings();
+	prefs_o = g_slist_prepend(prefs_o, COLUMNS_PREF);
 	for (GSList *it = prefs_o; it; it = it->next) {
 		char *errmsg = NULL;
 		if (prefs_set_pref((char *)it->data, &errmsg) != PREFS_SET_OK) {
@@ -1668,7 +1817,7 @@ packetide_serve_main(int argc, char *argv[])
 
 	char *cerr = NULL;
 	if (!color_filters_init(&cerr, NULL, application_configuration_environment_prefix())) {
-		fprintf(stderr, "coloring rules: %s\n", cerr ? cerr : "unavailable");
+		notice(g_strdup_printf("The coloring rules can't be read: %s", cerr ? cerr : "unavailable"));
 		g_free(cerr);
 	}
 	if (!color_filters_used()) fprintf(stderr, "packetide-worker: no coloring rules loaded\n");
@@ -1733,6 +1882,8 @@ packetide_serve_main(int argc, char *argv[])
 	uint32_t available = 0;
 	bool running = true;
 	while (running) {
+		/* Names an external resolver has found meanwhile. */
+		if (gbl_resolv_flags.network_name || gbl_resolv_flags.maxmind_geoip) host_name_lookup_process();
 		/* Answer everything that's waiting before the next slice. */
 		request_t *r;
 		while (running && (r = g_async_queue_try_pop(g_requests)) != NULL) running = handle(r, &available);

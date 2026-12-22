@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 9u
+#define PACKETIDE_IPC_VERSION 10u
 
 /* app -> worker */
 enum {
@@ -29,6 +29,8 @@ enum {
 	PI_REQ_VALUE = 0x0A,        /* as PI_REQ_TREE, for one node: its whole value (a label is cut at
 	                               ITEM_LABEL_LENGTH) and the filter that selects it */
 	PI_REQ_ABOUT = 0x0B,        /* u32 req, u32 frame, u64 file_off: what the packet belongs to */
+	PI_REQ_FIELD_AT = 0x0C,     /* u32 req, u32 frame, u64 file_off, u32 data source, u32 offset:
+	                               the field that byte belongs to */
 };
 
 /* worker -> app */
@@ -55,7 +57,13 @@ enum {
 	PI_MSG_ABOUT = 0x8D,        /* u32 req, u32 frame, u32 conversation (0 = none), u32 its first
 	                               frame, u32 its last, u32 n, n x (u32 related frame, u8
 	                               ft_framenum_type), 4 x str filter (source, destination, protocol,
-	                               info; "": none), u32 n, n x (str name, str filter) */
+	                               info; "": none), u32 n, n x (str name, str filter), u32 n,
+	                               n x u32 frame (a live capture: the conversation's packets so
+	                               far, the last CONVERSATION_FRAMES of them) */
+	PI_MSG_FIELD_AT = 0x8F,     /* u32 req, u32 n, n x u32 node id: from the root to the field
+	                               (n = 0: none) */
+	PI_MSG_NOTICE = 0x8E,       /* str text: a warning of libwireshark's for the user (a bad line in
+	                               the profile, a damaged part of the file); the session goes on */
 };
 
 /*

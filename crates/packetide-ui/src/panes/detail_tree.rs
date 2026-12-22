@@ -175,6 +175,8 @@ pub enum DetailEvent {
         hovered: Option<Span>,
     },
     Menu(FieldMenu),
+    /// Something the user asked for didn't work out, or not wholly.
+    Problem(SharedString),
 }
 
 /// The field a context menu was asked for.
@@ -185,6 +187,7 @@ pub struct FieldMenu {
     /// As much of its value as the label has.
     pub value: String,
     pub abbrev: String,
+    pub has_children: bool,
     pub at: Point<Pixels>,
 }
 
@@ -195,6 +198,7 @@ impl FieldMenu {
             label: it.label.clone(),
             value: label_value(&it.label).to_string(),
             abbrev: it.abbrev.clone(),
+            has_children: it.has_children,
             at,
         }
     }
@@ -253,6 +257,10 @@ pub struct DetailTree {
     /// Field names of open subtrees, carried to the next packet.
     remember: HashSet<String>,
     expand_all: bool,
+    /// Subtrees to open all the way down, as they load.
+    expand_under: HashSet<u32>,
+    /// The field to select once it has loaded, and what it is in: ids from the root down.
+    reveal: Vec<u32>,
     provisional: bool,
     error: Option<String>,
     started: Instant,
@@ -278,6 +286,8 @@ impl DetailTree {
             open: HashSet::new(),
             remember: HashSet::new(),
             expand_all: false,
+            expand_under: HashSet::new(),
+            reveal: Vec::new(),
             provisional: false,
             error: None,
             started: Instant::now(),
@@ -327,6 +337,8 @@ impl DetailTree {
         self.provisional = false;
         self.error = None;
         self.expand_all = false;
+        self.expand_under.clear();
+        self.reveal.clear();
         self.started = Instant::now();
         self.dissect = dissect;
         self.selected = s;
@@ -373,12 +385,18 @@ impl DetailTree {
         let Some(kids) = self.kids.get(&parent) else {
             return;
         };
+        let under = self.expand_under.contains(&parent);
         let want: Vec<u32> = kids
             .iter()
-            .filter(|k| k.has_children && (self.expand_all || self.remember.contains(&k.abbrev)))
+            .filter(|k| {
+                k.has_children && (self.expand_all || under || self.remember.contains(&k.abbrev))
+            })
             .map(|k| k.id)
             .collect();
         for id in want {
+            if under {
+                self.expand_under.insert(id);
+            }
             self.open.insert(id);
             if self.kids.contains_key(&id) {
                 self.reopen(id);
@@ -437,6 +455,7 @@ impl DetailTree {
                     }
                     Err(e) => this.error = Some(e.to_string()),
                 }
+                this.keep_revealing(cx);
                 cx.notify();
             });
         }));
@@ -459,12 +478,94 @@ impl DetailTree {
         let Some(ask) = self.ask_value(node, TREE_TIMEOUT) else {
             return cx.write_to_clipboard(ClipboardItem::new_string(short));
         };
-        cx.spawn(async move |_, cx| {
+        cx.spawn(async move |this, cx| {
             let v = cx.background_spawn(async move { ask() }).await;
+            let whole = v.is_ok();
             let v = v.map_or(short, |v| v.value);
             cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string(v)));
+            if !whole {
+                let _ = this.update(cx, |_, cx| {
+                    cx.emit(DetailEvent::Problem(
+                        "The dissection engine didn't give the whole value. What is shown of it was copied.".into(),
+                    ))
+                });
+            }
         })
         .detach();
+    }
+
+    /// Selects the field that byte `offset` of data source `source` belongs to, as a click on
+    /// the byte does in Wireshark.
+    pub fn pick_byte(&mut self, source: usize, offset: usize, cx: &mut Context<Self>) {
+        let (Some(d), Some(sel)) = (self.dissect.clone(), self.selected.as_ref()) else {
+            return;
+        };
+        let (frame, off, g) = (sel.frame, sel.peek, self.sel_gen);
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let r = cx
+                .background_spawn(async move {
+                    d.engine.field_at(frame, off, source, offset, TREE_TIMEOUT)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sel_gen == g
+                    && let Ok(path) = r
+                {
+                    this.reveal = path;
+                    this.keep_revealing(cx);
+                }
+            });
+        }));
+    }
+
+    /// Opens what the field to reveal is in, level by level as it loads, then selects it.
+    fn keep_revealing(&mut self, cx: &mut Context<Self>) {
+        let Some((field, above)) = self.reveal.split_last() else {
+            return;
+        };
+        let (field, above) = (*field, above.to_vec());
+        for id in above {
+            if !self.kids.contains_key(&id) {
+                self.open.insert(id);
+                return self.fetch(id, cx);
+            }
+            self.open.insert(id);
+        }
+        self.reveal.clear();
+        let Some(it) = self.find(field).cloned() else {
+            return;
+        };
+        let at = self
+            .rows()
+            .iter()
+            .position(|r| self.item(*r).is_some_and(|i| i.id == field));
+        if let Some(at) = at {
+            self.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
+        }
+        self.pick(&it, cx);
+    }
+
+    /// Opens or closes `node` and everything below it.
+    pub fn set_under(&mut self, node: u32, open: bool, cx: &mut Context<Self>) {
+        self.toggled = None;
+        let mut todo = vec![node];
+        while let Some(id) = todo.pop() {
+            if open {
+                self.open.insert(id);
+                self.expand_under.insert(id);
+                self.fetch(id, cx);
+            } else {
+                self.open.remove(&id);
+                self.expand_under.remove(&id);
+                if let Some(it) = self.find(id) {
+                    let abbrev = it.abbrev.clone();
+                    self.remember.remove(&abbrev);
+                }
+            }
+            let kids = self.kids.get(&id).into_iter().flatten();
+            todo.extend(kids.filter(|k| k.has_children).map(|k| k.id));
+        }
+        cx.notify();
     }
 
     /// The context menu of the picked field, from the keyboard.
@@ -501,6 +602,7 @@ impl DetailTree {
             }
         } else {
             self.open.clear();
+            self.expand_under.clear();
             self.remember.clear();
         }
         cx.notify();

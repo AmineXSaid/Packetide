@@ -6,7 +6,7 @@ mod context;
 mod menus;
 mod welcome;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -56,6 +56,8 @@ enum Ifaces {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Look {
     Empty,
+    /// libwireshark hasn't said yet.
+    Checking,
     Valid,
     /// Runs, but there is something to know about it.
     Warn,
@@ -247,6 +249,17 @@ async fn scan_locally(
     });
 }
 
+/// What [`Shell::keep_related`] asked with.
+#[derive(Clone, Copy, PartialEq)]
+struct AboutState {
+    frame: u64,
+    incarnation: u64,
+    reached: bool,
+    done: bool,
+    /// Packets dissected; more of them may belong to the conversation.
+    rows: u64,
+}
+
 struct Autocomplete {
     items: Vec<Completion>,
     /// The one picked with the arrow keys: Enter takes it, and applies the filter otherwise.
@@ -287,7 +300,10 @@ pub struct Shell {
     /// selected packet's details.
     details_failed: Option<(u64, bool)>,
     /// The packet whose conversation was last asked for, and what the worker knew then.
-    about_state: Option<(u64, u64, bool, bool)>,
+    about_state: Option<AboutState>,
+    /// A question about it is on its way; and when the last one was asked.
+    asking: bool,
+    asked_at: Instant,
     ac: Option<Autocomplete>,
     /// libwireshark's verdict on the filter text it was asked about.
     wcheck: Option<(String, FilterCheck)>,
@@ -310,12 +326,23 @@ pub struct Shell {
     context: Option<context::ContextMenu>,
     /// Alt went down and nothing else has happened since.
     alt_alone: bool,
+    /// The modifier keys held now.
+    modifiers: Modifiers,
     /// Traffic on each interface, by dumpcap's name; collected while the start page is open.
     rates: HashMap<String, Rate>,
     stats: Option<(DumpcapStats, Task<()>)>,
 
     pending_error: Option<(String, bool)>,
     pending_toast: Option<PathBuf>,
+    /// What libwireshark warned about while reading this capture, and what is still to be
+    /// shown of it. The same warning isn't shown for every file: most are about the profile.
+    notices: Vec<String>,
+    /// A file to read again once it is complete.
+    pending_reload: Option<std::sync::Weak<Capture>>,
+    pending_notices: Vec<String>,
+    told: HashSet<String>,
+    /// dumpcap is being started for this capture.
+    starting: Option<u64>,
     /// Npcap refused the capture (admin-only mode): offer to restart elevated on this interface.
     pending_elevate: Option<String>,
     /// Interface to start capturing on once dumpcap has listed interfaces (`--capture`).
@@ -380,6 +407,11 @@ impl Shell {
 
         let subs = vec![
             cx.observe_window_appearance(window, |_, _, cx| theme::apply(cx)),
+            // Alt+Tab: the other window gets the rest of the keys.
+            cx.observe_window_activation(window, |this, _, _| {
+                this.alt_alone = false;
+                this.modifiers = Modifiers::default();
+            }),
             cx.subscribe_in(
                 &details,
                 window,
@@ -391,12 +423,21 @@ impl Shell {
                             .update(cx, |x, cx| x.set_marks(picked, hovered, cx));
                         cx.notify();
                     }
+                    DetailEvent::Problem(why) => {
+                        window.push_notification(Notification::warning(why.clone()), cx)
+                    }
                 },
             ),
-            cx.subscribe_in(&hex, window, |this, _, ev: &HexEvent, window, cx| {
-                let HexEvent::Menu(at) = ev;
-                this.open_bytes_menu(*at, window, cx)
-            }),
+            cx.subscribe_in(
+                &hex,
+                window,
+                |this, _, ev: &HexEvent, window, cx| match *ev {
+                    HexEvent::Menu(at) => this.open_bytes_menu(at, window, cx),
+                    HexEvent::Byte(source, at) => {
+                        this.details.update(cx, |d, cx| d.pick_byte(source, at, cx))
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &table,
                 window,
@@ -451,6 +492,8 @@ impl Shell {
             applied: None,
             details_failed: None,
             about_state: None,
+            asking: false,
+            asked_at: Instant::now(),
             ac: None,
             wcheck: None,
             explained: None,
@@ -470,10 +513,16 @@ impl Shell {
             menu: None,
             context: None,
             alt_alone: false,
+            modifiers: Modifiers::default(),
             rates: HashMap::new(),
             stats: None,
             pending_error: None,
             pending_toast: None,
+            notices: Vec::new(),
+            pending_reload: None,
+            pending_notices: Vec::new(),
+            told: HashSet::new(),
+            starting: None,
             pending_elevate: None,
             capture_on_ready: None,
             wake,
@@ -565,6 +614,8 @@ impl Shell {
         self.details_failed = None;
         self.about_state = None;
         self.context = None;
+        self.notices.clear();
+        self.pending_notices.clear();
         self.wcheck = None;
         self._wcheck_task = None;
         self.note = None;
@@ -645,6 +696,8 @@ impl Shell {
     }
 
     fn open_now(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        // A capture still starting gives way.
+        self.starting = None;
         // Opening the open file again: its cache must be free first, or the new engine would
         // have to dissect the file from scratch. Whatever happens next, this capture goes.
         if let Some(c) = &self.capture
@@ -778,10 +831,65 @@ impl Shell {
         }
     }
 
+    /// Another program is still writing the file: reads it again once it has been left alone
+    /// for a while.
+    fn reload_when_complete(&mut self, c: &Arc<Capture>) {
+        self.say(
+            NoteKind::Warn,
+            "Another program is still writing this file. It is read again once it is complete.",
+        );
+        self.pending_reload = Some(Arc::downgrade(c));
+    }
+
+    fn watch_for_completion(
+        &mut self,
+        c: std::sync::Weak<Capture>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const QUIET: u32 = 3;
+        cx.spawn_in(window, async move |this, cx| {
+            let (mut last, mut quiet) = (None, 0);
+            while quiet < QUIET {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let Some(path) = c.upgrade().map(|c| c.path.clone()) else {
+                    return;
+                };
+                let m = cx.background_spawn(async move { std::fs::metadata(path) });
+                let now = m.await.ok().map(|m| (m.len(), m.modified().ok()));
+                quiet = if now.is_some() && now == last {
+                    quiet + 1
+                } else {
+                    0
+                };
+                last = now;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                let Some(c) = c.upgrade() else { return };
+                if this.capture.as_ref().is_some_and(|n| Arc::ptr_eq(n, &c)) {
+                    this.open_now(c.path.clone(), window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Collects what libwireshark has warned about.
+    fn hear_notices(&mut self, c: &Capture) {
+        let Some(d) = c.dissection() else { return };
+        for n in d.engine.take_notices() {
+            if self.told.insert(n.clone()) {
+                self.pending_notices.push(n.clone());
+            }
+            self.notices.push(n);
+        }
+    }
+
     fn on_wake(&mut self, cx: &mut Context<Self>) {
         let Some(c) = self.capture.clone() else {
             return;
         };
+        self.hear_notices(&c);
         self.check_loaded(&c);
         self.restore_selection(&c, cx);
         if !c.is_indexing() {
@@ -828,6 +936,7 @@ impl Shell {
                         );
                     }
                 }
+                OpenState::Changed => self.reload_when_complete(&c),
                 OpenState::Cancelled | OpenState::Indexing => {}
             }
         }
@@ -928,30 +1037,50 @@ impl Shell {
     }
 
     /// Asks what the selected packet belongs to, for the marks in the packet list: once it is
-    /// dissected, and again when the whole file is known (a reply may come later).
+    /// dissected, and again as more of the capture is known (a reply may come later).
     fn keep_related(&mut self, cx: &mut Context<Self>) {
         let sel = self.table.read(cx).state.borrow().selected;
         let now = sel.zip(self.dissection()).map(|(f, d)| {
             let e = &d.engine;
-            (f, e.incarnation(), e.reached(f), e.session_done())
+            AboutState {
+                frame: f,
+                incarnation: e.incarnation(),
+                reached: e.reached(f),
+                done: e.session_done(),
+                rows: if e.session_done() { 0 } else { e.rows() },
+            }
         });
         if now == self.about_state {
             return;
         }
+        // Only the count is another one: no hurry.
+        let same = |a: &AboutState, b: &AboutState| {
+            AboutState { rows: 0, ..*a } == AboutState { rows: 0, ..*b }
+        };
+        if let (Some(a), Some(b)) = (&now, &self.about_state)
+            && same(a, b)
+            && (self.asking || self.asked_at.elapsed() < Duration::from_millis(500))
+        {
+            return;
+        }
         self.about_state = now;
-        let (Some((f, _, reached, _)), Some(d)) = (now, self.dissection()) else {
+        let (Some(asked), Some(d)) = (now, self.dissection()) else {
             self.table.read(cx).state.borrow_mut().related = None;
             return;
         };
-        if !reached {
+        if !asked.reached {
             return;
         }
+        let f = asked.frame;
+        self.asking = true;
+        self.asked_at = Instant::now();
         cx.spawn(async move |this, cx| {
             let r = cx
                 .background_spawn(async move { d.engine.about(f, None, Duration::from_secs(60)) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.about_state == now {
+                if this.about_state.as_ref().is_some_and(|n| same(n, &asked)) {
+                    this.asking = false;
                     this.table.update(cx, |t, cx| {
                         t.state.borrow_mut().related = r.ok().map(|a| Related::new(f, a));
                         cx.notify();
@@ -1914,17 +2043,41 @@ impl Shell {
         self.last_iface = Some(idx);
         window.close_all_dialogs(cx);
         let label = iface_label(&iface);
-        match Capture::open_live(&dc, &iface.name, &label, self.waker()) {
-            Ok(c) => {
-                self.attach(c, true, window, cx);
-            }
-            Err(e) => {
-                window.push_notification(
-                    Notification::error(format!("Capture didn't start: {e}")),
-                    cx,
-                );
-            }
-        }
+        let id = self.next_gen();
+        self.starting = Some(id);
+        cx.notify();
+        // Starting dumpcap takes seconds where a driver or a virus scanner is slow.
+        let wake = self.waker();
+        cx.spawn_in(window, async move |this, cx| {
+            let r = cx
+                .background_spawn(async move { Capture::open_live(&dc, &iface.name, &label, wake) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Another file or capture was opened meanwhile: this one ends with `r`.
+                if this.starting != Some(id) {
+                    return;
+                }
+                this.starting = None;
+                match r {
+                    Ok(c) => this.attach(c, true, window, cx),
+                    Err(e) => window.push_notification(
+                        Notification::error(format!("Capture didn't start: {e}")),
+                        cx,
+                    ),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(1)).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.starting == Some(id) {
+                    window.push_notification(Notification::info("Starting the capture…"), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn act_capture_options(
@@ -1935,25 +2088,33 @@ impl Shell {
     ) {
         let this = cx.entity().downgrade();
         let sel = std::rc::Rc::new(std::cell::Cell::new(self.last_iface.unwrap_or(0)));
-        window.open_dialog(cx, move |dialog, _window, cx| {
+        // The list is one stop for Tab; the arrow keys choose in it.
+        let focus = cx.focus_handle();
+        let scroll = ScrollHandle::new();
+        scroll.scroll_to_item(sel.get());
+        window.focus(&focus, cx);
+        window.open_dialog(cx, move |dialog, window, cx| {
             let p = palette();
             let Some(shell) = this.upgrade() else {
                 return dialog;
             };
             let note =
                 |t: SharedString| vec![div().text_color(p.secondary).child(t).into_any_element()];
-            let (rows, can_start): (Vec<AnyElement>, bool) = match &shell.read(cx).ifaces {
-                Ifaces::Loading => (note("Looking for interfaces…".into()), false),
-                Ifaces::Unavailable(m) => (note(m.clone().into()), false),
-                Ifaces::Ready(list) if list.is_empty() => (note(NO_INTERFACES.into()), false),
+            let (rows, count): (Vec<AnyElement>, usize) = match &shell.read(cx).ifaces {
+                Ifaces::Loading => (note("Looking for interfaces…".into()), 0),
+                Ifaces::Unavailable(m) => (note(m.clone().into()), 0),
+                Ifaces::Ready(list) if list.is_empty() => (note(NO_INTERFACES.into()), 0),
                 Ifaces::Ready(list) => (
                     list.iter()
                         .enumerate()
                         .map(|(i, f)| {
                             let active = sel.get() == i;
                             let (sel2, this2) = (sel.clone(), this.clone());
-                            pressable(("iface", i), cx)
+                            h_flex()
+                                .id(("iface", i))
                                 .relative()
+                                .flex_none()
+                                .cursor_pointer()
                                 .h(px(36.0))
                                 .px_3()
                                 .gap_3()
@@ -1993,11 +2154,14 @@ impl Shell {
                                 .into_any_element()
                         })
                         .collect(),
-                    true,
+                    list.len(),
                 ),
             };
+            let can_start = count > 0;
             let (this3, sel4) = (this.clone(), sel.clone());
             let (this5, sel5) = (this.clone(), sel.clone());
+            let (sel6, scroll6) = (sel.clone(), scroll.clone());
+            let focused = focus.is_focused(window);
             tide_dialog(dialog, "Start a capture")
                 .w(px(520.0))
                 .on_ok(move |_, window, cx| {
@@ -2017,8 +2181,33 @@ impl Shell {
                         .child(
                             v_flex()
                                 .id("iface-list")
+                                .track_focus(&focus.clone().tab_index(0).tab_stop(true))
+                                .track_scroll(&scroll)
                                 .max_h(px(360.0))
                                 .overflow_y_scroll()
+                                .border_1()
+                                .border_color(if focused && can_start {
+                                    p.focus
+                                } else {
+                                    transparent_black()
+                                })
+                                .on_key_down(move |ev, window, cx| {
+                                    let Some(last) = count.checked_sub(1) else {
+                                        return;
+                                    };
+                                    let at = sel6.get();
+                                    let to = match ev.keystroke.key.as_str() {
+                                        "down" => (at + 1).min(last),
+                                        "up" => at.saturating_sub(1),
+                                        "home" => 0,
+                                        "end" => last,
+                                        _ => return,
+                                    };
+                                    cx.stop_propagation();
+                                    sel6.set(to);
+                                    scroll6.scroll_to_item(to);
+                                    window.refresh();
+                                })
                                 .children(rows),
                         ),
                 )
@@ -2228,6 +2417,20 @@ impl Shell {
                 cx,
             );
         }
+        if let Some(c) = self.pending_reload.take() {
+            self.watch_for_completion(c, window, cx);
+        }
+        if !self.pending_notices.is_empty() {
+            let all = std::mem::take(&mut self.pending_notices);
+            let mut text = all.iter().take(2).cloned().collect::<Vec<_>>().join("\n");
+            if all.len() > 2 {
+                text.push_str("\nAll of them are listed in the status bar.");
+            }
+            window.push_notification(
+                Notification::warning(text).title("Warning from Wireshark's libraries"),
+                cx,
+            );
+        }
         if let Some(path) = self.pending_toast.take() {
             window.push_notification(
                 Notification::success(format!(
@@ -2243,7 +2446,9 @@ impl Shell {
                         .small()
                         .label("Show in folder")
                         .on_click(move |_, _, cx| cx.reveal_path(&path))
-                }),
+                })
+                // A toast with a button stays unless told not to.
+                .autohide(true),
                 cx,
             );
         }

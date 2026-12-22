@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 9;
+pub const IPC_VERSION: u32 = 10;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -26,6 +26,7 @@ mod tag {
     pub const ROWS: u8 = 0x09;
     pub const VALUE: u8 = 0x0A;
     pub const ABOUT: u8 = 0x0B;
+    pub const FIELD_AT: u8 = 0x0C;
 
     pub const HELLO: u8 = 0x81;
     pub const SLICE: u8 = 0x82;
@@ -40,6 +41,8 @@ mod tag {
     pub const ROWS_REPLY: u8 = 0x8B;
     pub const VALUE_REPLY: u8 = 0x8C;
     pub const ABOUT_REPLY: u8 = 0x8D;
+    pub const NOTICE: u8 = 0x8E;
+    pub const FIELD_AT_REPLY: u8 = 0x8F;
 }
 
 /// Frame numbers are 1-based, as in Wireshark.
@@ -100,6 +103,14 @@ pub enum Request {
         frame: u32,
         file_off: u64,
     },
+    /// The field that byte `offset` of data source `source` belongs to.
+    FieldAt {
+        req: u32,
+        frame: u32,
+        file_off: u64,
+        source: u32,
+        offset: u32,
+    },
     Quit,
 }
 
@@ -135,6 +146,8 @@ pub struct About {
     pub columns: [String; 4],
     /// Filters for the conversations it is in: (name, filter).
     pub conversations: Vec<(String, String)>,
+    /// Only while a live capture runs: the conversation's packets so far, or the last 20,000.
+    pub members: Vec<u32>,
 }
 
 /// How a frame is related to the one that refers to it (`ft_framenum_type`).
@@ -305,6 +318,14 @@ pub enum Message {
         frame: u32,
         about: About,
     },
+    /// Node ids from the root of the tree to the field; empty for none.
+    FieldAt {
+        req: u32,
+        path: Vec<u32>,
+    },
+    /// A warning of libwireshark's for the user: a bad line in the profile, a damaged part of
+    /// the file. The session goes on.
+    Notice(String),
     /// `req` 0 means the error is about Pass 1 / the session itself.
     Error {
         req: u32,
@@ -447,6 +468,21 @@ impl Request {
                 w.u32(*req).u32(*frame).u64(*file_off);
                 w
             }
+            Request::FieldAt {
+                req,
+                frame,
+                file_off,
+                source,
+                offset,
+            } => {
+                let mut w = W::new(tag::FIELD_AT);
+                w.u32(*req)
+                    .u32(*frame)
+                    .u64(*file_off)
+                    .u32(*source)
+                    .u32(*offset);
+                w
+            }
             Request::Quit => W::new(tag::QUIT),
         };
         w.finish()
@@ -505,6 +541,13 @@ impl Request {
                 req: c.u32()?,
                 frame: c.u32()?,
                 file_off: c.u64()?,
+            },
+            tag::FIELD_AT => Request::FieldAt {
+                req: c.u32()?,
+                frame: c.u32()?,
+                file_off: c.u64()?,
+                source: c.u32()?,
+                offset: c.u32()?,
             },
             tag::QUIT => Request::Quit,
             t => return Err(bad(format!("unknown request type {t:#x}"))),
@@ -677,6 +720,23 @@ impl Message {
                 for (name, filter) in &about.conversations {
                     w.str(name).str(filter);
                 }
+                w.u32(about.members.len() as u32);
+                for f in &about.members {
+                    w.u32(*f);
+                }
+                w
+            }
+            Message::FieldAt { req, path } => {
+                let mut w = W::new(tag::FIELD_AT_REPLY);
+                w.u32(*req).u32(path.len() as u32);
+                for id in path {
+                    w.u32(*id);
+                }
+                w
+            }
+            Message::Notice(text) => {
+                let mut w = W::new(tag::NOTICE);
+                w.str(text);
                 w
             }
             Message::Error { req, message } => {
@@ -911,6 +971,8 @@ impl Message {
                 for _ in 0..n {
                     conversations.push((c.str()?, c.str()?));
                 }
+                let n = c.count(4)?;
+                let members = (0..n).map(|_| c.u32()).collect::<io::Result<_>>()?;
                 let about = About {
                     conversation,
                     first,
@@ -918,9 +980,17 @@ impl Message {
                     related,
                     columns,
                     conversations,
+                    members,
                 };
                 Message::About { req, frame, about }
             }
+            tag::FIELD_AT_REPLY => {
+                let req = c.u32()?;
+                let n = c.count(4)?;
+                let path = (0..n).map(|_| c.u32()).collect::<io::Result<_>>()?;
+                Message::FieldAt { req, path }
+            }
+            tag::NOTICE => Message::Notice(c.str()?),
             tag::ERROR => Message::Error {
                 req: c.u32()?,
                 message: c.str()?,

@@ -211,6 +211,9 @@ struct Shared {
     last_frame: AtomicU32,
     /// The worker couldn't open the capture.
     refused: AtomicBool,
+    /// libwireshark's warnings: all so far (a restarted worker repeats them), and how many of
+    /// them [`Engine::take_notices`] has given out.
+    notices: Mutex<(Vec<String>, usize)>,
     /// The cache record of a finished Pass 1: (frames, the capture's stamp).
     saved: Mutex<Option<(u64, Option<String>)>>,
     /// The cache record has Pass 0's hash.
@@ -242,7 +245,10 @@ impl Engine {
         cfg.capture = std::path::absolute(&cfg.capture)?;
         cfg.cache_dir = std::path::absolute(&cfg.cache_dir)?;
         let root = cfg.cache_dir.clone();
-        std::fs::create_dir_all(&root)?;
+        std::fs::create_dir_all(&root).map_err(|e| {
+            let what = format!("the cache folder {} can't be created: {e}", root.display());
+            io::Error::new(e.kind(), what)
+        })?;
         let mut n = current_session(&root);
         let mut dir = session_dir(&root, n);
         // The folder is ours only while we hold its lock: another engine on the same file
@@ -252,12 +258,16 @@ impl Engine {
             // than dissect the file again. (Engine::close frees the lock at once.)
             let t = std::time::Instant::now();
             loop {
-                match lock_session(&dir)? {
-                    Some(l) => break Some(l),
-                    None if t.elapsed() < Duration::from_millis(100) => {
+                match lock_session(&dir) {
+                    // Another window may tidy the folder away at any point: then it isn't
+                    // the one others would find.
+                    Ok(Some(l)) => break dir.join("lock").exists().then_some(l),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => break None,
+                    Err(e) => return Err(e),
+                    Ok(None) if t.elapsed() < Duration::from_millis(100) => {
                         std::thread::sleep(Duration::from_millis(10))
                     }
-                    None => break None,
+                    Ok(None) => break None,
                 }
             }
         } else {
@@ -330,6 +340,7 @@ impl Engine {
             last_frame: AtomicU32::new(meta.as_ref().map_or(0, |m| m.last_frame)),
             saved: Mutex::new(None),
             refused: AtomicBool::new(false),
+            notices: Mutex::default(),
             hash_recorded: AtomicBool::new(false),
             stamp,
             sdir: Mutex::new(dir.clone()),
@@ -438,6 +449,15 @@ impl Engine {
         v.sort_unstable();
         v.dedup();
         v
+    }
+
+    /// What libwireshark has warned about since this was last asked: a bad line in the
+    /// profile, a coloring rule that doesn't compile, a damaged part of the file.
+    pub fn take_notices(&self) -> Vec<String> {
+        let mut g = self.s.notices.lock().unwrap();
+        let (all, given) = &mut *g;
+        let from = std::mem::replace(given, all.len());
+        all[from..].to_vec()
     }
 
     /// Canonical protocol filter names by dense id (from the worker's registry).
@@ -587,6 +607,34 @@ impl Engine {
                 ..Default::default()
             }),
             Message::About { about, .. } => Ok(about),
+            other => Err(self.request_error(other, peek)),
+        }
+    }
+
+    /// The field of `frame`'s open tree that byte `offset` of its data source `source` belongs
+    /// to: node ids from the root down, empty for none.
+    pub fn field_at(
+        &self,
+        frame: u64,
+        at: Option<u64>,
+        source: usize,
+        offset: usize,
+        timeout: Duration,
+    ) -> io::Result<Vec<u32>> {
+        let peek = match *self.s.tree_src.lock().unwrap() {
+            Some((f, peek)) if f == frame => peek,
+            _ => return Err(io::Error::other("the packet's tree isn't open")),
+        };
+        let file_off = self.peek_offset(peek, at)?;
+        let m = self.s.call(peek, timeout, |req| Request::FieldAt {
+            req,
+            frame: frame as u32 + 1,
+            file_off,
+            source: source as u32,
+            offset: offset as u32,
+        })?;
+        match m {
+            Message::FieldAt { path, .. } => Ok(path),
             other => Err(self.request_error(other, peek)),
         }
     }
@@ -1034,6 +1082,10 @@ impl Shared {
                     .lock()
                     .unwrap()
                     .insert(req, Pending::Filter(sink));
+                // Closed meanwhile: whoever failed the others didn't see this one.
+                if self.shutting_down.load(Ordering::Acquire) {
+                    self.fail_pending("the capture was closed");
+                }
             }
             (
                 Some(Pending::Filter(mut sink)),
@@ -1319,6 +1371,10 @@ impl Shared {
                     }
                     Ok(())
                 }
+                Message::Notice(text) => {
+                    self.notice(text);
+                    Ok(())
+                }
                 Message::Slice { first, rows } => self.on_slice(first, rows),
                 Message::Pass1Done { frames } => self.on_pass1_done(frames),
                 Message::Error { req: 0, message } => {
@@ -1338,6 +1394,7 @@ impl Shared {
                 | Message::Rows { req, .. }
                 | Message::Value { req, .. }
                 | Message::About { req, .. }
+                | Message::FieldAt { req, .. }
                 | Message::Error { req, .. } => {
                     self.route(req, m);
                     Ok(())
@@ -1355,6 +1412,13 @@ impl Shared {
         }
         self.on_crash();
         self.wake();
+    }
+
+    fn notice(&self, text: String) {
+        let mut g = self.notices.lock().unwrap();
+        if !g.0.contains(&text) {
+            g.0.push(text);
+        }
     }
 
     /// Records the worker's ABI; true if sidecars on disk came from a different one.
@@ -1558,6 +1622,7 @@ impl Shared {
                 | Message::Bytes { req, .. }
                 | Message::Value { req, .. }
                 | Message::About { req, .. }
+                | Message::FieldAt { req, .. }
                 | Message::Error { req, .. } => {
                     self.peek.lock().unwrap().reqs.retain(|&r| r != req);
                     self.route(req, m)

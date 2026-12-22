@@ -393,8 +393,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let m = ev.modifiers;
+        // Not where Alt is what is left of AltGr or of Alt+Shift.
+        let before = std::mem::replace(&mut self.modifiers, m);
         if m == Modifiers::alt() {
-            self.alt_alone = true;
+            // (One press can be told of twice.)
+            self.alt_alone |= !before.modified();
         } else if std::mem::take(&mut self.alt_alone) && !m.modified() {
             self.toggle_menu_bar(window, cx);
         }

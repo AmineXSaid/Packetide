@@ -78,6 +78,50 @@ fn item(
         .on_click(move |_, window, cx| f(window, cx))
 }
 
+/// "2 bytes".
+fn bytes(n: usize) -> String {
+    format!(
+        "{} byte{}",
+        thousands(n as u64),
+        if n == 1 { "" } else { "s" }
+    )
+}
+
+/// One item per way of copying `data`.
+fn copy_bytes(mut m: PopupMenu, data: &Arc<Vec<u8>>, range: std::ops::Range<usize>) -> PopupMenu {
+    for (label, how) in CopyAs::ALL {
+        let (data, range) = (data.clone(), range.clone());
+        m = m.item(item(label, true, move |_, cx| {
+            let text = hex_view::copy_text(&data[range.clone()], how);
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }));
+    }
+    m
+}
+
+/// Conversation Filter: one item per conversation the packet belongs to.
+fn conversation_menu(
+    m: PopupMenu,
+    shell: &WeakEntity<Shell>,
+    conversations: Vec<(String, String)>,
+    window: &mut Window,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    if conversations.is_empty() {
+        return m.item(item("Conversation Filter", false, |_, _| {}));
+    }
+    let shell = shell.clone();
+    m.submenu("Conversation Filter", window, cx, move |mut m, _, _| {
+        for (name, filter) in &conversations {
+            let (shell, filter) = (shell.clone(), filter.clone());
+            m = m.item(item(name.clone(), true, move |window, cx| {
+                let _ = shell.update(cx, |s, cx| s.use_filter(&filter, true, window, cx));
+            }));
+        }
+        m
+    })
+}
+
 fn copy(label: &'static str, text: Option<String>) -> PopupMenuItem {
     let enabled = text.as_ref().is_some_and(|t| !t.is_empty());
     item(label, enabled, move |_, cx| {
@@ -220,7 +264,10 @@ impl Shell {
         let filter = match col {
             order::NO => own("frame.number"),
             order::TIME => own("frame.time_relative"),
-            order::DELTA => own("frame.time_delta_displayed"),
+            // Since the packet shown before: which one that is changes with the filter, and
+            // without one it is simply the one before.
+            order::DELTA if self.applied.is_some() => own("frame.time_delta_displayed"),
+            order::DELTA => own("frame.time_delta"),
             order::LENGTH => own("frame.len"),
             order::SRC => about.columns[0].clone(),
             order::DST => about.columns[1].clone(),
@@ -231,21 +278,7 @@ impl Shell {
         let shell = cx.weak_entity();
         self.open_context(at, window, cx, move |m, window, cx| {
             let m = filter_menus(m, &shell, &filter, &current, window, cx);
-            let conversations = about.conversations;
-            let m = if conversations.is_empty() {
-                m.item(item("Conversation Filter", false, |_, _| {}))
-            } else {
-                m.submenu("Conversation Filter", window, cx, move |mut m, _, _| {
-                    for (name, filter) in &conversations {
-                        let (shell, filter) = (shell.clone(), filter.clone());
-                        m = m.item(item(name.clone(), true, move |window, cx| {
-                            let _ =
-                                shell.update(cx, |s, cx| s.use_filter(&filter, true, window, cx));
-                        }));
-                    }
-                    m
-                })
-            };
+            let m = conversation_menu(m, &shell, about.conversations, window, cx);
             // These arrive with the analysis tools.
             let m = m
                 .item(item("Colorize Conversation", false, |_, _| {}))
@@ -273,12 +306,28 @@ impl Shell {
             label,
             value,
             abbrev,
+            has_children,
             at,
         } = field;
         let ask = self.details.read(cx).ask_value(node, ANSWER);
         let shown = self.details.read(cx).frame();
+        let packet = self.capture.as_ref().zip(shown).and_then(|(c, f)| {
+            let peek = c.peek_offset(&c.entry(f)?);
+            Some((c.dissection()?, f, peek))
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let v = cx.background_spawn(async move { ask?().ok() }).await;
+            let (v, conversations) = cx
+                .background_spawn(async move {
+                    let v = ask.and_then(|ask| ask().ok());
+                    let (d, f, peek) = match packet {
+                        // A worker too busy for the first question is for the second too.
+                        Some(p) if v.is_some() => p,
+                        _ => return (v, Vec::new()),
+                    };
+                    let about = d.engine.about(f, peek, ANSWER);
+                    (v, about.map(|a| a.conversations).unwrap_or_default())
+                })
+                .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.details.read(cx).frame() != shown {
                     return;
@@ -288,7 +337,26 @@ impl Shell {
                 let shell = cx.weak_entity();
                 let details = this.details.downgrade();
                 this.open_context(at, window, cx, move |m, window, cx| {
-                    let m = filter_menus(m, &shell, &filter, &current, window, cx).separator();
+                    let under = |label, open| {
+                        let details = details.clone();
+                        item(label, has_children, move |_, cx| {
+                            let _ = details.update(cx, |t, cx| t.set_under(node, open, cx));
+                        })
+                    };
+                    let all = |label, open| {
+                        let details = details.clone();
+                        item(label, true, move |_, cx| {
+                            let _ = details.update(cx, |t, cx| t.set_all(open, cx));
+                        })
+                    };
+                    let m = m
+                        .item(under("Expand Subtrees", true))
+                        .item(under("Collapse Subtrees", false))
+                        .item(all("Expand All", true))
+                        .item(all("Collapse All", false))
+                        .separator();
+                    let m = filter_menus(m, &shell, &filter, &current, window, cx);
+                    let m = conversation_menu(m, &shell, conversations, window, cx).separator();
                     // Without the whole value it is asked for again, with more patience.
                     let m = match v {
                         Some(v) => m.item(copy("Copy full value", Some(v.value))),
@@ -306,29 +374,27 @@ impl Shell {
         .detach();
     }
 
-    /// The bytes pane's menu: copies the selected field's bytes, or else all of them.
+    /// The bytes pane's menu: copies the selected field's bytes, or all of them.
     pub(super) fn open_bytes_menu(
         &mut self,
         at: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((data, range, field)) = self.hex.read(cx).to_copy() else {
+        let Some((data, field)) = self.hex.read(cx).to_copy() else {
             return;
         };
-        self.open_context(at, window, cx, move |mut m, _, _| {
-            let n = range.len();
-            let what = if field { "Selected field" } else { "All bytes" };
-            let s = if n == 1 { "" } else { "s" };
-            m = m.label(format!("{what}, {} byte{s}", thousands(n as u64)));
-            for (label, how) in CopyAs::ALL {
-                let (data, range) = (data.clone(), range.clone());
-                m = m.item(item(label, true, move |_, cx| {
-                    let text = hex_view::copy_text(&data[range.clone()], how);
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }));
-            }
-            m
+        self.open_context(at, window, cx, move |m, window, cx| {
+            let all = format!("All bytes, {}", bytes(data.len()));
+            let Some(field) = field else {
+                return copy_bytes(m.label(all), &data, 0..data.len());
+            };
+            let m = m.label(format!("Selected field, {}", bytes(field.len())));
+            copy_bytes(m, &data, field)
+                .separator()
+                .submenu(all, window, cx, move |m, _, _| {
+                    copy_bytes(m, &data, 0..data.len())
+                })
         });
     }
 }
