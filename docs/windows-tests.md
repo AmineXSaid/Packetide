@@ -92,6 +92,22 @@ With `PACKETIDE_REQUIRE_DUMPCAP` set, a test that can't use dumpcap fails. Witho
   cargo test --release -p packetide-engine --test reopen_big -- --ignored --nocapture
   ```
 
+- [ ] **Filters on a large capture (milestone M3).** Selective filters take less than 100 ms (up to about 5,000 matches; on Linux the slowest took 99 ms), broad ones show their first match within 100 ms and stop within 5 ms. The first command makes a 6.6 GB capture of 12 million packets; the test then takes about 20 minutes and 11 GB of memory. For a quick look, use 1200000 packets instead.
+
+  ```powershell
+  cargo run --release -p packetide-core --example gen_traffic -- C:\packetide-test\traffic.pcap 12000000
+  $env:PACKETIDE_BIG_CAPTURE = "C:\packetide-test\traffic.pcap"
+  cargo test --release -p packetide-engine --test filter_big -- --ignored --nocapture
+  ```
+
+- [ ] **Shortcuts never change what a filter matches,** on every capture (about 10 minutes)
+
+  ```powershell
+  $env:PACKETIDE_FUZZ_ALL = "1"
+  cargo test --release -p packetide-engine --test shortcuts
+  Remove-Item Env:PACKETIDE_FUZZ_ALL
+  ```
+
 ### Differences to expect in the comparison
 
 - The Wireshark installer's tshark is built with MSVC and with libraries our worker doesn't have (GeoIP, SMI, Kerberos decryption, Lua). A difference in those is not a bug in Packetide.
@@ -117,6 +133,17 @@ Remove-Item Env:PACKETIDE_WORKER
 - [ ] The same capture opens in two windows at once
 - [ ] Started by a double-click, the app also opens a console window (expected for now: it is built as a console program)
 - [ ] The Open dialog works; closing the app leaves no `packetide-worker.exe` in Task Manager
+
+**Bounded-RAM mode**
+
+- [ ] Analyze, Memory use, Bounded-RAM mode starts the analysis over and shows the `Bounded-RAM Mode` badge
+- [ ] With too little memory the app switches by itself and says so. This pretends the worker may use 300 MB; open a capture of 200,000 packets or more:
+
+  ```powershell
+  $env:PACKETIDE_MEMORY_LIMIT = "300"
+  .\target\release\packetide.exe C:\packetide-test\traffic.pcap
+  Remove-Item Env:PACKETIDE_MEMORY_LIMIT
+  ```
 
 **Live capture**
 

@@ -266,17 +266,37 @@ fn the_protocol_index_is_kept_for_the_next_session() {
     assert!([3, 6, 9, 10, 13].iter().all(|f| http.contains(f)));
     assert!((http.len() as u64) < e.rows());
     assert_eq!(r.frames_with("tcp").unwrap().len() as u64, e.rows());
-    let file = packetide_core::protos::paths(&e.session_dir()).0;
-    let written = std::fs::metadata(&file).unwrap().modified().unwrap();
     drop(e);
     let e = open(&worker, &cap, &dir);
     assert_eq!(run_filter(&e, "http").0, [3, 6, 9, 10, 13]);
-    assert_eq!(
-        std::fs::metadata(&file).unwrap().modified().unwrap(),
-        written
-    );
+    drop(e);
+
+    // Used, not made again. (With a handful of packets the worker can be done before it gets
+    // the saved index, so this takes more.)
+    let cap = repeated(&corpus.join("dhcp.pcap"), 5_000, &dir.join("big.pcap"));
+    let dir2 = dir.join("big");
+    index(&cap, &dir2);
+    let e = open(&worker, &cap, &dir2);
+    let file = packetide_core::protos::paths(&e.session_dir()).0;
+    let written = || std::fs::metadata(&file).unwrap().modified().unwrap();
+    let before = written();
+    drop(e);
+    let e = open(&worker, &cap, &dir2);
+    assert_eq!(run_filter(&e, "dhcp").0.len() as u64, e.rows());
+    assert_eq!(written(), before);
     drop(e);
     remove(&dir);
+}
+
+/// The packets of the pcap file `from`, `more` times over again, in the file `to`.
+fn repeated(from: &Path, more: usize, to: &Path) -> PathBuf {
+    let mut cap = std::fs::read(from).unwrap();
+    let packets = cap[24..].to_vec();
+    for _ in 0..more {
+        cap.extend_from_slice(&packets);
+    }
+    std::fs::write(to, cap).unwrap();
+    to.into()
 }
 
 #[test]
@@ -285,14 +305,8 @@ fn a_filter_is_cancelled_at_once() {
         return;
     };
     // The same packets over and over: enough for a filter to take a while.
-    let mut cap = std::fs::read(corpus.join("dhcp.pcap")).unwrap();
-    let packets = cap[24..].to_vec();
-    for _ in 0..20_000 {
-        cap.extend_from_slice(&packets);
-    }
     let dir = tmp("cancel");
-    let path = dir.join("big.pcap");
-    std::fs::write(&path, cap).unwrap();
+    let path = repeated(&corpus.join("dhcp.pcap"), 20_000, &dir.join("big.pcap"));
     let w = Waker::default();
     let e = Engine::start(EngineConfig::new(worker, path, dir.clone()), w.callback()).unwrap();
     w.wait_until("the session", || e.session_done());

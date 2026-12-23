@@ -100,6 +100,7 @@ fn filters_on_a_big_capture() {
     println!("protocol index: {:?}", t.elapsed());
     broad("after the index");
 
+    let mut slow = Vec::new();
     for expr in [
         "dns",
         "http",
@@ -121,8 +122,9 @@ fn filters_on_a_big_capture() {
         // Each match is a packet to dissect, which Wireshark takes 15 to 30 µs for.
         let limit = Duration::from_millis(100).max(Duration::from_micros(50) * a.matched as u32);
         for r in [&a, &b, &c] {
-            assert!(r.done < limit, "{expr}: {:?}", r.done);
-            assert!(r.first.is_none_or(|t| t < Duration::from_millis(100)));
+            if r.done >= limit || r.first.is_some_and(|t| t >= Duration::from_millis(100)) {
+                slow.push(format!("{expr}: first {:?}, done {:?}", r.first, r.done));
+            }
         }
     }
     let r = run(&e, "frame contains \"GET /item/\"", None);
@@ -133,4 +135,5 @@ fn filters_on_a_big_capture() {
     );
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
+    assert!(slow.is_empty(), "{slow:#?}");
 }

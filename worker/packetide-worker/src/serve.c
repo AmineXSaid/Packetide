@@ -1512,9 +1512,13 @@ static bool within(const dfilter_t *df, const GPtrArray *terms, const result_t *
  * them, one after the other. Which ones it will look at is known, so threads read them into the
  * system's file cache in parallel (what an SSD is good at), and the filter finds them there.
  * What the threads read is thrown away: they never touch what the filter works with.
+ *
+ * They start once the filter has waited for the disk: reading what is in memory already would
+ * only take time away from it.
  */
 #define AHEAD 4096 /* packets known to the threads at a time */
 #define AHEAD_THREADS 32
+#define AHEAD_WAIT_US 60 /* a read that takes longer came from the disk */
 #define AHEAD_GAP 65536 /* bytes between packets from which it pays: nearer ones come along */
 
 typedef struct { int64_t off; uint32_t len; } ahead_t;
@@ -1523,7 +1527,9 @@ static struct {
 	GMutex lock;
 	GCond more;
 	ahead_t ring[AHEAD];
-	unsigned head, tail; /* tail - head packets wait to be read */
+	int head, tail; /* atomic; tail - head packets wait to be read. `head` moves by whoever takes
+			 * one, `tail` by the filter */
+	unsigned asleep; /* under `lock` */
 	int state; /* 0: not started; 1: running; -1: the file can't be opened again */
 #ifdef _WIN32
 	HANDLE file;
@@ -1549,16 +1555,38 @@ static void ahead_read(ahead_t a, uint8_t *buf, size_t size)
 	}
 }
 
+static unsigned ahead_waiting(void)
+{
+	const unsigned head = (unsigned)g_atomic_int_get(&g_ahead.head);
+	return (unsigned)g_atomic_int_get(&g_ahead.tail) - head;
+}
+
+static bool ahead_take(ahead_t *a)
+{
+	for (;;) {
+		const int head = g_atomic_int_get(&g_ahead.head);
+		if (head == g_atomic_int_get(&g_ahead.tail)) return false;
+		*a = g_ahead.ring[(unsigned)head % AHEAD];
+		/* Its place is used again only after `head` has moved: then this fails. */
+		if (g_atomic_int_compare_and_exchange(&g_ahead.head, head, (int)((unsigned)head + 1))) return true;
+	}
+}
+
 static gpointer ahead_thread(gpointer data _U_)
 {
 	const size_t size = 65536;
 	uint8_t *buf = g_malloc(size);
 	for (;;) {
+		ahead_t a;
+		if (ahead_take(&a)) {
+			ahead_read(a, buf, size);
+			continue;
+		}
 		g_mutex_lock(&g_ahead.lock);
-		while (g_ahead.head == g_ahead.tail) g_cond_wait(&g_ahead.more, &g_ahead.lock);
-		const ahead_t a = g_ahead.ring[g_ahead.head++ % AHEAD];
+		g_ahead.asleep++;
+		while (ahead_waiting() == 0) g_cond_wait(&g_ahead.more, &g_ahead.lock);
+		g_ahead.asleep--;
 		g_mutex_unlock(&g_ahead.lock);
-		ahead_read(a, buf, size);
 	}
 	return NULL;
 }
@@ -1593,10 +1621,7 @@ static bool ahead_start(void)
 /* The run the packets were for is over. */
 static void ahead_drop(void)
 {
-	if (g_ahead.state <= 0) return;
-	g_mutex_lock(&g_ahead.lock);
-	g_ahead.head = g_ahead.tail;
-	g_mutex_unlock(&g_ahead.lock);
+	if (g_ahead.state > 0) g_atomic_int_set(&g_ahead.head, g_atomic_int_get(&g_ahead.tail));
 }
 
 /* ---------- filter runs ----------
@@ -1617,7 +1642,8 @@ typedef struct {
 	char *expr;
 	uint64_t *upper; /* the frames that can match (Pass 1 done), or NULL: all */
 	const packetide_upper_spec_t *bytes; /* its byte searches, or NULL */
-	bool ahead; /* its packets are read ahead */
+	bool sparse; /* reading its packets ahead pays, if they aren't in memory */
+	bool ahead; /* they are read ahead */
 	uint32_t ahead_next; /* the next frame to read ahead */
 	unsigned ahead_left; /* packets read ahead that the run hasn't got to, roughly */
 	bool need_cols;
@@ -1825,8 +1851,8 @@ static void serve_apply(const request_t *r)
 				for (size_t w = 0; w < ((size_t)cf.count + 63) / 64; w++) n += (unsigned)ws_count_ones(j->upper[w]);
 				int err = 0;
 				const int64_t size = wtap_file_size(cf.provider.wth, &err);
-				j->ahead = n > 1 && size / (int64_t)n > AHEAD_GAP && ahead_start() &&
-					   wtap_get_compression_type(cf.provider.wth) == WS_FILE_UNCOMPRESSED;
+				j->sparse = n > 1 && size / (int64_t)n > AHEAD_GAP &&
+					    wtap_get_compression_type(cf.provider.wth) == WS_FILE_UNCOMPRESSED;
 			}
 		}
 		j->need_cols = dfilter_requires_columns(df);
@@ -1886,16 +1912,22 @@ static void job_read_ahead(fjob_t *j, uint32_t total)
 {
 	if (j->ahead_left > AHEAD / 2) return;
 	if (j->ahead_next < j->next) j->ahead_next = j->next;
-	g_mutex_lock(&g_ahead.lock);
-	while (g_ahead.tail - g_ahead.head < AHEAD && j->ahead_left < AHEAD) {
+	unsigned tail = (unsigned)g_atomic_int_get(&g_ahead.tail);
+	const unsigned end = tail + (AHEAD - ahead_waiting());
+	while (tail != end && j->ahead_left < AHEAD) {
 		j->ahead_next = next_candidate(j, j->ahead_next, total);
 		if (j->ahead_next > total) break;
 		const frame_data *fd = frame_data_sequence_find(cf.provider.frames, j->ahead_next++);
 		/* With room for the record's header, and what wiretap reads at a time. */
-		if (fd) g_ahead.ring[g_ahead.tail++ % AHEAD] = (ahead_t){ fd->file_off, MAX(fd->cap_len + 64, 4096) };
+		if (fd) g_ahead.ring[tail++ % AHEAD] = (ahead_t){ fd->file_off, MAX(fd->cap_len + 64, 4096) };
 		j->ahead_left++;
 	}
-	g_cond_broadcast(&g_ahead.more);
+	/* Nothing new, as at the end of the file: waking the threads for each packet costs more
+	 * than the packet. */
+	if (tail == (unsigned)g_atomic_int_get(&g_ahead.tail)) return;
+	g_atomic_int_set(&g_ahead.tail, (int)tail);
+	g_mutex_lock(&g_ahead.lock);
+	if (g_ahead.asleep) g_cond_broadcast(&g_ahead.more);
 	g_mutex_unlock(&g_ahead.lock);
 }
 
@@ -1981,9 +2013,14 @@ static bool job_step(fjob_t *j)
 		int err = 0;
 		char *err_info = NULL;
 		breadcrumb(4, fn);
+		const int64_t asked = j->sparse ? g_get_monotonic_time() : 0;
 		if (!job_read_in_order(j, fn, &err, &err_info)) {
 			error = read_error(fn, err, err_info);
 			break;
+		}
+		if (j->sparse && g_get_monotonic_time() - asked > AHEAD_WAIT_US) {
+			j->sparse = false;
+			j->ahead = ahead_start();
 		}
 		if (j->bytes && j->rec.rec_type == REC_TYPE_PACKET &&
 		    !packetide_upper_test(j->bytes, g_proto_bm, fn <= g_indexed ? fn - 1 : SIZE_MAX,
