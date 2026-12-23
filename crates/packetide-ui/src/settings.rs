@@ -1,4 +1,5 @@
-//! How the app looks: theme, density, layout and data text size. Kept as a small JSON file
+//! How the app looks (theme, density, layout, data text size) and how much memory the analysis
+//! may use. Kept as a small JSON file
 //! next to the recent files, and readable from anywhere in the UI.
 
 use std::path::{Path, PathBuf};
@@ -24,6 +25,26 @@ pub enum Density {
     Comfortable,
 }
 
+/// How much the analysis keeps in memory (`packetide_engine::MemoryMode`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Memory {
+    /// Full, until the computer runs out of memory.
+    Auto,
+    Full,
+    Bounded,
+}
+
+impl From<Memory> for packetide_engine::MemoryMode {
+    fn from(m: Memory) -> Self {
+        match m {
+            Memory::Auto => Self::Auto,
+            Memory::Full => Self::Full,
+            Memory::Bounded => Self::Bounded,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Layout {
@@ -46,6 +67,7 @@ pub struct Settings {
     /// Data text size in px (packet list, details, bytes).
     pub data_px: f32,
     pub colorize: bool,
+    pub memory: Memory,
 }
 
 impl Default for Settings {
@@ -61,6 +83,7 @@ impl Settings {
         layout: Layout::Stacked,
         data_px: tide::font::DATA_DEFAULT,
         colorize: true,
+        memory: Memory::Auto,
     };
 
     fn sane(mut self) -> Self {

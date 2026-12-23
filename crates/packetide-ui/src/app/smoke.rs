@@ -40,9 +40,10 @@ fn until(
 
 #[gpui_kit::test]
 fn open_click_and_filter(cx: &mut TestAppContext) {
+    let _env = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("packetide-smoke-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // SAFETY: this is the only test of this crate that reads or sets these.
+    // SAFETY: TEST_ENV is held.
     unsafe {
         for k in [
             "XDG_CONFIG_HOME",

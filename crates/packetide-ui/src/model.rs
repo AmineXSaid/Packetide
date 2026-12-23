@@ -1094,9 +1094,10 @@ mod tests {
 
     #[test]
     fn rows_load_in_background_and_match_the_file() {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("pi-ui-model-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        // SAFETY: test-only; isolates the index cache from the user's.
+        // SAFETY: TEST_ENV is held; keeps the index cache apart from the user's.
         unsafe {
             std::env::set_var("LOCALAPPDATA", &dir);
             std::env::set_var("XDG_CACHE_HOME", &dir)

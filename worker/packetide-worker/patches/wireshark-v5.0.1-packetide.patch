@@ -1,5 +1,5 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index aff609e..9b9d2ed 100644
+index aff609e..191c4d1 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
 @@ -3687,6 +3687,39 @@ if(BUILD_dftest)
@@ -190,7 +190,7 @@ index e5a4000..7d95b8b 100644
  	 * highest_severity - the highest severity in the entire capture,
  	 *	used to set the color/tooltip in the main status bar
 diff --git a/epan/packet.c b/epan/packet.c
-index 8ac76e8..dc35898 100644
+index 8ac76e8..ace5b3d 100644
 --- a/epan/packet.c
 +++ b/epan/packet.c
 @@ -44,6 +44,7 @@
@@ -212,7 +212,24 @@ index 8ac76e8..dc35898 100644
  	saved_proto = pinfo->current_proto;
  	saved_proto_layer_num = pinfo->curr_proto_layer_num;
  	saved_can_desegment = pinfo->can_desegment;
-@@ -4275,6 +4280,25 @@ have_postdissector(void)
+@@ -3212,6 +3217,8 @@ dissector_try_heuristic(heur_dissector_list_t sub_dissectors, tvbuff_t *tvb,
+ 			}
+ 
+ 			*heur_dtbl_entry = hdtbl_entry;
++			if (hdtbl_entry->protocol != NULL)
++				packetide_record_hfid(proto_get_id(hdtbl_entry->protocol));
+ 
+ 			/* Bubble the matched entry to the top for faster search next time. */
+ 			if (prev_entry != NULL) {
+@@ -3810,6 +3817,7 @@ void call_heur_dissector_direct(heur_dtbl_entry_t *heur_dtbl_entry, tvbuff_t *tv
+ 			to determine which Lua-based heuristic dissector to call */
+ 		pinfo->current_proto = proto_get_protocol_short_name(heur_dtbl_entry->protocol);
+ 		add_layer(pinfo, proto_get_id(heur_dtbl_entry->protocol));
++		packetide_record_hfid(proto_get_id(heur_dtbl_entry->protocol));
+ 	}
+ 
+ 	pinfo->heur_list_name = heur_dtbl_entry->list_name;
+@@ -4275,6 +4283,25 @@ have_postdissector(void)
  	return false;
  }
  
@@ -253,7 +270,7 @@ index 553231a..fd46727 100644
   * @brief Invoke all registered postdissectors on the current frame.
   *
 diff --git a/epan/proto.c b/epan/proto.c
-index 0da24e8..51a2c2c 100644
+index 0da24e8..53550c3 100644
 --- a/epan/proto.c
 +++ b/epan/proto.c
 @@ -56,6 +56,7 @@
@@ -300,7 +317,18 @@ index 0da24e8..51a2c2c 100644
  	g_slice_free(tree_data_t, tree_data);
  
  	g_slice_free(proto_tree, tree);
-@@ -6603,6 +6612,91 @@ proto_tree_add_mac48_detail(const mac_hf_list_t *list_specific,
+@@ -1023,6 +1032,10 @@ proto_field_is_referenced(proto_tree *tree, int proto_id)
+ 	if (PTREE_DATA(tree)->visible)
+ 		return true;
+ 
++	/* The pass that finds out what a filter could match: any filter could come later. */
++	if (PTREE_DATA(tree)->packetide_capturing && packetide_wants_every_field(proto_id))
++		return true;
++
+ 	PROTO_REGISTRAR_GET_NTH(proto_id, hfinfo);
+ 	if (hfinfo->ref_type != HF_REF_TYPE_NONE)
+ 		return true;
+@@ -6603,6 +6616,91 @@ proto_tree_add_mac48_detail(const mac_hf_list_t *list_specific,
  	return ret_val;
  }
  
@@ -392,7 +420,7 @@ index 0da24e8..51a2c2c 100644
  static proto_item *
  proto_tree_add_fake_node(proto_tree *tree, const header_field_info *hfinfo)
  {
-@@ -6646,7 +6740,11 @@ proto_tree_add_fake_node(proto_tree *tree, const header_field_info *hfinfo)
+@@ -6646,7 +6744,11 @@ proto_tree_add_fake_node(proto_tree *tree, const header_field_info *hfinfo)
  		/* XXX - is it safe to continue here? */
  	}
  
@@ -405,7 +433,17 @@ index 0da24e8..51a2c2c 100644
  	PROTO_NODE_INIT(pnode);
  	pnode->parent = tnode;
  	PNODE_HFINFO(pnode) = hfinfo;
-@@ -8337,6 +8435,8 @@ proto_tree_create_root(packet_info *pinfo)
+@@ -6742,6 +6844,9 @@ proto_tree_add_node(proto_tree *tree, field_info *fi)
+ 	tnode->last_child = pnode;
+ 
+ 	tree_data_add_maybe_interesting_field(pnode->tree_data, fi);
++	/* Not everything comes through TRY_TO_FAKE_THIS_ITEM. */
++	if (pnode->tree_data->packetide_capturing)
++		packetide_record_hfid(fi->hfinfo->id);
+ 
+ 	return (proto_item *)pnode;
+ }
+@@ -8337,6 +8442,8 @@ proto_tree_create_root(packet_info *pinfo)
  	pnode->tree_data->idle_count_ds_tvb = NULL;
  	pnode->tree_data->max_start = 0;
  	pnode->tree_data->start_idle_count = 0;
@@ -414,7 +452,7 @@ index 0da24e8..51a2c2c 100644
  
  	return (proto_tree *)pnode;
  }
-@@ -11855,6 +11955,27 @@ proto_registrar_get_count(struct proto_registrar_stats *stats)
+@@ -11855,6 +11962,27 @@ proto_registrar_get_count(struct proto_registrar_stats *stats)
  	return total_count;
  }
  
@@ -476,3 +514,70 @@ index 176fc57..f0b8518 100644
  /** Routines to use to iterate over the protocols and their fields;
   * they return the item number of the protocol in question or the
   * appropriate hfinfo pointer, and keep state in "*cookie". */
+diff --git a/wiretap/file_wrappers.c b/wiretap/file_wrappers.c
+index 18b0f77..f83a928 100644
+--- a/wiretap/file_wrappers.c
++++ b/wiretap/file_wrappers.c
+@@ -67,6 +67,8 @@ wtap_get_compression_type(wtap *wth)
+  * deciding, so make the minimum large enough for them.
+  */
+ #define GZBUFSIZE 65536
++/* Packetide: the first read after a jump (see read_ahead): a packet or two. */
++#define JUMP_READ 4096
+ #define LZ4BUFSIZE 4194304 // 4MiB, maximum block size
+ 
+ /* values for wtap_reader compression */
+@@ -159,6 +161,10 @@ struct wtap_reader {
+ 
+     /* position we keep data from when making room in the output buffer */
+     int64_t mark;
++
++    /* Packetide: how much to read next from an uncompressed file. Little after a jump to
++       another place (a single record is wanted), more and more while reading goes on there. */
++    unsigned read_ahead;
+ };
+ 
+ /* Current read offset within a buffer. */
+@@ -438,7 +444,17 @@ fast_seek_reset(FILE_T state)
+ static bool
+ uncompressed_fill_out_buffer(FILE_T state)
+ {
+-    if (buf_read(state, &state->out, state->size << 1) < 0)
++    const unsigned size = state->size << 1;
++    const unsigned used = bytes_in_buffer(&state->out);
++    unsigned limit = size;
++
++    if (used == size)
++        buf_reset(&state->out);
++    if (state->read_ahead < size) {
++        limit = MIN(size, bytes_in_buffer(&state->out) + state->read_ahead);
++        state->read_ahead <<= 1;
++    }
++    if (buf_read(state, &state->out, limit) < 0)
+         return false;
+     return true;
+ }
+@@ -1687,6 +1703,7 @@ file_fdopen(int fd)
+     state->out.next = state->out.buf;
+     state->out.avail = 0;
+     state->size = want;
++    state->read_ahead = UINT_MAX;
+     if (state->in.buf == NULL || state->out.buf == NULL) {
+        goto err;
+     }
+@@ -1978,6 +1995,7 @@ file_seek(FILE_T file, int64_t offset, int whence, int *err)
+         fast_seek_reset(file);
+ 
+         file->raw_pos = off;
++        file->read_ahead = JUMP_READ;
+         buf_reset(&file->out);
+         file->eof = false;
+         file->seek_pending = false;
+@@ -2128,6 +2146,7 @@ file_seek(FILE_T file, int64_t offset, int whence, int *err)
+             return -1;
+         }
+         file->raw_pos += (offset - file->out.avail);
++        file->read_ahead = JUMP_READ;
+         buf_reset(&file->out);
+         file->eof = false;
+         file->seek_pending = false;

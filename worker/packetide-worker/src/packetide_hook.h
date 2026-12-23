@@ -57,6 +57,25 @@ WS_DLL_PUBLIC void packetide_dissect_run_captured(struct epan_dissect *edt,
 WS_DLL_PUBLIC void packetide_record_hfid(int hfid);
 
 /**
+ * While on, captured dissections run as if a filter had asked for every field: dissectors
+ * that skip their work when no filter needs it (proto_field_is_referenced) do all of it.
+ * Without this the bits would miss what only a later filter makes a dissector add.
+ */
+WS_DLL_PUBLIC void packetide_capture_every_field(bool on);
+
+/**
+ * Called from proto_field_is_referenced(): true if the capture wants every field. Notes that
+ * a dissector's work hangs on `hfid`.
+ */
+WS_DLL_PUBLIC bool packetide_wants_every_field(int hfid);
+
+/**
+ * Whether any dissector asked about `hfid` while every field was wanted: asking for it can
+ * change what else is in the tree.
+ */
+WS_DLL_PUBLIC bool packetide_field_gates_work(int hfid);
+
+/**
  * Pass 1 fake leaf proto_node reuse status and counter hooks.
  */
 WS_DLL_PUBLIC bool packetide_is_capturing(void);

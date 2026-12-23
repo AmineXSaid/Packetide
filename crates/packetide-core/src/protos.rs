@@ -1,4 +1,5 @@
-//! `protos.roarchunk` + `protos.roaridx`: which frames contain which protocol (plan.md §4).
+//! `protos.roarchunk` + `protos.roaridx`: which frames contain which protocol (plan.md §4),
+//! as far as any filter could find. The worker's index pass fills it after Pass 1.
 //!
 //! Frames are partitioned into chunks of [`CHUNK_FRAMES`] (`chunk = frame >> 16`, 0-based
 //! frames). Each sealed chunk is one immutable payload: for every protocol present, its
@@ -97,7 +98,7 @@ fn load_index(dir: &Path) -> Vec<IdxEntry> {
     out
 }
 
-/// Builds chunks as Pass 1 rows arrive, sealing each when full.
+/// Builds chunks as the index pass goes on, sealing each when full.
 pub struct ProtosWriter {
     data: File,
     idx: File,
@@ -110,7 +111,7 @@ pub struct ProtosWriter {
 
 impl ProtosWriter {
     /// Opens for appending after the last complete sealed chunk. Returns the writer and
-    /// the number of frames covered by sealed chunks (Pass 1 resumes from there).
+    /// the number of frames covered by sealed chunks (the index goes on from there).
     pub fn open(dir: &Path) -> io::Result<(Self, u64)> {
         std::fs::create_dir_all(dir)?;
         let mut entries = load_index(dir);
@@ -159,26 +160,34 @@ impl ProtosWriter {
         self.frames
     }
 
-    /// Records the next frame's protocols (canonical filter names).
-    pub fn push<'a>(&mut self, protos: impl IntoIterator<Item = &'a str>) -> io::Result<()> {
+    /// Records the next `frames` frames: for each protocol (canonical filter name) the frames
+    /// that have it, bit `i` for the `i`th. They must lie within one chunk.
+    pub fn push<'a>(
+        &mut self,
+        frames: u32,
+        protos: impl IntoIterator<Item = (&'a str, &'a [u64])>,
+    ) -> io::Result<()> {
         let off = (self.frames % CHUNK_FRAMES) as u32;
-        for p in protos {
-            if let Some(bm) = self.current.get_mut(p) {
-                bm.insert(off);
-            } else {
-                let mut bm = RoaringBitmap::new();
-                bm.insert(off);
-                self.current.insert(p.to_string(), bm);
+        if off as u64 + frames as u64 > CHUNK_FRAMES {
+            return Err(bad("protocols across a chunk's end"));
+        }
+        for (name, words) in protos {
+            let bits = (0..frames).filter(|i| words[*i as usize / 64] >> (i % 64) & 1 != 0);
+            let bm = RoaringBitmap::from_sorted_iter(bits.map(|i| off + i)).expect("in order");
+            if let Some(all) = self.current.get_mut(name) {
+                *all |= bm;
+            } else if !bm.is_empty() {
+                self.current.insert(name.to_string(), bm);
             }
         }
-        self.frames += 1;
+        self.frames += frames as u64;
         if self.frames.is_multiple_of(CHUNK_FRAMES) {
             self.seal()?;
         }
         Ok(())
     }
 
-    /// Seals the open (short) chunk. Call when Pass 1 ends.
+    /// Seals the open (short) chunk. Call at the last frame.
     pub fn finish(&mut self) -> io::Result<()> {
         if !self.frames.is_multiple_of(CHUNK_FRAMES) {
             self.seal()?;
@@ -254,19 +263,20 @@ impl ProtosReader {
         self.entries.len()
     }
 
-    pub fn read_chunk(&self, chunk: usize) -> io::Result<Chunk> {
+    /// The chunk and the number of frames it covers.
+    pub fn read_chunk(&self, chunk: usize) -> io::Result<(u32, Chunk)> {
         let e = self
             .entries
             .get(chunk)
             .ok_or_else(|| bad("no such protocol chunk"))?;
-        Ok(read_entry(&self.dir, e)?.1)
+        read_entry(&self.dir, e)
     }
 
     /// All 0-based frames containing `proto`, across sealed chunks.
     pub fn frames_with(&self, proto: &str) -> io::Result<Vec<u64>> {
         let mut out = Vec::new();
         for i in 0..self.entries.len() {
-            if let Some(bm) = self.read_chunk(i)?.get(proto) {
+            if let Some(bm) = self.read_chunk(i)?.1.get(proto) {
                 let base = i as u64 * CHUNK_FRAMES;
                 out.extend(bm.iter().map(|o| base + o as u64));
             }
@@ -290,6 +300,23 @@ mod tests {
         v
     }
 
+    /// Frames `from..to`, a few at a time.
+    fn push(w: &mut ProtosWriter, from: u64, to: u64) {
+        let mut at = from;
+        while at < to {
+            let n = (to - at).min(4096);
+            let mut sets: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
+            for i in 0..n {
+                for p in protos_of(at + i) {
+                    sets.entry(p).or_insert_with(|| vec![0; 64])[i as usize / 64] |= 1 << (i % 64);
+                }
+            }
+            w.push(n as u32, sets.iter().map(|(p, b)| (*p, &b[..])))
+                .unwrap();
+            at += n;
+        }
+    }
+
     #[test]
     fn chunks_round_trip_and_survive_torn_writes() {
         let dir = std::env::temp_dir().join(format!("pi-protos-{}", std::process::id()));
@@ -297,9 +324,7 @@ mod tests {
         let total = 2 * CHUNK_FRAMES + 123;
         let (mut w, kept) = ProtosWriter::open(&dir).unwrap();
         assert_eq!(kept, 0);
-        for f in 0..total {
-            w.push(protos_of(f)).unwrap();
-        }
+        push(&mut w, 0, total);
         w.finish().unwrap();
         let r = ProtosReader::open(&dir);
         assert_eq!(r.chunks(), 3);
@@ -326,9 +351,7 @@ mod tests {
         // Reopening for write resumes at a chunk boundary.
         let (mut w, kept) = ProtosWriter::open(&dir).unwrap();
         assert_eq!(kept, 2 * CHUNK_FRAMES);
-        for f in kept..total {
-            w.push(protos_of(f)).unwrap();
-        }
+        push(&mut w, kept, total);
         w.finish().unwrap();
         assert_eq!(ProtosReader::open(&dir).frames_with("dns").unwrap(), dns);
 

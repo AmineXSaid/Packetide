@@ -104,6 +104,12 @@ impl Dissection {
         let mut cfg = EngineConfig::new(worker, capture.to_path_buf(), cache_dir.to_path_buf());
         cfg.live = live;
         cfg.start_paused = live;
+        cfg.memory = crate::settings::get().memory.into();
+        // To see what happens on a computer with less memory (in MB).
+        cfg.memory_limit = std::env::var("PACKETIDE_MEMORY_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .map(|mb| mb << 20);
         let w = Arc::clone(&wake);
         let engine = Engine::start(cfg, move || w())?;
         let table = Arc::new(Mutex::new(ColTable {

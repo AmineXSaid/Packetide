@@ -32,7 +32,7 @@ use crate::panes::hex_view::{HexEvent, HexView, Source as HexSource};
 use crate::panes::packet_table::{PacketTable, TableEvent};
 use crate::panes::related::Related;
 use crate::recents::{self, Recent, thousands};
-use crate::settings::{self, Density, Layout, Settings, ThemeChoice};
+use crate::settings::{self, Density, Layout, Memory, Settings, ThemeChoice};
 use crate::theme::{self, BODY, CAPTION, LABEL, TITLE, palette};
 use packetide_engine::{FilterCheck, FilterEvent, Pass1State};
 
@@ -342,6 +342,12 @@ pub struct Shell {
     /// A file to read again once it is complete.
     pending_reload: Option<std::sync::Weak<Capture>>,
     pending_notices: Vec<String>,
+    /// The capture may not fit in memory: to ask about, once.
+    pending_forecast: Option<packetide_engine::Forecast>,
+    forecast_told: bool,
+    /// The analysis went over to Bounded-RAM mode by itself: to say, once.
+    pending_ran_out: bool,
+    ran_out_told: bool,
     told: HashSet<String>,
     /// dumpcap is being started for this capture.
     starting: Option<u64>,
@@ -354,6 +360,9 @@ pub struct Shell {
     _tasks: Vec<Task<()>>,
     _subs: Vec<Subscription>,
 }
+
+/// Notifications about memory: a new one takes the place of the one before.
+struct MemoryNote;
 
 impl Shell {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -523,6 +532,10 @@ impl Shell {
             notices: Vec::new(),
             pending_reload: None,
             pending_notices: Vec::new(),
+            pending_forecast: None,
+            forecast_told: false,
+            pending_ran_out: false,
+            ran_out_told: false,
             told: HashSet::new(),
             starting: None,
             pending_elevate: None,
@@ -618,6 +631,10 @@ impl Shell {
         self.context = None;
         self.notices.clear();
         self.pending_notices.clear();
+        self.pending_forecast = None;
+        self.forecast_told = false;
+        self.pending_ran_out = false;
+        self.ran_out_told = false;
         self.wcheck = None;
         self._wcheck_task = None;
         self.note = None;
@@ -885,6 +902,15 @@ impl Shell {
             }
             self.notices.push(n);
         }
+        if let Some(f) = d.engine.memory_forecast()
+            && !std::mem::replace(&mut self.forecast_told, true)
+        {
+            self.pending_forecast = Some(f);
+        }
+        if d.engine.ran_out_of_memory() && !std::mem::replace(&mut self.ran_out_told, true) {
+            self.pending_forecast = None;
+            self.pending_ran_out = true;
+        }
     }
 
     fn on_wake(&mut self, cx: &mut Context<Self>) {
@@ -977,7 +1003,11 @@ impl Shell {
 
     fn change_settings(&mut self, s: Settings, cx: &mut Context<Self>) {
         let theme = settings::get().theme != s.theme;
+        let memory = settings::get().memory != s.memory;
         settings::set(s);
+        if memory && let Some(d) = self.dissection() {
+            d.engine.set_memory(s.memory.into());
+        }
         if theme {
             theme::apply(cx);
         }
@@ -2440,6 +2470,44 @@ impl Shell {
                 cx,
             );
         }
+        if std::mem::take(&mut self.pending_ran_out) {
+            window.push_notification(
+                Notification::warning(
+                    "The analysis started over and leaves out TCP sequence analysis, so that the capture fits.",
+                )
+                .id::<MemoryNote>()
+                .title("Memory full: now in Bounded-RAM mode")
+                .autohide(false),
+                cx,
+            );
+        }
+        if let Some(f) = self.pending_forecast.take() {
+            let this = cx.entity().downgrade();
+            window.push_notification(
+                Notification::warning(format!(
+                    "It needs about {}; {} is free. Bounded-RAM mode leaves out TCP sequence analysis.",
+                    crate::recents::human_size(f.needed),
+                    crate::recents::human_size(f.room)
+                ))
+                .id::<MemoryNote>()
+                .title("This capture may not fit in memory")
+                .autohide(false)
+                .action(move |_, _, _| {
+                    let this = this.clone();
+                    Button::new("bound-memory")
+                        .small()
+                        .label("Switch")
+                        .on_click(move |_, _, cx| {
+                            let _ = this.update(cx, |s, _| {
+                                if let Some(d) = s.dissection() {
+                                    d.engine.set_memory(packetide_engine::MemoryMode::Bounded);
+                                }
+                            });
+                        })
+                }),
+                cx,
+            );
+        }
         if let Some(path) = self.pending_toast.take() {
             window.push_notification(
                 Notification::success(format!(
@@ -2559,6 +2627,9 @@ impl Render for Shell {
             DensityComfortable => look(|s| s.density = Density::Comfortable),
             LayoutStacked => look(|s| s.layout = Layout::Stacked),
             LayoutSide => look(|s| s.layout = Layout::Side),
+            MemoryAuto => look(|s| s.memory = Memory::Auto),
+            MemoryFull => look(|s| s.memory = Memory::Full),
+            MemoryBounded => look(|s| s.memory = Memory::Bounded),
         );
         root.on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
             if let Some(p) = paths.paths().first() {

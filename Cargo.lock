@@ -5144,6 +5144,7 @@ dependencies = [
  "blake3",
  "packetide-core",
  "packetide-ipc",
+ "proptest",
  "windows-sys 0.59.0",
 ]
 

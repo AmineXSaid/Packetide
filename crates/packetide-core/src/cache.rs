@@ -490,6 +490,12 @@ pub fn recorded_hash(capture: &Path, dir: &Path) -> Option<String> {
     Some(hex(&h))
 }
 
+/// How many packets the finished index in `dir` holds, if it is for `capture` as it is now.
+pub fn recorded_frames(capture: &Path, dir: &Path) -> Option<u64> {
+    let meta = std::fs::read_to_string(dir.join("pass0.meta")).ok()?;
+    parse_meta(&meta, &file_stamp(capture).ok()?).map(|(n, _, _)| n)
+}
+
 /// The finished index `meta` describes, if it is this capture's, whole and still there.
 fn reuse(
     capture: &Path,

@@ -798,6 +798,15 @@ impl Shell {
                         format!("{why}. The packets before that are shown.").into(),
                     ));
                 }
+                if d.engine.bounded() {
+                    out.push((
+                        "Bounded-RAM Mode".into(),
+                        p.accent,
+                        p.accent_text,
+                        "To save memory, TCP sequence analysis (retransmissions, lost segments, relative sequence numbers), times within TCP streams and reassembled HTTP bodies are left out. For all of it: Analyze, Memory use, Full analysis."
+                            .into(),
+                    ));
+                }
                 let q = d.engine.quarantined();
                 if let Some(first) = q.first() {
                     let list = q
@@ -939,6 +948,10 @@ impl Shell {
         }
         if let Some((what, f)) = self.progress(cx) {
             counts.push_str(&format!(" · {what}: {:.0}%", (f * 100.0).floor()));
+        } else if let Some((done, all)) = c.dissection().and_then(|d| d.engine.indexing()) {
+            // Nothing waits for it: no progress bar.
+            let part = (done * 100).checked_div(all).unwrap_or(0);
+            counts.push_str(&format!(" · Indexing for faster filters: {part}%"));
         } else if let Some(t) = self.load_time.filter(|_| c.live.is_none()) {
             counts.push_str(&format!(" · Load time: {}", duration_text(t)));
         }

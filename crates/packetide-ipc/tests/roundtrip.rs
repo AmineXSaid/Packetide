@@ -1,5 +1,13 @@
 use packetide_ipc::*;
 
+fn slice() -> ProtoSlice {
+    ProtoSlice {
+        first: 65,
+        frames: 70,
+        sets: vec![(0, vec![u64::MAX, 0b11_1111]), (300, vec![1, 0])],
+    }
+}
+
 #[test]
 fn every_request_and_message_round_trips() {
     let reqs = vec![
@@ -40,6 +48,7 @@ fn every_request_and_message_round_trips() {
             source: 1,
             offset: 53,
         },
+        Request::Protos(slice()),
         Request::Quit,
     ];
     let mut wire = Vec::new();
@@ -101,7 +110,6 @@ fn every_request_and_message_round_trips() {
                     }),
                     severity: 6,
                     quarantined: false,
-                    protos: vec![0, 1, 300],
                 },
                 Row {
                     quarantined: true,
@@ -110,6 +118,7 @@ fn every_request_and_message_round_trips() {
             ],
         },
         Message::Pass1Done { frames: 12 },
+        Message::Protos(slice()),
         Message::Value {
             req: 8,
             value: "GET".into(),

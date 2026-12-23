@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 10u
+#define PACKETIDE_IPC_VERSION 11u
 
 /* app -> worker */
 enum {
@@ -31,6 +31,8 @@ enum {
 	PI_REQ_ABOUT = 0x0B,        /* u32 req, u32 frame, u64 file_off: what the packet belongs to */
 	PI_REQ_FIELD_AT = 0x0C,     /* u32 req, u32 frame, u64 file_off, u32 data source, u32 offset:
 	                               the field that byte belongs to */
+	PI_REQ_PROTOS = 0x0D,       /* as PI_MSG_PROTOS: what an earlier session found, in order from
+	                               frame 1, before the first ADVANCE */
 };
 
 /* worker -> app */
@@ -64,14 +66,17 @@ enum {
 	                               (n = 0: none) */
 	PI_MSG_NOTICE = 0x8E,       /* str text: a warning of libwireshark's for the user (a bad line in
 	                               the profile, a damaged part of the file); the session goes on */
+	PI_MSG_PROTOS = 0x90,       /* u32 first_frame (1, 65, ...), u32 frames, u32 n, n x (u16 dense
+	                               protocol id, ceil(frames / 64) x u64: bit i = frame first + i has
+	                               it): the protocols a filter could find in each packet, sent in
+	                               order while the worker has nothing else to do */
 };
 
 /*
  * SLICE row: str src, str dst, str protocol, str info,
  *            u8 has_color, u16 fg r,g,b, u16 bg r,g,b,
  *            u8 severity (PI_SEVERITY >> 20; 0 = none),
- *            u8 flags (bit0 = quarantined),
- *            u16 n_protos, n x u16 dense protocol id
+ *            u8 flags (bit0 = quarantined)
  *
  * TREE node: u32 id, u8 has_children, u8 flags (bit0 generated, bit1 hidden-but-shown,
  *            bits4..7 = expert severity >> 20), str label, str abbrev,
@@ -81,8 +86,8 @@ enum {
 /* Breadcrumb file layout (64 bytes, shared memory). */
 #define PI_BREADCRUMB_SIZE 64
 /* u32 magic, u32 phase (0 idle/request, 1 pass1, 2 tree, 3 filter, 4 reading,
- *   5 deliberate exit), u32 frame, u32 pid.
- * Only phases 1-3 name a frame whose dissection can be skipped. */
+ *   5 deliberate exit, 6 indexing protocols), u32 frame, u32 pid.
+ * Only phases 1-3 and 6 name a frame whose dissection can be skipped. */
 #define PI_BREADCRUMB_MAGIC 0x50494243u /* "PIBC" */
 
 /* Windows: the worker's exit code after abort(). */

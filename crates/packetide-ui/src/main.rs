@@ -11,6 +11,10 @@ mod render;
 mod settings;
 mod theme;
 
+/// Held by the tests that move this process's folders (the environment is shared by all).
+#[cfg(test)]
+static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 

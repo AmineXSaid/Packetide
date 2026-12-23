@@ -8,7 +8,7 @@ use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::*;
 
 use super::*;
-use crate::settings::{Density, Layout, ThemeChoice};
+use crate::settings::{Density, Layout, Memory, ThemeChoice};
 use crate::theme::BODY;
 
 actions!(
@@ -51,6 +51,9 @@ actions!(
         DensityComfortable,
         LayoutStacked,
         LayoutSide,
+        MemoryAuto,
+        MemoryFull,
+        MemoryBounded,
         About,
         /// Placeholder for menu items whose feature lands in a later milestone (always disabled).
         NotYet,
@@ -281,6 +284,12 @@ fn build(
             .later(&["Capture filters…", "Refresh interfaces"]),
         "Analyze" => m
             .item("Display filter", FocusFilter, can.file)
+            .sub("Memory use", window, cx, move |m| {
+                let on = |v| settings::get().memory == v;
+                m.check("Automatic", on(Memory::Auto), MemoryAuto)
+                    .check("Full analysis", on(Memory::Full), MemoryFull)
+                    .check("Bounded-RAM mode", on(Memory::Bounded), MemoryBounded)
+            })
             .sep()
             .needs_m4(&[
                 "Apply as column",

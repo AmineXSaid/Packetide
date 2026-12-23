@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 10;
+pub const IPC_VERSION: u32 = 11;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -27,6 +27,7 @@ mod tag {
     pub const VALUE: u8 = 0x0A;
     pub const ABOUT: u8 = 0x0B;
     pub const FIELD_AT: u8 = 0x0C;
+    pub const PROTOS: u8 = 0x0D;
 
     pub const HELLO: u8 = 0x81;
     pub const SLICE: u8 = 0x82;
@@ -43,6 +44,7 @@ mod tag {
     pub const ABOUT_REPLY: u8 = 0x8D;
     pub const NOTICE: u8 = 0x8E;
     pub const FIELD_AT_REPLY: u8 = 0x8F;
+    pub const PROTOS_FOUND: u8 = 0x90;
 }
 
 /// Frame numbers are 1-based, as in Wireshark.
@@ -111,7 +113,55 @@ pub enum Request {
         source: u32,
         offset: u32,
     },
+    /// What an earlier session's [`Message::Protos`] said, in the same order.
+    Protos(ProtoSlice),
     Quit,
+}
+
+/// The protocols a filter could find in a run of packets.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct ProtoSlice {
+    /// 1, 65, 129, ...: whole words come before it.
+    pub first: u32,
+    pub frames: u32,
+    /// Dense protocol id (index into [`Message::Hello::protos`]) and the packets that have it:
+    /// bit `i` is packet `first + i`. `frames / 64` words, rounded up.
+    pub sets: Vec<(u16, Vec<u64>)>,
+}
+
+impl ProtoSlice {
+    fn encode(&self, tag: u8) -> W {
+        let mut w = W::new(tag);
+        w.u32(self.first)
+            .u32(self.frames)
+            .u32(self.sets.len() as u32);
+        for (dense, words) in &self.sets {
+            w.u16(*dense);
+            for v in words {
+                w.u64(*v);
+            }
+        }
+        w
+    }
+
+    fn decode(c: &mut R) -> io::Result<Self> {
+        let (first, frames) = (c.u32()?, c.u32()?);
+        let words = frames.div_ceil(64) as usize;
+        let n = c.count(2 + 8 * words)?;
+        let mut sets = Vec::with_capacity(n);
+        for _ in 0..n {
+            let dense = c.u16()?;
+            sets.push((
+                dense,
+                (0..words).map(|_| c.u64()).collect::<Result<_, _>>()?,
+            ));
+        }
+        Ok(ProtoSlice {
+            first,
+            frames,
+            sets,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -187,8 +237,6 @@ pub struct Row {
     /// Highest expert severity, `PI_SEVERITY >> 20` (0 none, 1 comment, 2 chat, 4 note, 6 warn, 8 error).
     pub severity: u8,
     pub quarantined: bool,
-    /// Dense protocol ids present in the frame (index into [`Message::Hello::protos`]).
-    pub protos: Vec<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -261,6 +309,9 @@ pub enum Message {
     Pass1Done {
         frames: u32,
     },
+    /// After Pass 1, while the worker has nothing else to do: in order, from packet 1 or
+    /// where [`Request::Protos`] ended.
+    Protos(ProtoSlice),
     Tree {
         req: u32,
         frame: u32,
@@ -483,6 +534,7 @@ impl Request {
                     .u32(*offset);
                 w
             }
+            Request::Protos(p) => p.encode(tag::PROTOS),
             Request::Quit => W::new(tag::QUIT),
         };
         w.finish()
@@ -518,6 +570,7 @@ impl Request {
                 expr: c.str()?,
             },
             tag::FIELDS => Request::Fields { req: c.u32()? },
+            tag::PROTOS => Request::Protos(ProtoSlice::decode(&mut c)?),
             tag::APPLY_FILTER => Request::ApplyFilter {
                 req: c.u32()?,
                 from: c.u32()?,
@@ -582,15 +635,11 @@ impl Message {
                 for r in rows {
                     w.str(&r.src).str(&r.dst).str(&r.protocol).str(&r.info);
                     w.color(r.color);
-                    w.u8(r.severity)
-                        .u8(r.quarantined as u8)
-                        .u16(r.protos.len() as u16);
-                    for p in &r.protos {
-                        w.u16(*p);
-                    }
+                    w.u8(r.severity).u8(r.quarantined as u8);
                 }
                 w
             }
+            Message::Protos(p) => p.encode(tag::PROTOS_FOUND),
             Message::Pass1Done { frames } => {
                 let mut w = W::new(tag::PASS1_DONE);
                 w.u32(*frames);
@@ -806,11 +855,6 @@ impl Message {
                     let color = c.color()?;
                     let severity = c.u8()?;
                     let quarantined = c.u8()? & 1 != 0;
-                    let np = c.u16()? as usize;
-                    let mut protos = Vec::with_capacity(np);
-                    for _ in 0..np {
-                        protos.push(c.u16()?);
-                    }
                     rows.push(Row {
                         src,
                         dst,
@@ -819,11 +863,11 @@ impl Message {
                         color,
                         severity,
                         quarantined,
-                        protos,
                     });
                 }
                 Message::Slice { first, rows }
             }
+            tag::PROTOS_FOUND => Message::Protos(ProtoSlice::decode(&mut c)?),
             tag::PASS1_DONE => Message::Pass1Done { frames: c.u32()? },
             tag::TREE_REPLY => {
                 let (req, frame, parent) = (c.u32()?, c.u32()?, c.u32()?);

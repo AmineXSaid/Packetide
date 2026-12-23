@@ -3,11 +3,19 @@
 #include <string.h>
 #include <glib.h>
 
+#if defined(__SSE2__) || defined(_M_X64)
+#include <emmintrin.h>
+#define PACKETIDE_SSE2 1
+#endif
+
+#include <epan/tvbuff.h>
 #include <wsutil/bits_ctz.h>
 
 #include "syntax-tree.h"
 #include "dfilter-int.h"
 #include "sttype-field.h"
+#include "sttype-function.h"
+#include "dfunctions.h"
 #include "sttype-slice.h"
 #include "sttype-op.h"
 
@@ -25,6 +33,7 @@ upper_node_free(packetide_upper_node_t *node)
 	upper_node_free(node->left);
 	upper_node_free(node->right);
 	g_free(node->bitset);
+	g_free(node->needle);
 	g_free(node);
 }
 
@@ -109,8 +118,11 @@ is_excluded_proto_name(const char *pname)
 	return false;
 }
 
+/* What a value needs to exist. `any`: the comparison it is in is false for a value that has no
+ * items at all. Functions on text keep going without their field and hand over just that, which
+ * a comparison of all items ("!=", "not in", "all ...") then finds true. */
 static packetide_upper_node_t *
-req_expr(stnode_t *node, const packetide_hook_tables_t *tables, size_t num_words, unsigned depth)
+req_expr(stnode_t *node, const packetide_hook_tables_t *tables, size_t num_words, unsigned depth, bool any)
 {
 	if (node == NULL || depth > PACKETIDE_AST_MAX_DEPTH) {
 		return make_universe();
@@ -165,7 +177,29 @@ req_expr(stnode_t *node, const packetide_hook_tables_t *tables, size_t num_words
 		case STTYPE_SLICE:
 		{
 			stnode_t *entity = sttype_slice_entity(node);
-			return req_expr(entity, tables, num_words, depth + 1);
+			return req_expr(entity, tables, num_words, depth + 1, any);
+		}
+
+		case STTYPE_FUNCTION:
+		{
+			/* Not max, min and count: they have a value without the field. */
+			static const char *const NEEDS_FIELD[] = { "len", "vals", "float", "double" };
+			static const char *const NEEDS_FIELD_IF_ANY[] = {
+				"lower", "upper", "string", "dec", "hex", "abs",
+			};
+			const char *name = sttype_function_name(node);
+			GSList *params = sttype_function_params(node);
+			bool ok = false;
+			for (size_t i = 0; i < G_N_ELEMENTS(NEEDS_FIELD); i++) {
+				ok = ok || strcmp(name, NEEDS_FIELD[i]) == 0;
+			}
+			for (size_t i = 0; any && i < G_N_ELEMENTS(NEEDS_FIELD_IF_ANY); i++) {
+				ok = ok || strcmp(name, NEEDS_FIELD_IF_ANY[i]) == 0;
+			}
+			if (!ok || params == NULL || params->next != NULL) {
+				return make_universe();
+			}
+			return req_expr((stnode_t *)params->data, tables, num_words, depth + 1, any);
 		}
 
 		case STTYPE_ARITHMETIC:
@@ -175,14 +209,13 @@ req_expr(stnode_t *node, const packetide_hook_tables_t *tables, size_t num_words
 			stnode_t *rhs = NULL;
 			sttype_oper_get(node, &op, &lhs, &rhs);
 			if (op == STNODE_OP_UNARY_MINUS || rhs == NULL) {
-				return req_expr(lhs, tables, num_words, depth + 1);
+				return req_expr(lhs, tables, num_words, depth + 1, any);
 			}
-			return make_and(req_expr(lhs, tables, num_words, depth + 1),
-					req_expr(rhs, tables, num_words, depth + 1));
+			return make_and(req_expr(lhs, tables, num_words, depth + 1, any),
+					req_expr(rhs, tables, num_words, depth + 1, any));
 		}
 
 		case STTYPE_REFERENCE:
-		case STTYPE_FUNCTION:
 		case STTYPE_FVALUE:
 		case STTYPE_SET:
 		case STTYPE_PCRE:
@@ -190,6 +223,46 @@ req_expr(stnode_t *node, const packetide_hook_tables_t *tables, size_t num_words
 		default:
 			return make_universe();
 	}
+}
+
+/* `frame contains "..."`: searched for in the packet as captured. NULL if it isn't that. */
+static packetide_upper_node_t *
+frame_contains(stnode_t *lhs, stnode_t *rhs)
+{
+	if (lhs == NULL || rhs == NULL || stnode_type_id(lhs) != STTYPE_FIELD ||
+	    stnode_type_id(rhs) != STTYPE_FVALUE) {
+		return NULL;
+	}
+	const header_field_info *hf = sttype_field_hfinfo(lhs);
+	if (hf == NULL || hf->type != FT_PROTOCOL || strcmp(hf->abbrev, "frame") != 0 ||
+	    hf->same_name_prev_id != -1 || hf->same_name_next != NULL ||
+	    sttype_field_drange(lhs) != NULL || sttype_field_raw(lhs) || sttype_field_value_string(lhs)) {
+		return NULL;
+	}
+	fvalue_t *fv = (fvalue_t *)stnode_data(rhs);
+	if (fv == NULL || fvalue_type_ftenum(fv) != FT_PROTOCOL) {
+		return NULL;
+	}
+	tvbuff_t *tvb = fvalue_get_protocol(fv);
+	if (tvb == NULL) {
+		return NULL;
+	}
+	packetide_upper_node_t *n = NULL;
+	const unsigned len = tvb_captured_length(tvb);
+	if (len > 0) {
+		n = g_new0(packetide_upper_node_t, 1);
+		n->kind = PACKETIDE_UPPER_BYTES;
+		n->needle = (uint8_t *)g_memdup2(tvb_get_ptr(tvb, 0, (int)len), len);
+		n->needle_len = len;
+	}
+	return n; /* the literal's own tvbuff owns `tvb` */
+}
+
+static bool
+has_bytes(const packetide_upper_node_t *node)
+{
+	return node != NULL && (node->kind == PACKETIDE_UPPER_BYTES ||
+				has_bytes(node->left) || has_bytes(node->right));
 }
 
 static packetide_upper_node_t *
@@ -236,8 +309,21 @@ build_upper_node(stnode_t *node, const packetide_hook_tables_t *tables, size_t n
 				case STNODE_OP_IN:
 				case STNODE_OP_NOT_IN:
 				case STNODE_OP_BITWISE_AND:
-					return make_and(req_expr(lhs, tables, num_words, depth + 1),
-							req_expr(rhs, tables, num_words, depth + 1));
+				{
+					const bool all = sttype_test_get_match(node) == STNODE_MATCH_ALL;
+					if (op == STNODE_OP_CONTAINS && !all) {
+						packetide_upper_node_t *n = frame_contains(lhs, rhs);
+						if (n != NULL) {
+							return n;
+						}
+					}
+					const bool any = !all &&
+						(op == STNODE_OP_ANY_EQ || op == STNODE_OP_ANY_NE ||
+						 op == STNODE_OP_CONTAINS || op == STNODE_OP_MATCHES ||
+						 op == STNODE_OP_IN);
+					return make_and(req_expr(lhs, tables, num_words, depth + 1, any),
+							req_expr(rhs, tables, num_words, depth + 1, any));
+				}
 
 				case STNODE_OP_UNARY_MINUS:
 				case STNODE_OP_ADD:
@@ -254,7 +340,7 @@ build_upper_node(stnode_t *node, const packetide_hook_tables_t *tables, size_t n
 		case STTYPE_FIELD:
 		case STTYPE_SLICE:
 		case STTYPE_ARITHMETIC:
-			return req_expr(node, tables, num_words, depth + 1);
+			return req_expr(node, tables, num_words, depth + 1, false);
 
 		default:
 			return make_universe();
@@ -278,6 +364,7 @@ packetide_build_upper_from_ast(struct stnode *st_root)
 	spec->bitset_words = num_words;
 	spec->num_protos = packetide_hook_tables_num_protos(tables);
 	spec->root = build_upper_node((stnode_t *)st_root, tables, num_words, 0);
+	spec->has_bytes = has_bytes(spec->root);
 
 	packetide_hook_tables_release(tables);
 	return spec;
@@ -341,6 +428,9 @@ describe_node(const packetide_upper_node_t *node,
 			g_string_append_c(out, '}');
 			break;
 		}
+		case PACKETIDE_UPPER_BYTES:
+			g_string_append_printf(out, "BYTES(%zu)", node->needle_len);
+			break;
 		case PACKETIDE_UPPER_AND:
 			g_string_append_c(out, '(');
 			describe_node(node->left, tables, num_words, num_protos, out);
@@ -447,6 +537,7 @@ eval_node(const packetide_upper_node_t *node,
 			break;
 		}
 
+		case PACKETIDE_UPPER_BYTES: /* packetide_upper_test() */
 		case PACKETIDE_UPPER_UNIVERSE:
 		default:
 			memset(out_bitmap, 0xff, frame_words * sizeof(uint64_t));
@@ -472,6 +563,94 @@ packetide_upper_eval_bitmaps(const packetide_upper_spec_t *spec,
 	}
 	eval_node(spec->root, spec->bitset_words, spec->num_protos,
 		  proto_frame_bitmaps, num_frames, frame_words, out_frame_bitmap);
+}
+
+bool
+packetide_find_bytes(const uint8_t *hay, size_t hay_len, const uint8_t *needle, size_t needle_len)
+{
+	if (needle_len == 0) {
+		return true;
+	}
+	if (needle_len > hay_len) {
+		return false;
+	}
+	const size_t last = hay_len - needle_len; /* the last place it can start */
+	size_t i = 0;
+#ifdef PACKETIDE_SSE2
+	/* Sixteen starting places at a time: those with the right first and last byte. */
+	const __m128i first_b = _mm_set1_epi8((char)needle[0]);
+	const __m128i last_b = _mm_set1_epi8((char)needle[needle_len - 1]);
+	for (; i + 15 <= last; i += 16) {
+		const __m128i a = _mm_loadu_si128((const __m128i *)(hay + i));
+		const __m128i b = _mm_loadu_si128((const __m128i *)(hay + i + needle_len - 1));
+		unsigned m = (unsigned)_mm_movemask_epi8(
+			_mm_and_si128(_mm_cmpeq_epi8(a, first_b), _mm_cmpeq_epi8(b, last_b)));
+		while (m != 0) {
+			const size_t at = i + (size_t)ws_ctz(m);
+			if (memcmp(hay + at, needle, needle_len) == 0) {
+				return true;
+			}
+			m &= m - 1;
+		}
+	}
+#endif
+	for (; i <= last; i++) {
+		if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+test_node(const packetide_upper_node_t *node, size_t bitset_words, int num_protos,
+	  uint64_t *const *bitmaps, size_t frame_idx, const uint8_t *data, size_t len)
+{
+	if (node == NULL) {
+		return true;
+	}
+	switch (node->kind) {
+		case PACKETIDE_UPPER_PROTO_SET:
+			if (frame_idx == SIZE_MAX) {
+				return true;
+			}
+			for (size_t w = 0; w < bitset_words; w++) {
+				for (uint64_t word = node->bitset[w]; word != 0; word &= word - 1) {
+					const int dense = (int)(w * 64U + (unsigned)ws_ctz(word));
+					if (dense < num_protos && bitmaps[dense] != NULL &&
+					    ((bitmaps[dense][frame_idx >> 6] >> (frame_idx & 63U)) & 1U)) {
+						return true;
+					}
+				}
+			}
+			return false;
+		case PACKETIDE_UPPER_AND:
+			return test_node(node->left, bitset_words, num_protos, bitmaps, frame_idx, data, len) &&
+			       test_node(node->right, bitset_words, num_protos, bitmaps, frame_idx, data, len);
+		case PACKETIDE_UPPER_OR:
+			return test_node(node->left, bitset_words, num_protos, bitmaps, frame_idx, data, len) ||
+			       test_node(node->right, bitset_words, num_protos, bitmaps, frame_idx, data, len);
+		case PACKETIDE_UPPER_BYTES:
+			return packetide_find_bytes(data, len, node->needle, node->needle_len);
+		case PACKETIDE_UPPER_UNIVERSE:
+		default:
+			return true;
+	}
+}
+
+bool
+packetide_upper_test(const packetide_upper_spec_t *spec, uint64_t *const *proto_frame_bitmaps,
+		     size_t frame_idx, const uint8_t *data, size_t len)
+{
+	return spec == NULL || test_node(spec->root, spec->bitset_words, spec->num_protos,
+					 proto_frame_bitmaps, frame_idx, data, len);
+}
+
+const int *
+packetide_dfilter_fields(const struct epan_dfilter *df, int *n)
+{
+	*n = df->num_interesting_fields;
+	return df->interesting_fields;
 }
 
 bool

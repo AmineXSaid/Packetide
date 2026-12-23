@@ -19,6 +19,7 @@
 //!
 //! Frame numbers in this API are 0-based, like `frames.idx`; the wire protocol is 1-based.
 
+mod memory;
 mod process;
 
 pub use packetide_core::cols::{BLOCK_ROWS, ColBlock, ColRow, RowRef};
@@ -28,15 +29,15 @@ pub use packetide_ipc::{
 pub use process::find_worker;
 
 use packetide_core::cols::{self, ColsReader, ColsWriter};
-use packetide_core::protos::{CHUNK_FRAMES, ProtosWriter};
-use packetide_ipc::{BREADCRUMB_MAGIC, IPC_VERSION, Message, Request, Row};
+use packetide_core::protos::{ProtosReader, ProtosWriter};
+use packetide_ipc::{BREADCRUMB_MAGIC, IPC_VERSION, Message, ProtoSlice, Request, Row};
 use process::WorkerProc;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::Duration;
 
 /// Requests further than this past the session frontier (Pass 1, or the rebuild after an
@@ -48,6 +49,14 @@ pub const PEEK_DISTANCE: u64 = 65_536;
 pub const MAX_QUARANTINE: usize = 32;
 /// Give up after this many restarts for other reasons in one session.
 const MAX_RESTARTS: usize = 32;
+/// Packets that may crash the worker while it indexes protocols. Nobody asked to see them, so
+/// after these few the index stays unfinished and filters look at the rest themselves.
+const MAX_INDEX_CRASHES: usize = 3;
+/// How often the worker's memory is looked at.
+const MEMORY_CHECK: Duration = Duration::from_millis(250);
+const MEMORY_FULL: &str = "this computer ran out of memory";
+/// Packets it takes to tell how much memory the rest will need.
+const FORECAST_PACKETS: u64 = 100_000;
 const META: &str = "pass1.meta";
 /// In the cache folder: the number of the current `session_<n>/` folder (plan §4).
 const SESSION_FILE: &str = "session";
@@ -58,6 +67,37 @@ const SIDECARS: [&str; 5] = [
     "protos.roaridx",
     META,
 ];
+
+/// What Bounded-RAM mode leaves out: the per-packet records of TCP sequence analysis and
+/// timestamps, about three quarters of what a TCP packet costs, and whole HTTP bodies put
+/// together in memory. Streams, TLS decryption and records split over packets stay.
+const BOUNDED_PREFS: [&str; 3] = [
+    "tcp.analyze_sequence_numbers:FALSE",
+    "tcp.calculate_timestamps:FALSE",
+    "http.desegment_body:FALSE",
+];
+
+/// How much of a capture's state the worker keeps in memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryMode {
+    /// Everything; if the computer runs out of memory, the analysis starts over bounded.
+    /// A capture last analyzed bounded opens that way again.
+    #[default]
+    Auto,
+    /// Everything; if the computer runs out of memory, the analysis ends there.
+    Full,
+    /// See [`Engine::bounded`].
+    Bounded,
+}
+
+/// See [`Engine::memory_forecast`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Forecast {
+    /// Bytes the whole capture will take at this rate.
+    pub needed: u64,
+    /// Bytes the worker can have.
+    pub room: u64,
+}
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
@@ -74,6 +114,12 @@ pub struct EngineConfig {
     pub peek_distance: u64,
     /// Don't start Pass 1 until [`Engine::advance`] / [`Engine::run_to_end`] (tests, live).
     pub start_paused: bool,
+    /// Filters skip packets that can't match (off: every packet is dissected, which the
+    /// shortcuts are checked against).
+    pub shortcuts: bool,
+    pub memory: MemoryMode,
+    /// Bytes to treat as all the memory the computer has (tests).
+    pub memory_limit: Option<u64>,
 }
 
 impl EngineConfig {
@@ -86,7 +132,16 @@ impl EngineConfig {
             prefs: Vec::new(),
             peek_distance: PEEK_DISTANCE,
             start_paused: false,
+            shortcuts: true,
+            memory: MemoryMode::Auto,
+            memory_limit: None,
         }
+    }
+
+    fn prefs(&self, bounded: bool) -> Vec<String> {
+        let extra: &[&str] = if bounded { &BOUNDED_PREFS } else { &[] };
+        let own = self.prefs.iter().cloned();
+        own.chain(extra.iter().map(|p| p.to_string())).collect()
     }
 }
 
@@ -156,11 +211,6 @@ enum Pending {
     Filter(FilterSink),
 }
 
-struct Writers {
-    cols: ColsWriter,
-    protos: ProtosWriter,
-}
-
 struct Peek {
     proc: Option<WorkerProc>,
     /// Incremented per peek worker; a reader only cleans up its own.
@@ -180,7 +230,12 @@ struct Shared {
     rows: AtomicU64,
     /// Unsealed rows after the last sealed block.
     tail: Mutex<Vec<ColRow>>,
-    writers: Mutex<Option<Writers>>,
+    writers: Mutex<Option<ColsWriter>>,
+    /// Writes the protocol index as the worker finds it.
+    index: Mutex<Option<ProtosWriter>>,
+    /// Packets indexed so far.
+    indexed: AtomicU64,
+    index_crashes: AtomicUsize,
     reader: Mutex<Option<ColsReader>>,
     protos: Mutex<Vec<String>>,
     state: Mutex<Pass1State>,
@@ -230,6 +285,22 @@ struct Shared {
     session_lock: Mutex<Option<std::fs::File>>,
     /// Prefix of this engine's worker files (breadcrumb, logs).
     tag: String,
+    memory: Mutex<MemoryMode>,
+    /// The worker runs with [`BOUNDED_PREFS`].
+    bounded: AtomicBool,
+    /// Why the worker was just stopped by us; its reader thread takes it from there.
+    stopped_for: Mutex<Option<StoppedFor>>,
+    forecast: Mutex<Option<Forecast>>,
+    /// The analysis went over to [`BOUNDED_PREFS`] by itself.
+    ran_out: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum StoppedFor {
+    /// Start over with these settings.
+    Bounded(bool),
+    /// The memory is full: end the analysis at an earlier packet.
+    Memory,
 }
 
 pub struct Engine {
@@ -275,14 +346,22 @@ impl Engine {
         };
         let stamp = capture_stamp(&cfg.capture);
         let mut meta = lock.as_ref().and_then(|_| Meta::read(&dir));
+        let bounded = match cfg.memory {
+            MemoryMode::Auto => meta
+                .as_ref()
+                .is_some_and(|m| m.prefs == prefs_key(&cfg.prefs(true))),
+            m => m == MemoryMode::Bounded,
+        };
         // Sidecars from another file, other preferences or other settings are useless,
         // complete or not: start over.
         let key_ok = meta.as_ref().is_some_and(|m| {
             stamp.is_some()
                 && m.stamp == stamp
-                && m.prefs == prefs_key(&cfg.prefs)
+                && m.prefs == prefs_key(&cfg.prefs(bounded))
                 && m.env == env_key(&cfg.worker)
                 && m.config == config_key(&m.inputs)
+                // There may be more memory this time.
+                && !m.error.as_ref().is_some_and(|e| e.starts_with(MEMORY_FULL))
                 // The content check fails closed: without both hashes the file can't be
                 // shown to be the one dissected.
                 && matches!((&m.blake3, pass0_blake3(&cfg)), (Some(a), Some(b)) if *a == b)
@@ -310,6 +389,9 @@ impl Engine {
             rows: AtomicU64::new(0),
             tail: Mutex::new(Vec::new()),
             writers: Mutex::new(None),
+            index: Mutex::new(None),
+            indexed: AtomicU64::new(0),
+            index_crashes: AtomicUsize::new(0),
             reader: Mutex::new(None),
             protos: Mutex::new(Vec::new()),
             state: Mutex::new(Pass1State::Running),
@@ -360,6 +442,11 @@ impl Engine {
                 generation: 0,
                 reqs: Vec::new(),
             }),
+            memory: Mutex::new(cfg.memory),
+            bounded: AtomicBool::new(bounded),
+            stopped_for: Mutex::new(None),
+            forecast: Mutex::new(None),
+            ran_out: AtomicBool::new(false),
             cfg,
         });
 
@@ -383,7 +470,48 @@ impl Engine {
             s.open_writers()? + 1
         };
         s.spawn_main(emit_from)?;
+        let weak = Arc::downgrade(&s);
+        std::thread::Builder::new()
+            .name("worker-memory".into())
+            .spawn(move || watch_memory(weak))?;
         Ok(Engine { s })
+    }
+
+    /// The analysis leaves out what takes the most memory ([`MemoryMode::Bounded`], or the
+    /// computer ran out of it): no TCP sequence analysis or timestamps between a stream's
+    /// packets, no reassembled HTTP bodies.
+    pub fn bounded(&self) -> bool {
+        self.s.bounded.load(Ordering::Acquire)
+    }
+
+    /// The computer ran out of memory, so the analysis started over bounded.
+    pub fn ran_out_of_memory(&self) -> bool {
+        self.s.ran_out.load(Ordering::Acquire)
+    }
+
+    /// Bytes the worker has allocated. None: it isn't running, or this system can't tell.
+    pub fn memory_used(&self) -> Option<u64> {
+        let g = self.s.main.lock().unwrap();
+        Some(memory::sample(&g.as_ref()?.child, self.s.cfg.memory_limit)?.worker)
+    }
+
+    /// Set once the capture looks like it needs more memory than there is, unless bounded.
+    pub fn memory_forecast(&self) -> Option<Forecast> {
+        *self.s.forecast.lock().unwrap()
+    }
+
+    /// Changes the memory mode. If that changes what is analyzed, the analysis starts over
+    /// from the first packet (a session can't drop part of its state midway): rows go back
+    /// to none, [`Engine::epoch`] changes and requests under way fail.
+    pub fn set_memory(&self, mode: MemoryMode) {
+        *self.s.memory.lock().unwrap() = mode;
+        let want = match mode {
+            MemoryMode::Auto => return,
+            m => m == MemoryMode::Bounded,
+        };
+        if want != self.bounded() {
+            self.s.stop_worker(StoppedFor::Bounded(want));
+        }
     }
 
     /// Live capture: `frames` frames are committed to the file (0 = none yet).
@@ -426,6 +554,18 @@ impl Engine {
             && !self.s.session_done.load(Ordering::Acquire)
             && self.s.main.lock().unwrap().is_some()
             && done < total)
+            .then_some((done, total))
+    }
+
+    /// While the worker finds out which packets have which protocols (after the analysis, when
+    /// nothing else needs it): `Some((packets done, total))`. Filters work meanwhile; they skip
+    /// what they can in the part that is done.
+    pub fn indexing(&self) -> Option<(u64, u64)> {
+        let (done, total) = (self.s.indexed.load(Ordering::Acquire), self.rows());
+        (self.s.cfg.shortcuts
+            && self.session_done()
+            && done < total
+            && self.s.index_crashes.load(Ordering::Acquire) < MAX_INDEX_CRASHES)
             .then_some((done, total))
     }
 
@@ -834,6 +974,7 @@ impl Engine {
         // gone, and the other files are only written while holding its lock (the workers'
         // own files have names of their own).
         *self.s.writers.lock().unwrap() = None;
+        *self.s.index.lock().unwrap() = None;
         *self.s.reader.lock().unwrap() = None;
         drop(self.s.session_lock.lock().unwrap().take());
         let main = self.s.main.lock().unwrap().take();
@@ -888,17 +1029,14 @@ impl Shared {
         (self.wake)()
     }
 
-    /// Opens the sidecar writers, aligning both on the same frame. Returns rows kept.
+    /// Opens the row sidecar for writing. Returns rows kept.
     fn open_writers(&self) -> io::Result<u64> {
         let dir = &self.sdir();
-        let (mut c, crows) = ColsWriter::open(dir)?;
-        let (mut p, pframes) = ProtosWriter::open(dir)?;
-        let kept = crows.min(pframes);
-        let kept = p.truncate_to(kept)?;
-        let kept = c.truncate_to(kept)?.min(kept);
+        let (mut c, kept) = ColsWriter::open(dir)?;
+        let kept = c.truncate_to(kept)?;
         self.rows.store(kept, Ordering::Release);
         self.tail.lock().unwrap().clear();
-        *self.writers.lock().unwrap() = Some(Writers { cols: c, protos: p });
+        *self.writers.lock().unwrap() = Some(c);
         Ok(kept)
     }
 
@@ -922,6 +1060,11 @@ impl Shared {
             a.push(self.breadcrumb_path().into());
             a.push("--emit-from".into());
             a.push(emit_from.to_string().into());
+            if !self.cfg.shortcuts {
+                a.push("--no-shortcuts".into());
+            } else if self.index_crashes.load(Ordering::Acquire) >= MAX_INDEX_CRASHES {
+                a.push("--no-index".into());
+            }
             if self.cfg.live {
                 a.push("--live".into());
             }
@@ -939,7 +1082,7 @@ impl Shared {
                 a.push(f.to_string().into());
             }
         }
-        for p in &self.cfg.prefs {
+        for p in self.cfg.prefs(self.bounded.load(Ordering::Acquire)) {
             a.push("-o".into());
             a.push(p.into());
         }
@@ -1164,10 +1307,9 @@ impl Shared {
         if rows.is_empty() {
             return Ok(());
         }
-        let names = self.protos.lock().unwrap().clone();
         let mut g = self.writers.lock().unwrap();
         let Some(w) = g.as_mut() else { return Ok(()) };
-        let want = w.cols.rows() + 1;
+        let want = w.rows() + 1;
         if first as u64 != want {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1175,12 +1317,7 @@ impl Shared {
             ));
         }
         for r in rows {
-            w.protos.push(
-                r.protos
-                    .iter()
-                    .filter_map(|&d| names.get(d as usize).map(String::as_str)),
-            )?;
-            w.cols.push(ColRow {
+            w.push(ColRow {
                 src: r.src,
                 dst: r.dst,
                 protocol: r.protocol,
@@ -1192,12 +1329,84 @@ impl Shared {
             })?;
         }
         let mut tail = self.tail.lock().unwrap();
-        *tail = w.cols.pending().to_vec();
-        self.rows.store(w.cols.rows(), Ordering::Release);
+        *tail = w.pending().to_vec();
+        self.rows.store(w.rows(), Ordering::Release);
         drop(tail);
         drop(g);
         // Pass 0 may have finished since: with its hash, an interrupted Pass 1 can resume.
         self.record_hash()
+    }
+
+    /// Gives a new worker what the index already has, so it goes on from there.
+    fn send_index(&self) -> io::Result<()> {
+        *self.index.lock().unwrap() = None;
+        self.indexed.store(0, Ordering::Release);
+        if !self.cfg.shortcuts || self.cfg.live {
+            return Ok(());
+        }
+        let mut dense: HashMap<String, Vec<u16>> = HashMap::new();
+        for (i, name) in self.protos.lock().unwrap().iter().enumerate() {
+            dense.entry(name.clone()).or_default().push(i as u16);
+        }
+        let r = ProtosReader::open(&self.sdir());
+        let mut at = 0u64;
+        for i in 0..r.chunks() {
+            let (frames, chunk) = r.read_chunk(i)?;
+            let mut p = ProtoSlice {
+                first: at as u32 + 1,
+                frames,
+                sets: Vec::new(),
+            };
+            for (name, bm) in &chunk {
+                let mut words = vec![0u64; frames.div_ceil(64) as usize];
+                for f in bm.iter().filter(|&f| f < frames) {
+                    words[f as usize / 64] |= 1 << (f % 64);
+                }
+                let Some(ids) = dense.get(name) else {
+                    // Not this worker's: leave this chunk and the rest to it.
+                    return Ok(());
+                };
+                p.sets.extend(ids.iter().map(|&d| (d, words.clone())));
+            }
+            if !self.send_main(&Request::Protos(p)) {
+                break;
+            }
+            at += frames as u64;
+            self.indexed.store(at, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    fn on_protos(&self, p: ProtoSlice) -> io::Result<()> {
+        let names = self.protos.lock().unwrap().clone();
+        let mut g = self.index.lock().unwrap();
+        let lock = self.session_lock.lock().unwrap();
+        if lock.is_none() {
+            return Ok(()); // closed: the folder may be another engine's now
+        }
+        if g.is_none() {
+            *g = Some(ProtosWriter::open(&self.sdir())?.0);
+        }
+        let w = g.as_mut().unwrap();
+        let from = p.first.saturating_sub(1) as u64;
+        if w.frames() != from && w.truncate_to(from)? != from {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("protocols from packet {} came out of order", p.first),
+            ));
+        }
+        let sets = p.sets.iter().filter_map(|(d, words)| {
+            let name = names.get(*d as usize)?;
+            Some((name.as_str(), &words[..]))
+        });
+        w.push(p.frames, sets)?;
+        let done = w.frames();
+        if done >= self.rows.load(Ordering::Acquire) {
+            w.finish()?;
+            *g = None;
+        }
+        self.indexed.store(done, Ordering::Release);
+        Ok(())
     }
 
     fn on_pass1_done(&self, frames: u32) -> io::Result<()> {
@@ -1206,9 +1415,8 @@ impl Shared {
         let mut g = self.writers.lock().unwrap();
         let was_writing = g.is_some();
         if let Some(w) = g.as_mut() {
-            w.cols.finish()?;
-            w.protos.finish()?;
-            self.rows.store(w.cols.rows(), Ordering::Release);
+            w.finish()?;
+            self.rows.store(w.rows(), Ordering::Release);
             self.tail.lock().unwrap().clear();
             *g = None;
         }
@@ -1298,7 +1506,7 @@ impl Shared {
         Meta {
             frames,
             complete,
-            prefs: prefs_key(&self.cfg.prefs),
+            prefs: prefs_key(&self.cfg.prefs(self.bounded.load(Ordering::Acquire))),
             env: env_key(&self.cfg.worker),
             config: config_key(&inputs),
             inputs,
@@ -1362,6 +1570,8 @@ impl Shared {
                             self.wake();
                             return;
                         }
+                        // Only a shortcut: without it the worker makes it again.
+                        let _ = self.send_index();
                         if self.writers.lock().unwrap().is_some() {
                             // Record the key now, so an interrupted Pass 1 can resume.
                             if let Err(e) = self.write_meta(0, false, self.stamp.clone()) {
@@ -1377,6 +1587,16 @@ impl Shared {
                 }
                 Message::Slice { first, rows } => self.on_slice(first, rows),
                 Message::Pass1Done { frames } => self.on_pass1_done(frames),
+                Message::Protos(p) => {
+                    let (done, n) = (p.first as u64 - 1, p.frames as u64);
+                    if self.on_protos(p).is_err() {
+                        // A full disk: this session's worker has its own copy; the next one
+                        // makes the index again.
+                        *self.index.lock().unwrap() = None;
+                        self.indexed.store(done + n, Ordering::Release);
+                    }
+                    Ok(())
+                }
                 Message::Error { req: 0, message } => {
                     // Pass 1 stopped (e.g. a truncated file). Keep what we have; the
                     // Pass1Done that follows records the error with the cache.
@@ -1410,8 +1630,84 @@ impl Shared {
         {
             return;
         }
-        self.on_crash();
+        let why = self.stopped_for.lock().unwrap().take();
+        match why {
+            Some(StoppedFor::Bounded(b)) => self.restart_bounded(b),
+            why => self.on_crash(matches!(why, Some(StoppedFor::Memory))),
+        }
         self.wake();
+        // Asked for while there was no worker to stop.
+        if let Some(why) = self.stopped_for.lock().unwrap().take() {
+            self.stop_worker(why);
+        }
+    }
+
+    /// Stops the main worker; its reader thread goes on with `why`, so that nothing it still
+    /// has to say gets into the next session.
+    fn stop_worker(self: &Arc<Self>, why: StoppedFor) {
+        *self.stopped_for.lock().unwrap() = Some(why);
+        let had_one = {
+            let mut g = self.main.lock().unwrap();
+            g.as_mut().map(|p| p.child.kill()).is_some()
+        };
+        if !had_one && matches!(*self.state.lock().unwrap(), Pass1State::Failed(_)) {
+            // It is gone for good, and its reader with it.
+            let why = self.stopped_for.lock().unwrap().take();
+            if let Some(StoppedFor::Bounded(b)) = why {
+                self.restart_bounded(b);
+                self.wake();
+            }
+        }
+    }
+
+    fn restart_bounded(self: &Arc<Self>, bounded: bool) {
+        self.session.store(0, Ordering::Release);
+        self.session_done.store(false, Ordering::Release);
+        self.bounded.store(bounded, Ordering::Release);
+        *self.forecast.lock().unwrap() = None;
+        self.restarts.store(0, Ordering::Release);
+        self.stop_peek();
+        self.fail_pending("the analysis starts over");
+        if let Err(e) = self.restart_from_scratch() {
+            self.set_failed(&format!("the dissection engine couldn't restart: {e}"));
+        }
+    }
+
+    /// Looks after the memory: `first` is the worker's use and packets when first looked at.
+    fn check_memory(self: &Arc<Self>, m: memory::Sample, first: (u64, u64)) {
+        let done = self.session.load(Ordering::Acquire);
+        let auto = *self.memory.lock().unwrap() == MemoryMode::Auto;
+        let bounded = self.bounded.load(Ordering::Acquire);
+        let reading = !self.session_done.load(Ordering::Acquire);
+        if m.critical() {
+            if auto && !bounded {
+                self.ran_out.store(true, Ordering::Release);
+                self.stop_worker(StoppedFor::Bounded(true));
+            } else if reading && done > 1 {
+                self.stop_worker(StoppedFor::Memory);
+            }
+            return;
+        }
+        // Long enough to tell the packets' share from the worker's own.
+        if !auto || bounded || !reading || done < first.1 + FORECAST_PACKETS {
+            return;
+        }
+        let mut g = self.forecast.lock().unwrap();
+        if g.is_some() {
+            return;
+        }
+        let c = &self.cfg;
+        let Some(frames) = packetide_core::cache::recorded_frames(&c.capture, &c.cache_dir) else {
+            return; // still being indexed, or a live capture
+        };
+        let each = m.worker.saturating_sub(first.0) as f64 / (done - first.1) as f64;
+        let needed = m.worker + (each * frames.saturating_sub(done) as f64) as u64;
+        let room = m.room();
+        if needed > room {
+            *g = Some(Forecast { needed, room });
+            drop(g);
+            self.wake();
+        }
     }
 
     fn notice(&self, text: String) {
@@ -1447,6 +1743,9 @@ impl Shared {
         // nothing else (a UI reader on Windows) still holds it.
         *self.reader.lock().unwrap() = None;
         *self.writers.lock().unwrap() = None;
+        *self.index.lock().unwrap() = None;
+        self.indexed.store(0, Ordering::Release);
+        self.index_crashes.store(0, Ordering::Release);
         let root = &self.cfg.cache_dir;
         let old = self.sdir();
         let (n, dir, lock) = new_session(root)?;
@@ -1497,7 +1796,10 @@ impl Shared {
     /// * It crashed reading Pass 1's next frame, or on one frame too many: the analysis ends
     ///   before that frame, and the packets up to it stay usable.
     /// * Anything else (killed from outside, a crash between frames): restart.
-    fn on_crash(self: &Arc<Self>) {
+    /// * We stopped it because the memory is full: the analysis ends well before the packet it
+    ///   had got to.
+    fn on_crash(self: &Arc<Self>, memory_full: bool) {
+        let got_to = self.session.load(Ordering::Acquire);
         // First: whoever gets an error below must not think the session is still complete.
         self.session.store(0, Ordering::Release);
         self.session_done.store(false, Ordering::Release);
@@ -1514,6 +1816,9 @@ impl Shared {
             self.set_failed(&why);
         };
 
+        if memory_full {
+            return self.end_for_memory(got_to);
+        }
         if phase == 5 || matches!(&status, Some(Ok(s)) if process::is_deliberate_exit(s)) {
             let error = self.pass1_error.lock().unwrap().clone();
             // Its one message before the end was why: it couldn't open the file.
@@ -1527,7 +1832,7 @@ impl Shared {
         }
         let too_many = self.quarantined.lock().unwrap().len() >= MAX_QUARANTINE;
         let in_pass1 = crashed && phase == 1 && frame != 0 && !too_many;
-        let in_request = crashed && (phase == 2 || phase == 3) && frame != 0;
+        let in_request = crashed && matches!(phase, 2 | 3 | 6) && frame != 0;
         // The frame can't be skipped: end the file before it.
         let end_here = crashed
             && frame > 1
@@ -1563,6 +1868,9 @@ impl Shared {
             self.quarantined.lock().unwrap().push(frame);
             format!("the dissection engine crashed on frame {frame}; that frame is now skipped")
         } else if in_request {
+            if phase == 6 {
+                self.index_crashes.fetch_add(1, Ordering::AcqRel);
+            }
             self.visited_quarantined.lock().unwrap().push(frame);
             format!(
                 "the dissection engine crashed showing frame {frame}; trees and filters now skip it"
@@ -1578,18 +1886,14 @@ impl Shared {
         }
         self.fail_pending(&why);
 
-        // A Pass 1 crash on a frame: cut the sidecars back to a sealed protocol chunk and
-        // re-emit from there. Otherwise Pass 1 output is untouched.
+        // A Pass 1 crash on a frame: cut the rows back to a sealed block and re-emit from
+        // there. Otherwise Pass 1 output is untouched.
         let resume = {
             let mut g = self.writers.lock().unwrap();
             match g.as_mut() {
                 Some(w) if in_pass1 => {
-                    let at = (w.protos.frames() / CHUNK_FRAMES) * CHUNK_FRAMES;
-                    let at = w
-                        .protos
-                        .truncate_to(at)
-                        .and_then(|at| w.cols.truncate_to(at));
-                    match at {
+                    let at = w.rows().min(frame as u64 - 1);
+                    match w.truncate_to(at) {
                         Ok(at) => {
                             let mut tail = self.tail.lock().unwrap();
                             tail.clear();
@@ -1606,11 +1910,43 @@ impl Shared {
                         }
                     }
                 }
-                Some(w) => w.cols.rows() + 1,
+                Some(w) => w.rows() + 1,
                 None => self.rows.load(Ordering::Acquire) + 1,
             }
         };
         if let Err(e) = self.spawn_main(resume) {
+            self.set_failed(&format!("the dissection engine couldn't restart: {e}"));
+        }
+    }
+
+    fn end_for_memory(self: &Arc<Self>, got_to: u64) {
+        let last = got_to / 5 * 4;
+        let why = format!(
+            "{MEMORY_FULL}; packets from {} on aren't analyzed",
+            last + 1
+        );
+        self.fail_pending(&why);
+        let cut = {
+            let mut g = self.writers.lock().unwrap();
+            // A finished analysis has all its rows; only details and filters are lost.
+            let Some(w) = g.as_mut().filter(|_| last > 0) else {
+                return self.set_failed(&format!(
+                    "{MEMORY_FULL}; packet details and filters aren't available"
+                ));
+            };
+            w.truncate_to(last)
+        };
+        let kept = match cut {
+            Ok(kept) => kept,
+            Err(e) => return self.stop_writing(&e),
+        };
+        self.last_frame.store(last as u32, Ordering::Release);
+        *self.pass1_error.lock().unwrap() = Some(why);
+        self.tail.lock().unwrap().clear();
+        self.rows.store(kept, Ordering::Release);
+        *self.reader.lock().unwrap() = None;
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        if let Err(e) = self.spawn_main(kept + 1) {
             self.set_failed(&format!("the dissection engine couldn't restart: {e}"));
         }
     }
@@ -1653,6 +1989,33 @@ impl Shared {
                 },
             );
         }
+    }
+}
+
+/// Runs until the engine is closed.
+fn watch_memory(s: Weak<Shared>) {
+    let mut first = (0, (0, 0)); // incarnation, (bytes, packets) when first seen reading
+    loop {
+        std::thread::sleep(MEMORY_CHECK);
+        let Some(s) = s.upgrade() else { return };
+        if s.shutting_down.load(Ordering::Acquire) {
+            return;
+        }
+        let m = s
+            .main
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|p| memory::sample(&p.child, s.cfg.memory_limit));
+        let done = s.session.load(Ordering::Acquire);
+        let inc = s.incarnation.load(Ordering::Acquire);
+        let Some(m) = m.filter(|_| done > 0) else {
+            continue;
+        };
+        if first.0 != inc {
+            first = (inc, (m.worker, done));
+        }
+        s.check_memory(m, first.1);
     }
 }
 

@@ -1,0 +1,4 @@
+# Captures checked without the protocol index (file<TAB>reason): their dissector shows something
+# else each time it sees a packet again, in Wireshark too. `tshark -2` sees it twice; the index
+# makes it three times.
+nvme-mi-admin-logpage-windowed.pcapng	packet-nvme.c's ANA log page moves its position in the page (tr_off) on every visit

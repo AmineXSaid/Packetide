@@ -230,6 +230,15 @@ struct Ctx {
     rules: Rules,
     /// The type of each field.
     types: BTreeMap<String, String>,
+    /// Files checked without the protocol index, and why.
+    without_index: BTreeMap<String, String>,
+}
+
+impl Ctx {
+    fn indexed(&self, file: &Path) -> bool {
+        let name = file.file_name().unwrap_or_default().to_string_lossy();
+        !self.without_index.contains_key(&*name)
+    }
 }
 
 #[derive(Default)]
@@ -322,7 +331,7 @@ pub fn run(o: Options) -> io::Result<bool> {
     // SAFETY: nothing else runs yet; every worker and tshark started from here inherits it.
     unsafe { std::env::set_var("WIRESHARK_CONFIG_DIR", &config) };
 
-    let exclusions = load_exclusions();
+    let exclusions = load_list("oracle-exclusions.txt");
     let mut files: Vec<PathBuf> = std::fs::read_dir(&corpus)?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_file())
@@ -377,6 +386,7 @@ pub fn run(o: Options) -> io::Result<bool> {
     let ctx = Arc::new(Ctx {
         rules,
         types,
+        without_index: load_list("oracle-without-index.txt"),
         worker,
         tshark,
         keys: corpus.parent().unwrap_or(&corpus).join("keys"),
@@ -528,6 +538,16 @@ pub fn run(o: Options) -> io::Result<bool> {
         }
         let _ = writeln!(r);
     }
+    if !ctx.without_index.is_empty() {
+        let _ = writeln!(
+            r,
+            "## Checked without the protocol index (xtask/oracle-without-index.txt)\n"
+        );
+        for (f, why) in &ctx.without_index {
+            let _ = writeln!(r, "- {f}: {why}");
+        }
+        let _ = writeln!(r);
+    }
     let _ = writeln!(r, "## Not captures (tshark can't read them)\n");
     for (f, o) in results.iter().filter(|(_, o)| o.skipped.is_some()) {
         let _ = writeln!(r, "- {f}: {}", o.skipped.as_deref().unwrap_or(""));
@@ -582,9 +602,9 @@ fn write_suite_config(suite: &Path, keys: &Path, dir: &Path) -> io::Result<bool>
     Ok(true)
 }
 
-/// `xtask/oracle-exclusions.txt`: `file<TAB>reason` per line, `#` comments.
-fn load_exclusions() -> BTreeMap<String, String> {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("oracle-exclusions.txt");
+/// `xtask/<file>`: `capture<TAB>reason` per line, `#` comments. May not exist.
+fn load_list(file: &str) -> BTreeMap<String, String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
     std::fs::read_to_string(path)
         .unwrap_or_default()
         .lines()
@@ -738,6 +758,8 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     let dir = ctx.scratch.join(idx.to_string());
     let mut cfg = EngineConfig::new(ctx.worker.clone(), file.to_path_buf(), dir.clone());
     cfg.prefs = prefs.clone();
+    cfg.shortcuts = ctx.indexed(file);
+    let indexed = cfg.shortcuts;
     let engine = Engine::start(cfg, || {})?;
     let t = Instant::now();
     while engine.state() == Pass1State::Running {
@@ -828,7 +850,7 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     ) {
         out.failures.push(("row colors".into(), d));
     }
-    if let Some(d) = check_protocols(ctx, &engine, &prefs, &path, &layers)? {
+    if indexed && let Some(d) = check_protocols(ctx, &engine, &prefs, &path, &layers)? {
         out.failures.push(("protocols".into(), d));
     }
     let frames = theirs.len().min(ours.len()) as u64;
@@ -1486,6 +1508,13 @@ fn check_protocols(
     path: &str,
     layers: &[[String; 2]],
 ) -> io::Result<Option<String>> {
+    let t = Instant::now();
+    while engine.indexing().is_some() {
+        if t.elapsed() > TIMEOUT {
+            return Err(io::Error::other("the protocol index timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let kept = packetide_core::protos::ProtosReader::open(&engine.session_dir());
     let mut theirs: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
     for (i, l) in layers.iter().enumerate() {
@@ -2712,6 +2741,7 @@ fn check_plain_trees(
 ) -> io::Result<Option<String>> {
     let mut cfg = EngineConfig::new(ctx.worker.clone(), file.to_path_buf(), dir.to_path_buf());
     cfg.prefs = prefs.to_vec();
+    cfg.shortcuts = ctx.indexed(file);
     let engine = Engine::start(cfg, || {})?;
     let t = Instant::now();
     while engine.state() == Pass1State::Running {

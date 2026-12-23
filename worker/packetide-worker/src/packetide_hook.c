@@ -64,6 +64,8 @@ typedef struct packetide_tls_state {
 	packetide_hook_tables_t *active_tables;
 	size_t words;
 	uint64_t *bitset;
+	bool every_field;
+	GHashTable *gates; /* hfids proto_field_is_referenced() was asked about */
 } packetide_tls_state_t;
 
 static void
@@ -74,6 +76,7 @@ packetide_tls_state_free(gpointer p)
 		tables_unref(st->active_tables);
 		st->active_tables = NULL;
 		g_free(st->bitset);
+		if (st->gates != NULL) g_hash_table_destroy(st->gates);
 		g_free(st);
 	}
 }
@@ -362,6 +365,33 @@ packetide_record_hfid(int hfid)
 			}
 		}
 	}
+}
+
+void
+packetide_capture_every_field(bool on)
+{
+	packetide_tls_state_t *st = get_tls_state(true);
+	st->every_field = on;
+	if (on && st->gates == NULL)
+		st->gates = g_hash_table_new(g_direct_hash, g_direct_equal);
+}
+
+bool
+packetide_wants_every_field(int hfid)
+{
+	packetide_tls_state_t *st = get_tls_state(false);
+	if (st == NULL || !st->capturing || !st->every_field) {
+		return false;
+	}
+	g_hash_table_add(st->gates, GINT_TO_POINTER(hfid));
+	return true;
+}
+
+bool
+packetide_field_gates_work(int hfid)
+{
+	packetide_tls_state_t *st = get_tls_state(false);
+	return st != NULL && st->gates != NULL && g_hash_table_contains(st->gates, GINT_TO_POINTER(hfid));
 }
 
 bool
