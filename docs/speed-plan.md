@@ -76,7 +76,7 @@ Gains below marked "guess" are not measured.
 - **What:** splitting the file between workers gives wrong results, because each lacks what came before. Instead, **every** worker reads the whole file, then they share out the background pass and long filters.
 - **Gain:** guess 2-3 times on the background pass and on slow filters. **None on the first load**.
 - **Risk:** low for results: each worker has the full state. A mismatch between workers can be tested directly.
-- **Costs:** memory times the number of workers, so only for files that fit (guess: up to 2-3 million packets on 16 GB). The first load gets slower while others read too: three at once took 37 s instead of 24 s in one test, so the helpers must start after it.
+- **Costs:** memory times the number of workers, so only for files that fit (guess: up to 2-3 million packets on 16 GB). The first load probably gets slower while others read too (not measured), so the helpers should start after it.
 - **Effort:** 1-2 weeks.
 - **Stop if:** 1 and 4 already make the background pass short enough. The helpers' own read costs as much as a first load, which eats most of the gain.
 
