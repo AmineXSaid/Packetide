@@ -1,0 +1,157 @@
+# Tests to run on a Windows machine
+
+Packetide has been built and tested on Linux, and its Windows build under Wine. **Nothing below has run on real Windows yet.** Tick a box when it passes, and write down what failed.
+
+## What has already been checked
+
+| Checked | Where |
+|---|---|
+| Whole test suite, tshark comparison, reopen time on a 2 GB capture | Linux |
+| Core, engine and worker tests, with `packetide-worker.exe` | Wine |
+| `packetide-worker.exe` against the Linux tshark, all captures | Wine |
+| The app itself (`packetide.exe`) | Type-checked for Windows only: never linked or started |
+| Real capture with Npcap | Never |
+
+Wine doesn't show how fast Windows is, and nothing here has met Defender, a real display or a network adapter.
+
+## 1. Setup
+
+You need:
+
+- [ ] Windows 10 or 11, 64-bit
+- [ ] Visual Studio Build Tools with "Desktop development with C++" (the MSVC linker and the Windows SDK)
+- [ ] [rustup](https://rustup.rs); it installs the Rust version in `rust-toolchain.toml` by itself
+- [ ] Wireshark **5.0.1** with Npcap. It must be this version: the tests compare with its tshark
+- [ ] WSL with Ubuntu 24.04, to build the worker
+
+Build the worker in WSL, from a clone inside WSL's own disk (much faster than `/mnt/c`):
+
+```bash
+sudo apt-get update && sudo apt-get install -y cmake ninja-build clang lld llvm gcc flex bison perl python3 pkg-config zstd curl patch xz-utils
+```
+
+```bash
+worker/packetide-worker/build.sh --windows
+```
+
+Copy the worker, and the captures with the keys and settings next to them, to Windows:
+
+```bash
+mkdir -p /mnt/c/packetide-test && cp -r target/wireshark/windows/worker target/wireshark/wireshark-5.0.1/test /mnt/c/packetide-test/
+```
+
+In PowerShell, in a clone of the repository on Windows. Set these again in every new window:
+
+```powershell
+$env:PACKETIDE_WORKER = "C:\packetide-test\worker\packetide-worker.exe"
+$env:PACKETIDE_CORPUS = "C:\packetide-test\test\captures"
+$env:PACKETIDE_TSHARK = "C:\Program Files\Wireshark\tshark.exe"
+$env:PACKETIDE_DUMPCAP = "C:\Program Files\Wireshark\dumpcap.exe"
+$env:PACKETIDE_REQUIRE_DUMPCAP = "1"
+```
+
+With `PACKETIDE_REQUIRE_DUMPCAP` set, a test that can't use dumpcap fails. Without it, the test leaves itself out and counts as passed. Don't set `PACKETIDE_SKIP_WORKER_TESTS`: it does the same for the worker's tests.
+
+## 2. Automatic tests
+
+- [ ] **The app builds**
+
+  ```powershell
+  cargo build --release -p packetide-ui
+  ```
+
+- [ ] **Whole test suite.** Includes two tests that have never run on Windows: the frame index against tshark (`tshark_parity_on_frame_index`), and stopping a real dumpcap on the loopback adapter (`real_dumpcap_stop_leaves_a_complete_file_with_isb`).
+
+  ```powershell
+  cargo test --workspace
+  ```
+
+- [ ] **Comparison with tshark, a few files first**
+
+  ```powershell
+  cargo xtask oracle --only http
+  ```
+
+- [ ] **Comparison with tshark, every capture.** Took 25 to 35 minutes on Linux with 4 jobs. The report is in `target\oracle\report.md`. This is what closes milestone M2.
+
+  ```powershell
+  cargo xtask oracle --jobs 4
+  ```
+
+- [ ] **The same, with a profile that changes settings**
+
+  ```powershell
+  cargo xtask oracle --jobs 4 --profile xtask/oracle-profile
+  ```
+
+- [ ] **Reopening a large capture takes less than 200 ms** (5 ms on Linux). The first command makes a 2 GB capture; a real one is better if you have it.
+
+  ```powershell
+  cargo run --release -p packetide-core --example gen_capture -- C:\packetide-test\big.pcapng 2048
+  $env:PACKETIDE_BIG_CAPTURE = "C:\packetide-test\big.pcapng"
+  cargo test --release -p packetide-engine --test reopen_big -- --ignored --nocapture
+  ```
+
+### Differences to expect in the comparison
+
+- The Wireshark installer's tshark is built with MSVC and with libraries our worker doesn't have (GeoIP, SMI, Kerberos decryption, Lua). A difference in those is not a bug in Packetide.
+- `dtn_udpcl_bpv7_eid_schemes.pcap` may differ in "Protocols in frame". Wireshark sorts BPv7 blocks with a comparison that leaves ties to the C library.
+- Under Wine, times in UTC ended in `-0000` instead of `+0000`. Real Windows should not do this; if it does, note it.
+- The comparison has only been run with a tshark from a build folder, never with an installed one. If it stops at once with an error about folders or coloring rules, the comparison tool needs a fix, not the worker.
+
+## 3. The app, by hand
+
+Put the worker next to the app, and clear the variable so that the app has to find it as it will for a user:
+
+```powershell
+Copy-Item -Recurse C:\packetide-test\worker target\release\worker
+Remove-Item Env:PACKETIDE_WORKER
+.\target\release\packetide.exe C:\packetide-test\test\captures\http.pcap
+```
+
+**Opening files**
+
+- [ ] The packet list, details and bytes fill in, and a filter such as `http` works
+- [ ] A capture whose name has accents, Arabic or Japanese characters opens
+- [ ] A capture on a network share opens (`\\server\share\...`)
+- [ ] The same capture opens in two windows at once
+- [ ] Started by a double-click, the app also opens a console window (expected for now: it is built as a console program)
+- [ ] The Open dialog works; closing the app leaves no `packetide-worker.exe` in Task Manager
+
+**Live capture**
+
+- [ ] The interface list shows your adapters
+- [ ] Packets appear while capturing on Wi-Fi or Ethernet
+- [ ] Stop leaves a file that Wireshark opens without a warning
+- [ ] No `dumpcap.exe` is left in Task Manager after Stop, or after ending `packetide.exe` from Task Manager during a capture
+- [ ] With Npcap set to administrators only, the app offers to restart as administrator, and capturing then works
+
+**Display and speed**
+
+- [ ] Text is sharp at 100%, 125%, 150% and 175% scaling, and when moving between two screens
+- [ ] Scrolling stays under 8.33 ms a frame on a 120 Hz screen. This scrolls 2000 pages and prints the timings:
+
+  ```powershell
+  $env:PACKETIDE_BENCH = "2000"
+  .\target\release\packetide.exe C:\packetide-test\big.pcapng
+  Remove-Item Env:PACKETIDE_BENCH
+  ```
+
+- [ ] A 6 GB capture opens quickly and memory stays flat while it is indexed
+- [ ] On a keyboard with AltGr, typing `@`, `[` or `|` in the filter bar doesn't trigger a shortcut
+
+**Security software**
+
+- [ ] Defender doesn't block or quarantine `packetide-worker.exe` (it isn't signed)
+- [ ] Opening a capture isn't much slower with Defender's real-time protection on
+
+## 4. GitHub CI
+
+The workflow has a Windows job that runs part 2 without the tshark comparison, but it has never started: GitHub reports the account as locked for billing.
+
+- [ ] Clear the billing lock in the GitHub account's settings
+- [ ] Rerun the workflow; `Worker for Windows` and `Windows` pass
+
+## If something fails
+
+Keep the command, its output and `target\oracle\report.md` if there is one. For a problem in the app, keep the capture file too.
