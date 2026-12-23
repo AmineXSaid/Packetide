@@ -28,7 +28,7 @@
    - **Zero false negatives** on display filters: `TSharkMatches(F) ⊆ PrunerUpperBound(F)` is an absolute invariant.
    - Accurate stateful TCP/L7 reassembly, decryption, and `2-pass`-consistent behavior.
    - **Explicit UI badges** whenever displayed rows are `Provisional` (pre-Pass-1 peek) or running under a `Bounded-RAM` profile, or if a dissector fault quarantined a malformed frame.
-   - Automated differential parity tests against `tshark` (so far run on Linux only: the worker has no Windows build yet).
+   - Automated differential parity tests against `tshark` (run with the Linux worker, and with the Windows worker under Wine; not yet on Windows itself).
 
 8. **License (`GPL-2.0-or-later` Compatible):**
    Full GPLv2+ compatibility is accepted, enabling clean CMake source builds and deep integration with `libwireshark` / `libwiretap` / `libwsutil`.
