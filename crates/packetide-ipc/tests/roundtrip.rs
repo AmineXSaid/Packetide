@@ -104,11 +104,6 @@ fn every_request_and_message_round_trips() {
                     dst: "10.0.0.2".into(),
                     protocol: "DNS".into(),
                     info: "Standard query 0x1 A example.com".into(),
-                    color: Some(Color {
-                        fg: [1, 2, 3],
-                        bg: [4, 5, 6],
-                    }),
-                    severity: 6,
                     quarantined: false,
                 },
                 Row {
@@ -119,6 +114,23 @@ fn every_request_and_message_round_trips() {
         },
         Message::Pass1Done { frames: 12 },
         Message::Protos(slice()),
+        Message::Marks {
+            first: 65,
+            runs: vec![
+                MarkRun {
+                    frames: 70_000,
+                    color: Some(Color {
+                        fg: [1, 2, 3],
+                        bg: [4, 5, 6],
+                    }),
+                    severity: 6,
+                },
+                MarkRun {
+                    frames: 1,
+                    ..Default::default()
+                },
+            ],
+        },
         Message::Value {
             req: 8,
             value: "GET".into(),

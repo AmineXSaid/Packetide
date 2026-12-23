@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 11;
+pub const IPC_VERSION: u32 = 12;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -45,6 +45,7 @@ mod tag {
     pub const NOTICE: u8 = 0x8E;
     pub const FIELD_AT_REPLY: u8 = 0x8F;
     pub const PROTOS_FOUND: u8 = 0x90;
+    pub const MARKS: u8 = 0x91;
 }
 
 /// Frame numbers are 1-based, as in Wireshark.
@@ -233,10 +234,16 @@ pub struct Row {
     pub dst: String,
     pub protocol: String,
     pub info: String,
+    pub quarantined: bool,
+}
+
+/// `frames` packets in a row with the same coloring rule and severity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct MarkRun {
+    pub frames: u32,
     pub color: Option<Color>,
     /// Highest expert severity, `PI_SEVERITY >> 20` (0 none, 1 comment, 2 chat, 4 note, 6 warn, 8 error).
     pub severity: u8,
-    pub quarantined: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -312,6 +319,11 @@ pub enum Message {
     /// After Pass 1, while the worker has nothing else to do: in order, from packet 1 or
     /// where [`Request::Protos`] ended.
     Protos(ProtoSlice),
+    /// How the packets from `first` on look in the list (those of the `Protos` that follows).
+    Marks {
+        first: u32,
+        runs: Vec<MarkRun>,
+    },
     Tree {
         req: u32,
         frame: u32,
@@ -634,12 +646,21 @@ impl Message {
                 w.u32(*first).u32(rows.len() as u32);
                 for r in rows {
                     w.str(&r.src).str(&r.dst).str(&r.protocol).str(&r.info);
-                    w.color(r.color);
-                    w.u8(r.severity).u8(r.quarantined as u8);
+                    w.u8(r.quarantined as u8);
                 }
                 w
             }
             Message::Protos(p) => p.encode(tag::PROTOS_FOUND),
+            Message::Marks { first, runs } => {
+                let mut w = W::new(tag::MARKS);
+                w.u32(*first).u32(runs.len() as u32);
+                for r in runs {
+                    w.u32(r.frames);
+                    w.color(r.color);
+                    w.u8(r.severity);
+                }
+                w
+            }
             Message::Pass1Done { frames } => {
                 let mut w = W::new(tag::PASS1_DONE);
                 w.u32(*frames);
@@ -848,26 +869,35 @@ impl Message {
             }
             tag::SLICE => {
                 let first = c.u32()?;
-                let n = c.count(30)?;
+                let n = c.count(17)?;
                 let mut rows = Vec::with_capacity(n);
                 for _ in 0..n {
                     let (src, dst, protocol, info) = (c.str()?, c.str()?, c.str()?, c.str()?);
-                    let color = c.color()?;
-                    let severity = c.u8()?;
                     let quarantined = c.u8()? & 1 != 0;
                     rows.push(Row {
                         src,
                         dst,
                         protocol,
                         info,
-                        color,
-                        severity,
                         quarantined,
                     });
                 }
                 Message::Slice { first, rows }
             }
             tag::PROTOS_FOUND => Message::Protos(ProtoSlice::decode(&mut c)?),
+            tag::MARKS => {
+                let first = c.u32()?;
+                let n = c.count(18)?;
+                let mut runs = Vec::with_capacity(n);
+                for _ in 0..n {
+                    runs.push(MarkRun {
+                        frames: c.u32()?,
+                        color: c.color()?,
+                        severity: c.u8()?,
+                    });
+                }
+                Message::Marks { first, runs }
+            }
             tag::PASS1_DONE => Message::Pass1Done { frames: c.u32()? },
             tag::TREE_REPLY => {
                 let (req, frame, parent) = (c.u32()?, c.u32()?, c.u32()?);

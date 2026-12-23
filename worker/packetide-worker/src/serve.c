@@ -84,6 +84,7 @@
 #include "packetide_ipc.h"
 
 #define SLICE_FRAMES 4096u
+#define SLICE_LEAST 512u /* Pass 1 gets this far between requests */
 /* How long filters and the index work before looking for requests, and how often a filter
  * reports (its first match goes out at once). In microseconds. */
 #define STEP_US 4000
@@ -496,7 +497,6 @@ static wtap_rec g_p1_rec;
 static epan_dissect_t *g_p1_edt;
 static bool g_pass1_done;
 
-/* Reads and dissects up to `limit` more frames. Returns false at end of file / error. */
 /* Frees the list of all coloring rules the frame matches, about 100 bytes a frame, that
  * packet-frame.c keeps for its tree: whoever shows the tree colors the frame again (recolor),
  * and the rule the frame gets is in frame_data. */
@@ -514,6 +514,11 @@ static void drop_rule_list(packet_info *pinfo)
 	}
 }
 
+/* Reads and dissects up to `limit` more frames. Returns false at end of file / error.
+ *
+ * As Wireshark does when it loads a file, this builds no protocol tree (unless a plugin asks for
+ * fields) and matches no coloring rules: that would take longer than all the rest. The rows on
+ * screen get their color from serve_rows, all of them from index_step. */
 static bool pass1_slice(uint32_t limit)
 {
 	buf_t *b = msg_begin(PI_MSG_SLICE);
@@ -526,6 +531,8 @@ static bool pass1_slice(uint32_t limit)
 	int64_t data_offset = 0;
 
 	for (uint32_t n = 0; n < limit; n++) {
+		/* Someone is waiting (rows scrolled to, a packet selected). */
+		if (n >= SLICE_LEAST && n % 64 == 0 && g_async_queue_length(g_requests) > 0) break;
 		if (g_last_frame != 0 && cf.count >= g_last_frame) {
 			more = false;
 			break;
@@ -547,21 +554,11 @@ static bool pass1_slice(uint32_t limit)
 		}
 
 		bool quarantined = g_skip && g_hash_table_contains(g_skip, GUINT_TO_POINTER(framenum));
-		const color_filter_t *color = NULL;
-		uint8_t sev = 0;
 		if (!quarantined) {
 			breadcrumb(1, framenum);
 			want_afresh(WANTS_PASS1);
-			color_filters_prime_edt(g_p1_edt);
-			if (hf_expert_severity >= 0) epan_dissect_prime_with_hfid(g_p1_edt, hf_expert_severity);
-			fd.need_colorize = 1;
-			/* Captured for the cheaper tree nodes only: a frame can have more protocols
-			 * once the rest of the file is known, so index_step finds them. */
-			packetide_dissect_run_captured(g_p1_edt, cf.cd_t, &g_p1_rec, &fd, &cf.cinfo, NULL, 0);
+			epan_dissect_run(g_p1_edt, cf.cd_t, &g_p1_rec, &fd, &cf.cinfo);
 			epan_dissect_fill_in_columns(g_p1_edt, false, true);
-			color = fd.color_filter;
-			sev = severity_of(g_p1_edt);
-			drop_rule_list(&g_p1_edt->pi);
 		}
 		if (g_live) {
 			const conversation_t *c;
@@ -590,8 +587,6 @@ static bool pass1_slice(uint32_t limit)
 				put_str(b, col_text(col_proto));
 				put_str(b, col_text(col_info));
 			}
-			put_color(b, color);
-			put_u8(b, quarantined ? (uint8_t)(PI_ERROR >> 20) : sev);
 			put_u8(b, quarantined ? 1 : 0);
 		}
 
@@ -1060,14 +1055,16 @@ static void serve_bytes(const request_t *r)
 
 /* ---------- final rows ---------- */
 
-/* `r->node` packet-list rows from `r->frame`, dissected with the whole file known. Pass 1
- * wrote the rows before later frames were read, so they lack what those add ("reply in",
- * reassembly, a protocol found later, another coloring rule). Wireshark dissects a row when
- * it shows it (PacketListRecord::dissect); so does this. */
+/* `r->node` packet-list rows from `r->frame`, dissected with all of the file known that has
+ * been read. Pass 1 wrote the rows before later frames were read, so they lack what those add
+ * ("reply in", reassembly, a protocol found later), and they have no color. Wireshark dissects
+ * a row when it shows it (PacketListRecord::dissect); so does this. */
 static void serve_rows(const request_t *r)
 {
-	if (g_peek || !g_pass1_done) { send_error(r->req, "the file isn't fully dissected yet"); return; }
-	if (r->frame == 0 || r->frame > cf.count) { send_error(r->req, "no such frame"); return; }
+	if (g_peek || r->frame == 0 || r->frame > cf.count) {
+		send_error(r->req, g_peek || g_pass1_done ? "no such frame" : "the frame is not dissected yet");
+		return;
+	}
 	uint32_t n = MIN(r->node, cf.count - r->frame + 1);
 	n = MIN(n, SLICE_FRAMES);
 	wtap_rec rec;
@@ -1223,14 +1220,50 @@ static void filter_done(uint32_t req, uint32_t scanned_to, uint32_t matched, boo
  * Pass 1 is over, and whenever there is nothing else to do, the worker dissects the packets
  * again as a filter would, with every field asked for. A filter then skips the packets that
  * lack the protocols it needs; those not indexed yet it looks at as before.
+ *
+ * The same dissection finds each packet's coloring rule and expert severity, for the marks
+ * beside the scroll bar and for the rows when the file is opened again.
  */
 static epan_dissect_t *g_ix_edt;
 static wtap_rec g_ix_rec;
 static uint32_t g_ix_sent; /* frames the app knows about */
 static bool g_ix_whole = true; /* nothing of it came from the app */
 
+/* The coloring rule and expert severity of the packets indexed since index_send: how many
+ * packets in a row have the same. */
+typedef struct { uint32_t frames; const color_filter_t *color; uint8_t severity; } mark_t;
+static GArray *g_marks;
+
+static void mark(const color_filter_t *color, uint8_t severity)
+{
+	if (!g_marks) g_marks = g_array_new(FALSE, FALSE, sizeof(mark_t));
+	mark_t *last = g_marks->len ? &g_array_index(g_marks, mark_t, g_marks->len - 1) : NULL;
+	if (last && last->color == color && last->severity == severity) {
+		last->frames++;
+		return;
+	}
+	const mark_t m = { 1, color, severity };
+	g_array_append_val(g_marks, m);
+}
+
+static void marks_send(void)
+{
+	buf_t *b = msg_begin(PI_MSG_MARKS);
+	put_u32(b, g_ix_sent + 1);
+	put_u32(b, g_marks->len);
+	for (unsigned i = 0; i < g_marks->len; i++) {
+		const mark_t *m = &g_array_index(g_marks, mark_t, i);
+		put_u32(b, m->frames);
+		put_color(b, m->color);
+		put_u8(b, m->severity);
+	}
+	msg_send(b);
+	g_array_set_size(g_marks, 0);
+}
+
 static void index_forget(void)
 {
+	if (g_marks) g_array_set_size(g_marks, 0);
 	for (int p = 0; p < g_num_protos; p++) { g_free(g_proto_bm[p]); g_proto_bm[p] = NULL; }
 	g_indexed = g_ix_sent = 0;
 	g_ix_whole = true;
@@ -1272,6 +1305,7 @@ static void index_load(const request_t *r)
 
 static void index_send(void)
 {
+	marks_send();
 	const uint32_t frames = g_indexed - g_ix_sent;
 	const size_t at = g_ix_sent / 64, words = ((size_t)frames + 63) / 64;
 	buf_t *b = msg_begin(PI_MSG_PROTOS);
@@ -1314,7 +1348,9 @@ static bool index_step(void)
 	while (g_indexed < cf.count && g_async_queue_length(g_requests) <= 0 && g_get_monotonic_time() < until) {
 		const uint32_t fn = g_indexed + 1;
 		frame_data *fd = skipped_visited(fn) ? NULL : frame_data_sequence_find(cf.provider.frames, fn);
-		if (fd) {
+		if (!fd) {
+			mark(NULL, 0);
+		} else {
 			int err = 0;
 			char *err_info = NULL;
 			if (!wtap_seek_read(cf.provider.wth, fd->file_off, &g_ix_rec, &err, &err_info)) {
@@ -1324,7 +1360,11 @@ static bool index_step(void)
 			}
 			breadcrumb(6, fn);
 			cf.provider.prev_cap = fn > 1 ? frame_data_sequence_find(cf.provider.frames, fn - 1) : NULL;
+			recolor(g_ix_edt, fd);
+			if (hf_expert_severity >= 0) epan_dissect_prime_with_hfid(g_ix_edt, hf_expert_severity);
 			packetide_dissect_run_captured(g_ix_edt, cf.cd_t, &g_ix_rec, fd, NULL, g_frame_bitset, g_proto_words);
+			mark(fd->color_filter, severity_of(g_ix_edt));
+			drop_rule_list(&g_ix_edt->pi);
 			epan_dissect_reset(g_ix_edt);
 			const size_t idx = fn - 1;
 			for (size_t w = 0; w < g_proto_words; w++) {
@@ -2566,7 +2606,7 @@ packetide_serve_main(int argc, char *argv[])
 
 	wtap_rec_init(&g_p1_rec, DEFAULT_INIT_BUFFER_SIZE_2048);
 	wtap_rec_init(&sel.rec, DEFAULT_INIT_BUFFER_SIZE_2048);
-	if (!g_peek) g_p1_edt = epan_dissect_new(cf.epan, true, false); /* peek replaces cf.epan per request */
+	if (!g_peek) g_p1_edt = epan_dissect_new(cf.epan, postdissectors_want_hfids(), false); /* peek replaces cf.epan per request */
 
 	g_requests = g_async_queue_new();
 	g_thread_new("requests", reader_thread, NULL);

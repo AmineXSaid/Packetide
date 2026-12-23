@@ -67,9 +67,15 @@ fn serve_dissects_answers_and_filters() {
     assert_eq!(rows[0].protocol, "DHCP");
     assert!(rows[0].info.contains("DHCP Discover"), "{}", rows[0].info);
     assert_eq!(rows[0].src, "0.0.0.0");
-    assert!(rows[0].color.is_some(), "default coloring rules apply");
     let dhcp = protos.iter().position(|p| p == "dhcp").unwrap() as u16;
-    // With nothing else to do it says which packets have which protocols.
+    // With nothing else to do it says how the packets look and which protocols they have.
+    match Message::read_from(&mut rx).unwrap().unwrap() {
+        Message::Marks { first: 1, runs } => {
+            assert_eq!(runs.iter().map(|r| r.frames).sum::<u32>(), 4);
+            assert!(runs[0].color.is_some(), "default coloring rules apply");
+        }
+        m => panic!("unexpected {m:?}"),
+    }
     match Message::read_from(&mut rx).unwrap().unwrap() {
         Message::Protos(p) => {
             assert_eq!((p.first, p.frames), (1, 4));

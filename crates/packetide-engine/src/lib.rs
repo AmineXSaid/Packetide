@@ -30,7 +30,7 @@ pub use process::find_worker;
 
 use packetide_core::cols::{self, ColsReader, ColsWriter};
 use packetide_core::protos::{ProtosReader, ProtosWriter};
-use packetide_ipc::{BREADCRUMB_MAGIC, IPC_VERSION, Message, ProtoSlice, Request, Row};
+use packetide_ipc::{BREADCRUMB_MAGIC, IPC_VERSION, MarkRun, Message, ProtoSlice, Request, Row};
 use process::WorkerProc;
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -58,6 +58,8 @@ const MEMORY_FULL: &str = "this computer ran out of memory";
 /// Packets it takes to tell how much memory the rest will need.
 const FORECAST_PACKETS: u64 = 100_000;
 const META: &str = "pass1.meta";
+/// The folder in the session's with the rows' colors and severities.
+const MARKS: &str = "marks";
 /// In the cache folder: the number of the current `session_<n>/` folder (plan §4).
 const SESSION_FILE: &str = "session";
 const SIDECARS: [&str; 5] = [
@@ -235,6 +237,12 @@ struct Shared {
     index: Mutex<Option<ProtosWriter>>,
     /// Packets indexed so far.
     indexed: AtomicU64,
+    /// The rows' colors and severities, which the worker finds as it makes the index: rows
+    /// without text in a folder of their own ([`MARKS`]).
+    marks: Mutex<Option<ColsWriter>>,
+    marks_reader: Mutex<Option<ColsReader>>,
+    /// Packets that have them.
+    marked: AtomicU64,
     index_crashes: AtomicUsize,
     reader: Mutex<Option<ColsReader>>,
     protos: Mutex<Vec<String>>,
@@ -391,6 +399,9 @@ impl Engine {
             writers: Mutex::new(None),
             index: Mutex::new(None),
             indexed: AtomicU64::new(0),
+            marks: Mutex::new(None),
+            marks_reader: Mutex::new(None),
+            marked: AtomicU64::new(ColsReader::open(&dir.join(MARKS)).map_or(0, |r| r.rows())),
             index_crashes: AtomicUsize::new(0),
             reader: Mutex::new(None),
             protos: Mutex::new(Vec::new()),
@@ -569,6 +580,15 @@ impl Engine {
             .then_some((done, total))
     }
 
+    /// [`Engine::block`] has every row's color and severity (or won't get more of them). The
+    /// analysis leaves them out, as Wireshark's does: finding them takes longer than all the
+    /// rest. Until then [`Engine::rows_now`] has those of the rows on screen.
+    pub fn marked(&self) -> bool {
+        self.state() != Pass1State::Running
+            && (self.s.marked.load(Ordering::Acquire) >= self.rows()
+                || self.session_done() && self.indexing().is_none())
+    }
+
     /// Changes whenever rows already read through [`Engine::block`] may be stale (the
     /// cache was rebuilt or cut back after a crash). Drop cached blocks when it moves.
     pub fn epoch(&self) -> u64 {
@@ -618,6 +638,32 @@ impl Engine {
     /// Column block `block` (rows `block*4096 ..`), from the sidecar or the live tail.
     /// Call off the UI thread: sealed blocks are read from disk.
     pub fn block(&self, block: usize) -> io::Result<Option<ColBlock>> {
+        let mut b = self.text_block(block)?;
+        if let Some(b) = &mut b
+            && let Some(m) = self.marks_block(block)
+        {
+            b.mark(&m);
+        }
+        Ok(b)
+    }
+
+    fn marks_block(&self, block: usize) -> Option<ColBlock> {
+        if self.s.marked.load(Ordering::Acquire) <= block as u64 * BLOCK_ROWS as u64 {
+            return None;
+        }
+        let dir = self.s.sdir().join(MARKS);
+        let mut g = self.s.marks_reader.lock().unwrap();
+        if g.is_none() {
+            *g = ColsReader::open(&dir).ok();
+        }
+        let r = g.as_mut()?;
+        if block >= r.blocks() {
+            r.refresh(&dir).ok()?;
+        }
+        r.read_block(block).ok()
+    }
+
+    fn text_block(&self, block: usize) -> io::Result<Option<ColBlock>> {
         let rows = self.rows();
         let start = block as u64 * BLOCK_ROWS as u64;
         if start >= rows {
@@ -842,6 +888,21 @@ impl Engine {
         if !self.session_done() {
             return Ok(None);
         }
+        self.rows_now(first, count, timeout)
+    }
+
+    /// As [`Engine::final_rows`], but with what is known of the file so far: what Wireshark
+    /// shows of a file it is still loading. None if the worker hasn't got to `first` yet; only
+    /// the rows it has got to.
+    pub fn rows_now(
+        &self,
+        first: u64,
+        count: u32,
+        timeout: Duration,
+    ) -> io::Result<Option<Vec<Option<FinalRow>>>> {
+        if !self.session_done() && first >= self.dissected() {
+            return Ok(None);
+        }
         let m = self.s.call(false, timeout, |req| Request::Rows {
             req,
             first: first as u32 + 1,
@@ -851,6 +912,11 @@ impl Engine {
             Message::Rows { rows, .. } => Ok(Some(rows)),
             other => Err(reply_error(other)),
         }
+    }
+
+    /// Packets the worker has dissected in this session.
+    pub fn dissected(&self) -> u64 {
+        self.s.session.load(Ordering::Acquire)
     }
 
     /// The worker has read the whole file in this session: [`Engine::final_rows`] can
@@ -975,6 +1041,8 @@ impl Engine {
         // own files have names of their own).
         *self.s.writers.lock().unwrap() = None;
         *self.s.index.lock().unwrap() = None;
+        *self.s.marks.lock().unwrap() = None;
+        *self.s.marks_reader.lock().unwrap() = None;
         *self.s.reader.lock().unwrap() = None;
         drop(self.s.session_lock.lock().unwrap().take());
         let main = self.s.main.lock().unwrap().take();
@@ -1322,9 +1390,9 @@ impl Shared {
                 dst: r.dst,
                 protocol: r.protocol,
                 info: r.info,
-                fg: r.color.map(|c| c.fg),
-                bg: r.color.map(|c| c.bg),
-                severity: r.severity,
+                fg: None,
+                bg: None,
+                severity: if r.quarantined { 8 } else { 0 },
                 quarantined: r.quarantined,
             })?;
         }
@@ -1340,6 +1408,7 @@ impl Shared {
     /// Gives a new worker what the index already has, so it goes on from there.
     fn send_index(&self) -> io::Result<()> {
         *self.index.lock().unwrap() = None;
+        *self.marks.lock().unwrap() = None;
         self.indexed.store(0, Ordering::Release);
         if !self.cfg.shortcuts || self.cfg.live {
             return Ok(());
@@ -1352,6 +1421,10 @@ impl Shared {
         let mut at = 0u64;
         for i in 0..r.chunks() {
             let (frames, chunk) = r.read_chunk(i)?;
+            // The worker finds colors along with the index, for the packets it does.
+            if at + frames as u64 > self.marked.load(Ordering::Acquire) {
+                break;
+            }
             let mut p = ProtoSlice {
                 first: at as u32 + 1,
                 frames,
@@ -1374,6 +1447,50 @@ impl Shared {
             at += frames as u64;
             self.indexed.store(at, Ordering::Release);
         }
+        Ok(())
+    }
+
+    fn on_marks(&self, first: u32, runs: &[MarkRun]) -> io::Result<()> {
+        let mut g = self.marks.lock().unwrap();
+        let lock = self.session_lock.lock().unwrap();
+        if lock.is_none() {
+            return Ok(()); // closed: the folder may be another engine's now
+        }
+        if g.is_none() {
+            *g = Some(ColsWriter::open(&self.sdir().join(MARKS))?.0);
+        }
+        let w = g.as_mut().unwrap();
+        let from = first.saturating_sub(1) as u64;
+        if w.rows() != from {
+            *self.marks_reader.lock().unwrap() = None;
+            if w.truncate_to(from)? != from {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("colors from packet {first} came out of order"),
+                ));
+            }
+        }
+        let rows = self.rows.load(Ordering::Acquire);
+        for r in runs {
+            let row = ColRow {
+                fg: r.color.map(|c| c.fg),
+                bg: r.color.map(|c| c.bg),
+                severity: r.severity,
+                ..Default::default()
+            };
+            for _ in 0..(r.frames as u64).min(rows.saturating_sub(w.rows())) {
+                w.push(row.clone())?;
+            }
+        }
+        let done = w.rows();
+        if done >= rows {
+            w.finish()?;
+            *g = None;
+        }
+        // Whole blocks only: the reader knows no others.
+        let full = done / BLOCK_ROWS as u64 * BLOCK_ROWS as u64;
+        self.marked
+            .store(if done >= rows { done } else { full }, Ordering::Release);
         Ok(())
     }
 
@@ -1587,6 +1704,13 @@ impl Shared {
                 }
                 Message::Slice { first, rows } => self.on_slice(first, rows),
                 Message::Pass1Done { frames } => self.on_pass1_done(frames),
+                Message::Marks { first, runs } => {
+                    if self.on_marks(first, &runs).is_err() {
+                        // As below: only the marks beside the scroll bar go without.
+                        *self.marks.lock().unwrap() = None;
+                    }
+                    Ok(())
+                }
                 Message::Protos(p) => {
                     let (done, n) = (p.first as u64 - 1, p.frames as u64);
                     if self.on_protos(p).is_err() {
@@ -1744,6 +1868,9 @@ impl Shared {
         *self.reader.lock().unwrap() = None;
         *self.writers.lock().unwrap() = None;
         *self.index.lock().unwrap() = None;
+        *self.marks.lock().unwrap() = None;
+        *self.marks_reader.lock().unwrap() = None;
+        self.marked.store(0, Ordering::Release);
         self.indexed.store(0, Ordering::Release);
         self.index_crashes.store(0, Ordering::Release);
         let root = &self.cfg.cache_dir;

@@ -86,6 +86,16 @@ impl ColBlock {
         })
     }
 
+    /// Gives the rows the colors and severities of `marks`, except those the engine skipped.
+    pub fn mark(&mut self, marks: &ColBlock) {
+        for (r, m) in self.rows.iter_mut().zip(&marks.rows) {
+            if r.flags & 2 == 0 {
+                r.flags = m.flags & 1;
+                (r.fg, r.bg, r.severity) = (m.fg, m.bg, m.severity);
+            }
+        }
+    }
+
     fn encode(rows: &[ColRow]) -> Vec<u8> {
         let mut dict: Vec<&str> = Vec::new();
         let mut ids: HashMap<&str, u32> = HashMap::new();
@@ -464,6 +474,31 @@ mod tests {
         let d = std::env::temp_dir().join(format!("pi-cols-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn marks_go_to_every_row_but_the_skipped_ones() {
+        let plain = |quarantined| ColRow {
+            info: "x".into(),
+            severity: if quarantined { 8 } else { 0 },
+            quarantined,
+            ..Default::default()
+        };
+        let mark = ColRow {
+            fg: Some([1, 2, 3]),
+            bg: Some([4, 5, 6]),
+            severity: 6,
+            ..Default::default()
+        };
+        let mut b = block_from_rows(&[plain(false), plain(true), plain(false)]);
+        b.mark(&block_from_rows(&[mark.clone(), mark]));
+        let r = |i| {
+            let r = b.row(i).unwrap();
+            (r.info, r.bg, r.severity, r.quarantined)
+        };
+        assert_eq!(r(0), ("x", Some([4, 5, 6]), 6, false));
+        assert_eq!(r(1), ("x", None, 8, true));
+        assert_eq!(r(2), ("x", None, 0, false), "no mark yet");
     }
 
     #[test]

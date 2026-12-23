@@ -1,7 +1,7 @@
 //! Differential oracle: Packetide's worker against tshark 5.0.1.
 //!
-//! * Columns (Source, Destination, Protocol, Info) are compared with tshark's single pass,
-//!   which is what Pass 1 is; No., Time and Length (Pass 0's index) with tshark's
+//! * Columns (Source, Destination, Protocol, Info) are compared with tshark's single pass
+//!   without protocol trees, which is what Pass 1 is; No., Time and Length (Pass 0's index) with tshark's
 //!   `frame.len`, `frame.time_epoch` and Time column.
 //! * Trees, packet bytes and display filters are compared with `tshark -2`: the app shows
 //!   them once the whole file has been seen, as Wireshark's GUI does. One filter is
@@ -177,9 +177,8 @@ const SYNTHETIC_RECORDS: &str = "synthetic-records.pcapng";
 /// first `TREE_HEAD` frames, `TREE_SPREAD` evenly spaced ones and the last `TREE_TAIL`.
 const TREE_ALL: u64 = 9000;
 /// A read filter that keeps every frame but makes tshark build a protocol tree in its first
-/// pass, as Wireshark's GUI does (its colouring rules need one) and so does the worker. A
-/// few dissectors keep different state depending on whether that tree exists
-/// (nvme-mi-admin-logpage-windowed.pcapng frame 70).
+/// pass, as `--color` and `-Y` do anyway: so every comparison is with the same two passes. The
+/// worker's first pass has no tree, like the GUI's, which no dissector should let show.
 const FIRST_PASS_TREE: &str = "frame";
 const COLUMNS: &str = "gui.column.format:\"No.\",\"%m\",\"Time\",\"%t\",\"Source\",\"%s\",\
     \"Destination\",\"%d\",\"Protocol\",\"%p\",\"Length\",\"%L\",\"Info\",\"%i\"";
@@ -232,6 +231,8 @@ struct Ctx {
     types: BTreeMap<String, String>,
     /// Files checked without the protocol index, and why.
     without_index: BTreeMap<String, String>,
+    /// Differences (file, text) that come from tshark's first pass having trees.
+    first_pass_tree: Vec<(String, String)>,
 }
 
 impl Ctx {
@@ -387,6 +388,12 @@ pub fn run(o: Options) -> io::Result<bool> {
         rules,
         types,
         without_index: load_list("oracle-without-index.txt"),
+        first_pass_tree: include_str!("../oracle-first-pass-tree.txt")
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(f, d)| (f.into(), d.into()))
+            .collect(),
         worker,
         tshark,
         keys: corpus.parent().unwrap_or(&corpus).join("keys"),
@@ -422,10 +429,15 @@ pub fn run(o: Options) -> io::Result<bool> {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(f) = files.get(i) else { break };
                     let t = Instant::now();
-                    let out = check_file(&ctx, f, i).unwrap_or_else(|e| Outcome {
+                    let mut out = check_file(&ctx, f, i).unwrap_or_else(|e| Outcome {
                         failures: vec![("run".into(), e.to_string())],
                         ..Default::default()
                     });
+                    let known = |d: &str| {
+                        let mut all = ctx.first_pass_tree.iter();
+                        all.any(|(file, text)| *file == name(f) && text == d)
+                    };
+                    out.failures.retain(|(_, d)| !known(d));
                     let status = if out.skipped.is_some() {
                         "skip".to_string()
                     } else if out.failures.is_empty() {
@@ -548,7 +560,14 @@ pub fn run(o: Options) -> io::Result<bool> {
         }
         let _ = writeln!(r);
     }
-    let _ = writeln!(r, "## Not captures (tshark can't read them)\n");
+    let _ = writeln!(
+        r,
+        "## Known differences of tshark's first pass (xtask/oracle-first-pass-tree.txt)\n"
+    );
+    for (f, d) in &ctx.first_pass_tree {
+        let _ = writeln!(r, "- {f}: {d}");
+    }
+    let _ = writeln!(r, "\n## Not captures (tshark can't read them)\n");
     for (f, o) in results.iter().filter(|(_, o)| o.skipped.is_some()) {
         let _ = writeln!(r, "- {f}: {}", o.skipped.as_deref().unwrap_or(""));
     }
@@ -712,7 +731,7 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     let mut timing: Vec<[String; 3]> = Vec::new();
     let mut layers: Vec<[String; 2]> = Vec::new();
     let mut refused = None;
-    let theirs: Vec<[String; 4]> = match serde_json::from_str::<serde_json::Value>(&cols_json) {
+    let mut theirs: Vec<[String; 4]> = match serde_json::from_str::<serde_json::Value>(&cols_json) {
         Ok(v) => v
             .as_array()
             .map(|a| {
@@ -755,6 +774,12 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
         Err(e) => return Err(io::Error::other(format!("tshark JSON: {e}"))),
     };
 
+    let mut padded = false;
+    if let Some(plain) = plain_cols(ctx, &prefs, &path)?.filter(|p| p.len() == theirs.len()) {
+        theirs = plain;
+        padded = true;
+    }
+
     let dir = ctx.scratch.join(idx.to_string());
     let mut cfg = EngineConfig::new(ctx.worker.clone(), file.to_path_buf(), dir.clone());
     cfg.prefs = prefs.clone();
@@ -770,15 +795,11 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     }
     let rows = engine.rows();
     let mut ours: Vec<[String; 4]> = Vec::with_capacity(rows as usize);
-    let mut ours_severity: Vec<u8> = Vec::with_capacity(rows as usize);
-    let mut ours_color = Vec::with_capacity(rows as usize);
     let mut b = 0;
     while (ours.len() as u64) < rows {
         let Some(block) = engine.block(b)? else { break };
         for i in 0..block.len() {
             let r = block.row(i).unwrap();
-            ours_severity.push(r.severity);
-            ours_color.push(r.fg.zip(r.bg));
             ours.push([r.src, r.dst, r.protocol, r.info].map(str::to_string));
         }
         b += 1;
@@ -836,19 +857,16 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             ),
         ));
     }
+    if padded {
+        for c in ours.iter_mut().flat_map(|r| &mut r[..3]) {
+            *c = c.trim().to_string();
+        }
+    }
     if let Some(d) = diff_cols(&ours, &theirs) {
         out.failures.push(("columns".into(), d));
     }
-    let severities = tshark_severity(ctx, &prefs, &path, false)?;
-    if let Some(d) = diff_severity(&ours_severity, &severities) {
-        out.failures.push(("severity".into(), d));
-    }
-    if let Some(d) = diff_colors(
-        ctx,
-        ours_color.iter().copied(),
-        layers.iter().map(|l| l[1].as_str()),
-    ) {
-        out.failures.push(("row colors".into(), d));
+    if indexed && let Some(d) = check_marks(&engine)? {
+        out.failures.push(("row marks".into(), d));
     }
     if indexed && let Some(d) = check_protocols(ctx, &engine, &prefs, &path, &layers)? {
         out.failures.push(("protocols".into(), d));
@@ -1268,6 +1286,27 @@ fn check_previews(
     Ok(failures)
 }
 
+/// The text columns as Wireshark's packet list first has them: dissected without a protocol
+/// tree, which `-e` would make tshark build. A few dissectors write something else then
+/// ("Time Exceeded" and not why, in communityid.pcap.gz). None if a column has a tab in it.
+fn plain_cols(ctx: &Ctx, prefs: &[String], path: &str) -> io::Result<Option<Vec<[String; 4]>>> {
+    let mut prefs = prefs.to_vec();
+    // Not Source next to Destination: tshark puts an arrow between those.
+    prefs.push(
+        "gui.column.format:\"Source\",\"%s\",\"Protocol\",\"%p\",\"Destination\",\"%d\",\"Info\",\"%i\"".into(),
+    );
+    let (_, text, _) = tshark(ctx, &prefs, &["-r", path, "-T", "tabs"])?;
+    Ok(text
+        .split_terminator('\n')
+        .map(|l| {
+            let c: Vec<&str> = l.split('\t').collect();
+            let [src, proto, dst, info] = c[..].try_into().ok()?;
+            // It pads these to line them up.
+            Some([src.trim(), dst.trim(), proto.trim(), info].map(str::to_string))
+        })
+        .collect())
+}
+
 fn json_cols(pkt: &serde_json::Value) -> [String; 4] {
     let layers = &pkt["_source"]["layers"];
     [
@@ -1350,6 +1389,42 @@ fn coloring_rules(tshark: &Path) -> io::Result<Rules> {
         rules.insert(name, (fg, bg));
     }
     Ok(rules)
+}
+
+/// The colors and severities found along with the index, which the column blocks have: the same
+/// as the rows' own, which [`check_final_rows`] compares with tshark's.
+fn check_marks(engine: &Engine) -> io::Result<Option<String>> {
+    let t = Instant::now();
+    while !engine.marked() {
+        if t.elapsed() > TIMEOUT {
+            return Ok(Some("still missing".into()));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (mut b, mut at) = (0, 0);
+    while let Some(block) = engine.block(b)?.filter(|b| !b.is_empty()) {
+        let mut i = 0;
+        while i < block.len() {
+            let rows = match engine.final_rows(at, (block.len() - i) as u32, TIMEOUT)? {
+                Some(r) if !r.is_empty() => r,
+                _ => return Ok(Some(format!("frame {}: no row", at + 1))),
+            };
+            for r in rows.iter().take(block.len() - i) {
+                let mine = block.row(i).unwrap();
+                if let Some(r) = r {
+                    let mine = (mine.fg.zip(mine.bg), mine.severity);
+                    let row = (r.color.map(|c| (c.fg, c.bg)), r.severity);
+                    if mine != row {
+                        return Ok(Some(format!("frame {}: {mine:?}, row {row:?}", at + 1)));
+                    }
+                }
+                i += 1;
+                at += 1;
+            }
+        }
+        b += 1;
+    }
+    Ok((at != engine.rows()).then(|| format!("{at} rows of {}", engine.rows())))
 }
 
 /// Every row as the list shows it with the whole file known, against tshark's second pass:
@@ -1472,7 +1547,7 @@ fn check_final_rows(
         }
     }
     let severities = ours.iter().map(|r| r.severity).collect::<Vec<_>>();
-    let theirs = tshark_severity(ctx, prefs, path, true)?;
+    let theirs = tshark_severity(ctx, prefs, path)?;
     out.extend(diff_severity(&severities, &theirs));
     Ok(out)
 }
@@ -1774,17 +1849,9 @@ fn check_warnings(ctx: &Ctx) -> io::Result<Vec<String>> {
 
 /// The highest severity of each packet's expert items, as rows keep it (`PI_SEVERITY >> 20`).
 /// Asked for alone: with a field of the frame layer in the list, that layer's items count too.
-fn tshark_severity(
-    ctx: &Ctx,
-    prefs: &[String],
-    path: &str,
-    two_passes: bool,
-) -> io::Result<Vec<u8>> {
-    let mut args = vec!["-r", path, "-T", "fields", "-e", "_ws.expert.severity"];
-    args.extend(["-e", "_ws.col.number"]);
-    if two_passes {
-        args.extend(["-2", "-R", FIRST_PASS_TREE]);
-    }
+fn tshark_severity(ctx: &Ctx, prefs: &[String], path: &str) -> io::Result<Vec<u8>> {
+    let mut args = vec!["-2", "-R", FIRST_PASS_TREE, "-r", path, "-T", "fields"];
+    args.extend(["-e", "_ws.expert.severity", "-e", "_ws.col.number"]);
     let (_, text, _) = tshark(ctx, prefs, &args)?;
     let of = |l: &str| {
         let all = l.split('\t').next().unwrap_or_default();

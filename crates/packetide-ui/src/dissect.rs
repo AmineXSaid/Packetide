@@ -31,11 +31,13 @@ pub type FinalChunk = Arc<Vec<Option<FinalRow>>>;
 #[derive(Default)]
 struct FinalTable {
     chunks: HashMap<u64, FinalChunk>,
+    /// Those of `chunks` made before the whole file was read. Shown until they are replaced.
+    early: HashSet<u64>,
     pending: HashSet<u64>,
     epoch: u64,
 }
 
-/// A row's text and colors with the whole file known.
+/// A row's text and colors with the whole file known, or while it is read, as far as it is.
 pub struct Final {
     chunk: FinalChunk,
     at: usize,
@@ -227,11 +229,15 @@ impl Dissection {
         have
     }
 
-    /// `frame`'s row with the whole file known, if loaded; otherwise asks for it once the
-    /// worker has read the whole file. Until then the list shows Pass 1's row.
+    /// `frame`'s row as the worker knows it now, if loaded; otherwise asks for it. Until then
+    /// the list shows Pass 1's row, which has no color. Made again once the whole file is read.
     pub fn final_row(&self, frame: u64) -> Option<Final> {
-        // Nothing to ask for past the last packet the worker has.
-        if !self.engine.session_done() || frame >= self.engine.rows() {
+        let done = self.engine.session_done();
+        // Nothing to ask for past the last packet the worker has. A capture opened again has
+        // its colors already: no need for others until the last ones.
+        if frame >= self.engine.rows()
+            || !done && (frame >= self.engine.dissected() || self.engine.marked())
+        {
             return None;
         }
         let chunk = frame / FINAL_ROWS;
@@ -239,26 +245,26 @@ impl Dissection {
         let epoch = self.engine.epoch();
         if t.epoch != epoch {
             t.chunks.clear();
+            t.early.clear();
             t.epoch = epoch;
         }
-        if let Some(c) = t.chunks.get(&chunk) {
-            return Some(Final {
-                chunk: Arc::clone(c),
-                at: (frame % FINAL_ROWS) as usize,
-            });
-        }
-        if t.pending.insert(chunk) {
+        let at = (frame % FINAL_ROWS) as usize;
+        let have = t.chunks.get(&chunk).map(Arc::clone);
+        // Rows may have been added to the last chunk since.
+        let good =
+            have.as_ref().is_some_and(|c| at < c.len()) && !(done && t.early.contains(&chunk));
+        if !good && t.pending.insert(chunk) {
             let _ = self.final_tx.send(chunk);
         }
-        None
+        have.map(|chunk| Final { chunk, at })
     }
 }
 
 impl Dissection {
-    /// The whole file at a glance, once Pass 1 is done; the first call reads the column blocks
-    /// in the background.
+    /// The whole file at a glance, once every packet has its color and severity; the first call
+    /// reads the column blocks in the background.
     pub fn overview(self: &Arc<Self>) -> Option<Arc<Overview>> {
-        if self.engine.state() != Pass1State::Done {
+        if self.engine.state() != Pass1State::Done || !self.engine.marked() {
             return None;
         }
         let epoch = self.engine.epoch();
@@ -345,7 +351,8 @@ fn final_loop(weak: Weak<Dissection>, rx: mpsc::Receiver<u64>, wake: Arc<dyn Fn(
         }
         let Some(chunk) = queue.pop() else { continue };
         let epoch = d.engine.epoch();
-        let r = d.engine.final_rows(
+        let early = !d.engine.session_done();
+        let r = d.engine.rows_now(
             chunk * FINAL_ROWS,
             FINAL_ROWS as u32,
             Duration::from_secs(30),
@@ -358,9 +365,15 @@ fn final_loop(weak: Weak<Dissection>, rx: mpsc::Receiver<u64>, wake: Arc<dyn Fn(
             && t.epoch == epoch
         {
             t.chunks.insert(chunk, Arc::new(rows));
+            if early {
+                t.early.insert(chunk);
+            } else {
+                t.early.remove(&chunk);
+            }
             if t.chunks.len() > MAX_FINAL_CHUNKS {
                 let far = *t.chunks.keys().max_by_key(|k| k.abs_diff(chunk)).unwrap();
                 t.chunks.remove(&far);
+                t.early.remove(&far);
             }
         }
         // Otherwise (the worker stopped, the cache was rebuilt) nothing is kept: a repaint

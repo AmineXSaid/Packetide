@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 11u
+#define PACKETIDE_IPC_VERSION 12u
 
 /* app -> worker */
 enum {
@@ -25,7 +25,7 @@ enum {
 	                               ${field} references read), str expr */
 	PI_REQ_CANCEL = 0x07,       /* u32 req */
 	PI_REQ_QUIT = 0x08,
-	PI_REQ_ROWS = 0x09,         /* u32 req, u32 first_frame, u32 count; after PASS1_DONE only */
+	PI_REQ_ROWS = 0x09,         /* u32 req, u32 first_frame, u32 count: frames that SLICEs have covered */
 	PI_REQ_VALUE = 0x0A,        /* as PI_REQ_TREE, for one node: its whole value (a label is cut at
 	                               ITEM_LABEL_LENGTH) and the filter that selects it */
 	PI_REQ_ABOUT = 0x0B,        /* u32 req, u32 frame, u64 file_off: what the packet belongs to */
@@ -70,12 +70,14 @@ enum {
 	                               protocol id, ceil(frames / 64) x u64: bit i = frame first + i has
 	                               it): the protocols a filter could find in each packet, sent in
 	                               order while the worker has nothing else to do */
+	PI_MSG_MARKS = 0x91,        /* u32 first_frame, u32 n, n x (u32 frames, u8 has_color, u16 fg
+	                               r,g,b, u16 bg r,g,b, u8 severity (PI_SEVERITY >> 20; 0 = none)):
+	                               the coloring rule and severity of runs of packets, for the packets
+	                               of the PROTOS message that follows */
 };
 
 /*
  * SLICE row: str src, str dst, str protocol, str info,
- *            u8 has_color, u16 fg r,g,b, u16 bg r,g,b,
- *            u8 severity (PI_SEVERITY >> 20; 0 = none),
  *            u8 flags (bit0 = quarantined)
  *
  * TREE node: u32 id, u8 has_children, u8 flags (bit0 generated, bit1 hidden-but-shown,

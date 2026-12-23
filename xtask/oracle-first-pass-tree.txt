@@ -1,0 +1,6 @@
+# Differences that come from tshark, not from us (file<TAB>the exact difference, one a line). With
+# --color or -Y tshark builds protocol trees in its first pass; Wireshark's window, when it loads
+# a file, doesn't, and nor does the worker. A dissector whose state depends on that shows one
+# thing in tshark and another in Wireshark. `tshark -2 -V`, without those options, shows ours.
+nvme-mi-admin-logpage-windowed.pcapng	node 70: ours (4, "nvme.cmd.get_logpage.ana.grp", "ANA Group Descriptor: ANA Group Descriptor 42", 40, 4), tshark (4, "nvme.cmd.get_logpage.ana.grp", "ANA Group Descriptor: ANA Group Descriptor 42 (continued)", 40, 4)
+nvme-mi-admin-logpage-windowed.pcapng	frame 70 line 69: ours Some("                ANA Group Descriptor: ANA Group Descriptor 42"), tshark Some("                ANA Group Descriptor: ANA Group Descriptor 42 (continued)")

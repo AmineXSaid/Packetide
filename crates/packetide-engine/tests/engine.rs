@@ -29,6 +29,8 @@ fn pass1_sidecars_requests_and_instant_reopen() {
         (rows[3].2.as_str(), rows[3].3.as_str()),
         ("HTTP", "[TCP Out-Of-Order] PUT /1 HTTP/1.1 ")
     );
+    w.wait_until("colors", || e.marked());
+    let rows = all_rows(&e);
     assert!(rows.iter().all(|r| r.4), "every row has a coloring rule");
     assert!(e.protocols().iter().any(|p| p == "http"));
 
@@ -89,6 +91,7 @@ fn pass1_sidecars_requests_and_instant_reopen() {
     assert_eq!(e.state(), Pass1State::Done);
     assert_eq!(e.rows() as usize, rows.len());
     assert_eq!(first.row(0).unwrap().info, rows[0].3);
+    assert!(first.row(0).unwrap().bg.is_some(), "its color was kept");
     assert!(
         reopen < Duration::from_millis(200),
         "reopen took {reopen:?}"
@@ -157,7 +160,7 @@ fn final_rows_show_what_later_frames_add() {
     let e = Engine::start(cfg, w.callback()).unwrap();
     assert_eq!(e.final_rows(0, 64, T).unwrap(), None, "Pass 1 isn't done");
     e.run_to_end();
-    w.wait_until("pass 1", || e.state() == Pass1State::Done);
+    w.wait_until("colors", || e.marked());
     let rows = e.final_rows(0, 64, T).unwrap().unwrap();
     assert_eq!(rows.len() as u64, e.rows());
     let last = |i: usize| rows[i].as_ref().unwrap();
@@ -173,9 +176,45 @@ fn final_rows_show_what_later_frames_add() {
         (pass1(3).protocol, last(3).protocol.as_str()),
         ("TCP", "HTTP2")
     );
-    assert_ne!(last(3).color.unwrap().bg, pass1(3).bg.unwrap());
+    assert_eq!(last(3).color.unwrap().bg, pass1(3).bg.unwrap());
+    assert_ne!(pass1(2).bg, pass1(3).bg);
     // Past the end is an error, not a crash.
     assert!(e.final_rows(e.rows(), 1, T).is_err());
+    drop(e);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The rows on screen have their colors while the file is still being read.
+#[test]
+fn rows_have_colors_before_the_whole_file_is_read() {
+    let Some((worker, corpus)) = setup() else {
+        return;
+    };
+    let cap = corpus.join("http-ooo.pcap");
+    let dir = tmp("early");
+    let w = Waker::default();
+    let mut cfg = EngineConfig::new(worker, cap, dir.clone());
+    cfg.start_paused = true;
+    let e = Engine::start(cfg, w.callback()).unwrap();
+    assert_eq!(e.rows_now(0, 64, T).unwrap(), None, "nothing is read yet");
+    e.advance(5);
+    w.wait_until("five packets", || e.dissected() == 5);
+    let rows = e.rows_now(0, 64, T).unwrap().unwrap();
+    assert_eq!(rows.len(), 5, "as far as the worker has got");
+    assert!(rows.iter().all(|r| r.as_ref().unwrap().color.is_some()));
+    assert!(e.block(0).unwrap().unwrap().row(0).unwrap().bg.is_none());
+    assert!(!e.marked());
+    e.run_to_end();
+    w.wait_until("colors", || e.marked());
+    let block = e.block(0).unwrap().unwrap();
+    let last = e.final_rows(0, 64, T).unwrap().unwrap();
+    for (i, r) in last.iter().enumerate() {
+        let (r, b) = (r.as_ref().unwrap(), block.row(i).unwrap());
+        assert_eq!(
+            (r.color.unwrap().bg, r.severity),
+            (b.bg.unwrap(), b.severity)
+        );
+    }
     drop(e);
     let _ = std::fs::remove_dir_all(&dir);
 }

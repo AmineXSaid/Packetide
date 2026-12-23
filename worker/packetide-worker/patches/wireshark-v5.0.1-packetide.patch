@@ -190,7 +190,7 @@ index e5a4000..7d95b8b 100644
  	 * highest_severity - the highest severity in the entire capture,
  	 *	used to set the color/tooltip in the main status bar
 diff --git a/epan/packet.c b/epan/packet.c
-index 8ac76e8..ace5b3d 100644
+index 8ac76e8..88b8988 100644
 --- a/epan/packet.c
 +++ b/epan/packet.c
 @@ -44,6 +44,7 @@
@@ -201,7 +201,92 @@ index 8ac76e8..ace5b3d 100644
  
  static int proto_malformed;
  static dissector_handle_t frame_handle;
-@@ -1030,6 +1031,10 @@ call_dissector_work(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo
+@@ -900,37 +901,52 @@ struct dissector_handle {
+ 	protocol_t	*protocol;
+ };
+ 
++/*
++ * How many layers of each protocol the packet has. Only those it has now: heuristic dissectors
++ * are tried one after another, each added as a layer and removed again, so a map of all
++ * protocols ever tried costs more than most of the trying.
++ */
++struct packetide_layer_nums {
++	unsigned len, size;
++	struct { int proto_id, num; } *of;
++};
++
++int
++packetide_layer_num(const packet_info *pinfo, int proto_id)
++{
++	const struct packetide_layer_nums *l = pinfo->proto_layers;
++	for (unsigned i = l ? l->len : 0; i-- > 0;)
++		if (l->of[i].proto_id == proto_id) return l->of[i].num;
++	return 0;
++}
++
+ static void
+ add_layer(packet_info *pinfo, int proto_id)
+ {
+-	int *proto_layer_num_ptr;
++	struct packetide_layer_nums *l = pinfo->proto_layers;
++	unsigned i = 0;
+ 
+ 	pinfo->curr_layer_num++;
+ 	wmem_list_append(pinfo->layers, GINT_TO_POINTER(proto_id));
+ 
+ 	/* Increment layer number for this proto id. */
+-	if (pinfo->proto_layers == NULL) {
+-		pinfo->proto_layers = wmem_map_new(pinfo->pool, g_direct_hash, g_direct_equal);
+-	}
+-
+-	proto_layer_num_ptr = wmem_map_lookup(pinfo->proto_layers, GINT_TO_POINTER(proto_id));
+-	if (proto_layer_num_ptr == NULL) {
+-		/* Insert new layer */
+-		proto_layer_num_ptr = wmem_new(pinfo->pool, int);
+-		*proto_layer_num_ptr = 1;
+-		wmem_map_insert(pinfo->proto_layers, GINT_TO_POINTER(proto_id), proto_layer_num_ptr);
+-	}
+-	else {
+-		/* Increment layer number */
+-		(*proto_layer_num_ptr)++;
++	if (l == NULL) l = pinfo->proto_layers = wmem_new0(pinfo->pool, struct packetide_layer_nums);
++	while (i < l->len && l->of[i].proto_id != proto_id) i++;
++	if (i == l->len) {
++		if (l->len == l->size) {
++			l->size = l->size ? l->size * 2 : 16;
++			l->of = wmem_realloc(pinfo->pool, l->of, l->size * sizeof *l->of);
++		}
++		l->of[i].proto_id = proto_id;
++		l->of[i].num = 0;
++		l->len++;
+ 	}
+-	pinfo->curr_proto_layer_num = *proto_layer_num_ptr;
++	pinfo->curr_proto_layer_num = ++l->of[i].num;
+ }
+ 
+ static void
+ remove_last_layer(packet_info *pinfo, bool reduce_count)
+ {
+-	int *proto_layer_num_ptr;
+ 	wmem_list_frame_t *frame;
+ 	int proto_id;
+ 
+@@ -944,9 +960,11 @@ remove_last_layer(packet_info *pinfo, bool reduce_count)
+ 
+ 	if (reduce_count) {
+ 		/* Reduce count for removed protocol layer. */
+-		proto_layer_num_ptr = wmem_map_lookup(pinfo->proto_layers, GINT_TO_POINTER(proto_id));
+-		if (proto_layer_num_ptr && *proto_layer_num_ptr > 0) {
+-			(*proto_layer_num_ptr)--;
++		struct packetide_layer_nums *l = pinfo->proto_layers;
++		for (unsigned i = l->len; i-- > 0;) {
++			if (l->of[i].proto_id != proto_id) continue;
++			if (--l->of[i].num == 0) l->of[i] = l->of[--l->len];
++			break;
+ 		}
+ 	}
+ }
+@@ -1030,6 +1048,10 @@ call_dissector_work(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo
  		return 0;
  	}
  
@@ -212,7 +297,7 @@ index 8ac76e8..ace5b3d 100644
  	saved_proto = pinfo->current_proto;
  	saved_proto_layer_num = pinfo->curr_proto_layer_num;
  	saved_can_desegment = pinfo->can_desegment;
-@@ -3212,6 +3217,8 @@ dissector_try_heuristic(heur_dissector_list_t sub_dissectors, tvbuff_t *tvb,
+@@ -3212,6 +3234,8 @@ dissector_try_heuristic(heur_dissector_list_t sub_dissectors, tvbuff_t *tvb,
  			}
  
  			*heur_dtbl_entry = hdtbl_entry;
@@ -221,7 +306,7 @@ index 8ac76e8..ace5b3d 100644
  
  			/* Bubble the matched entry to the top for faster search next time. */
  			if (prev_entry != NULL) {
-@@ -3810,6 +3817,7 @@ void call_heur_dissector_direct(heur_dtbl_entry_t *heur_dtbl_entry, tvbuff_t *tv
+@@ -3810,6 +3834,7 @@ void call_heur_dissector_direct(heur_dtbl_entry_t *heur_dtbl_entry, tvbuff_t *tv
  			to determine which Lua-based heuristic dissector to call */
  		pinfo->current_proto = proto_get_protocol_short_name(heur_dtbl_entry->protocol);
  		add_layer(pinfo, proto_get_id(heur_dtbl_entry->protocol));
@@ -229,7 +314,7 @@ index 8ac76e8..ace5b3d 100644
  	}
  
  	pinfo->heur_list_name = heur_dtbl_entry->list_name;
-@@ -4275,6 +4283,25 @@ have_postdissector(void)
+@@ -4275,6 +4300,25 @@ have_postdissector(void)
  	return false;
  }
  
@@ -269,8 +354,31 @@ index 553231a..fd46727 100644
  /**
   * @brief Invoke all registered postdissectors on the current frame.
   *
+diff --git a/epan/packet_info.h b/epan/packet_info.h
+index bf1fcee..e02db64 100644
+--- a/epan/packet_info.h
++++ b/epan/packet_info.h
+@@ -146,7 +146,7 @@ typedef struct _packet_info {
+ 
+   GHashTable *private_table;                           /**< Hash table passed between dissectors */
+   wmem_list_t *layers;                                 /**< List of protocol layers */
+-  wmem_map_t *proto_layers;                            /**< Map from proto_id to curr_proto_layer_num */
++  struct packetide_layer_nums *proto_layers;           /**< From proto_id to curr_proto_layer_num */
+   uint8_t curr_layer_num;                              /**< Current "depth" or layer number in the current frame */
+   uint8_t curr_proto_layer_num;                        /**< Current "depth" or layer number for this dissector in the current frame */
+   uint16_t link_number;                                /**< Link-layer interface index */
+@@ -175,6 +175,9 @@ typedef struct _packet_info {
+   const char *user_name;                               /**< Text user name */
+ } packet_info;
+ 
++/** How many layers of this protocol the packet has so far. */
++int packetide_layer_num(const packet_info *pinfo, int proto_id);
++
+ /** @} */
+ 
+ #define PINFO_SRC(pi)		((pi)->use_conv_addr_port_endpoints ? conversation_addr_port_endpoints_addr1((pi)->conv_addr_port_endpoints) : &((pi)->src))
 diff --git a/epan/proto.c b/epan/proto.c
-index 0da24e8..53550c3 100644
+index 0da24e8..17ecbb0 100644
 --- a/epan/proto.c
 +++ b/epan/proto.c
 @@ -56,6 +56,7 @@
@@ -452,7 +560,23 @@ index 0da24e8..53550c3 100644
  
  	return (proto_tree *)pnode;
  }
-@@ -11855,6 +11962,27 @@ proto_registrar_get_count(struct proto_registrar_stats *stats)
+@@ -9059,14 +9166,7 @@ proto_list_layers(const packet_info *pinfo)
+ uint8_t
+ proto_get_layer_num(const packet_info *pinfo, const int proto_id)
+ {
+-	int *proto_layer_num_ptr;
+-
+-	proto_layer_num_ptr = wmem_map_lookup(pinfo->proto_layers, GINT_TO_POINTER(proto_id));
+-	if (proto_layer_num_ptr == NULL) {
+-		return 0;
+-	}
+-
+-	return (uint8_t)*proto_layer_num_ptr;
++	return (uint8_t)packetide_layer_num(pinfo, proto_id);
+ }
+ 
+ bool
+@@ -11855,6 +11955,27 @@ proto_registrar_get_count(struct proto_registrar_stats *stats)
  	return total_count;
  }
  

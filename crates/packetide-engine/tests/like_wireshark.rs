@@ -240,6 +240,9 @@ fn a_filter_follows_a_live_capture() {
     assert_eq!((now().matches, now().one_pass), (vec![0, 2], None));
     e.run_to_end();
     w.wait_until("the end", || now().one_pass.is_some());
+    w.wait_until("colors", || e.marked());
+    let block = e.block(0).unwrap().unwrap();
+    assert!((0..block.len()).all(|i| block.row(i).unwrap().bg.is_some()));
     // It says that it saw the packets one at a time, so that it is run again.
     assert_eq!((now().matches, now().one_pass), (vec![0, 2], Some(true)));
     drop(e);
