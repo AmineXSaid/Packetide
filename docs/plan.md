@@ -102,6 +102,8 @@ Because `libwireshark.dll` in `C:\Program Files\Wireshark` lacks headers, `.lib`
   ```
   `packetide-worker.exe` calls `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)` + `init_progfile_dir()`, guaranteeing zero DLL search-order collisions and full plugin/data-file discovery. Named Pipes (`\\.\pipe\packetide-...`) carry **only** compact binary control/progress/RPC messages — never bulk Pass 1 packet payloads.
 
+*As built (Windows worker):* `worker/packetide-worker/build.sh --windows` cross-compiles it on Linux with clang against MSYS2's clang64 libraries (UCRT, versions and checksums in `windows/packages.lock`) instead of MSVC and vcpkg: Wireshark supports both, and this one can be built and tested without a Windows machine. The result is a complete `worker\` folder. It has the dissectors Wireshark builds as plugins (PROFINET, EtherCAT, OPC UA, ...), as the Linux worker does. The arguments are read as UTF-8, so that any file name works, and `ws_init_dll_search_path()` keeps the current folder out of the DLL search. The debug information stays in the build tree. GeoIP (`maxminddb`), SMI and Kerberos decryption aren't built in on either system.
+
 ### Single Stateful Worker + Cooperative Slice Interleaving
 Instead of keeping two heavy `libwireshark` sessions permanently resident with diverging `pfd`/TLS/reassembly state:
 - **One Stateful Worker** runs Pass 1 in **4,096-frame slices** (~15–25 ms per slice) and services interactive UI RPCs (`get_tree_children`, `get_tvb_bytes`, `follow`) **between slices** directly against the live `epan_t` session (`visited = 1`) — guaranteeing full decryption and stream state for every inspected frame.

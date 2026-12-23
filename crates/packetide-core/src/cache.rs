@@ -141,7 +141,7 @@ fn decompress(
         w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
         (n, bad)
     };
-    std::fs::rename(&tmp, out)?;
+    replace_file(&tmp, out)?;
     Ok((n, bad))
 }
 
@@ -375,12 +375,42 @@ pub fn open_or_scan_with(
     )
 }
 
+/// Another window removed a folder while we were making it or a file in it: it is missing,
+/// or was there a moment ago and isn't a folder now. Windows says "access denied" (5) or
+/// "delete pending" (303) until its last handle is closed.
+pub fn removed_meanwhile(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+    ) || cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 303))
+}
+
+/// Renames `from` over `to`. Windows refuses while anyone has `to` open in a way that
+/// doesn't allow it (another window reading it, a virus scanner), which passes in a moment.
+pub fn replace_file(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
+    let started = Instant::now();
+    loop {
+        match std::fs::rename(&from, &to) {
+            // Access denied, or a sharing violation.
+            Err(e)
+                if cfg!(windows)
+                    && matches!(e.raw_os_error(), Some(5 | 32))
+                    && started.elapsed().as_secs() < 2 =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            r => return r,
+        }
+    }
+}
+
 const FOLDER_PREFIX: &str = "index_";
 
 /// Creates an index folder of its own in `dir` and locks it: two windows that open the same
 /// new file at once each write their own files, and `pass0.meta` names the finished ones.
 fn new_index_folder(dir: &Path) -> io::Result<(PathBuf, std::fs::File)> {
     static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let mut why = io::Error::other("no index folder could be created");
     for _ in 0..100 {
         let t = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -389,13 +419,16 @@ fn new_index_folder(dir: &Path) -> io::Result<(PathBuf, std::fs::File)> {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let folder = dir.join(format!("{FOLDER_PREFIX}{t:x}_{}_{n}", std::process::id()));
         std::fs::create_dir_all(&folder)?;
-        std::fs::File::create(folder.join("lock"))?;
-        // Another window tidying up may have taken it in between.
-        if let Some(hold) = hold_folder(&folder)? {
-            return Ok((folder, hold));
+        // Another window tidying up may take it before it is locked.
+        let made = std::fs::File::create(folder.join("lock")).and_then(|_| hold_folder(&folder));
+        match made {
+            Ok(Some(hold)) => return Ok((folder, hold)),
+            Ok(None) => {}
+            Err(e) if removed_meanwhile(&e) => why = e,
+            Err(e) => return Err(e),
         }
     }
-    Err(io::Error::other("no index folder could be created"))
+    Err(why)
 }
 
 /// Holds `folder` against tidying up; None if it is gone or going.
@@ -667,7 +700,7 @@ fn scan(
                         ("sections.idx", &mut r.sections_idx_path),
                     ] {
                         let to = folder.join(f);
-                        std::fs::rename(at.join(f), &to)?;
+                        replace_file(at.join(f), &to)?;
                         *p = to;
                     }
                     r
@@ -687,8 +720,10 @@ fn scan(
     let _ = std::fs::remove_dir(folder.join("wiretap"));
     // The file must not have changed underneath the scan, or the stamp would lie.
     unchanged(capture, stamp)?;
-    std::fs::File::open(&result.frames_idx_path)?.sync_all()?;
-    std::fs::File::open(&result.sections_idx_path)?.sync_all()?;
+    // Windows flushes only a file opened for writing.
+    for p in [&result.frames_idx_path, &result.sections_idx_path] {
+        std::fs::File::options().write(true).open(p)?.sync_all()?;
+    }
     let name = folder.file_name().unwrap_or_default().to_string_lossy();
     // Written aside under a name of its own, then renamed over the old record.
     let tmp = folder.join("pass0.meta.tmp");
@@ -707,7 +742,7 @@ fn scan(
         }
         f.sync_all()?;
     }
-    std::fs::rename(&tmp, dir.join("pass0.meta"))?;
+    replace_file(&tmp, dir.join("pass0.meta"))?;
     Ok(result)
 }
 

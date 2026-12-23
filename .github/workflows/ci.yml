@@ -36,7 +36,7 @@ jobs:
           sudo apt-get install -y cmake ninja-build gcc g++ flex bison perl python3 \
             libglib2.0-dev libpcre2-dev zlib1g-dev libgcrypt20-dev libc-ares-dev libpcap-dev \
             libgnutls28-dev libxml2-dev liblz4-dev libzstd-dev libnghttp2-dev libbrotli-dev \
-            libspeexdsp-dev libnl-3-dev libnl-route-3-dev libicu-dev
+            libspeexdsp-dev libnl-3-dev libnl-route-3-dev libicu-dev libnghttp3-dev libsnappy-dev
           worker/packetide-worker/build.sh
 
   linux:
@@ -71,7 +71,7 @@ jobs:
             libwayland-dev libfontconfig-dev libfreetype-dev libssl-dev \
             libglib2.0-dev libpcre2-dev libgcrypt20-dev libc-ares-dev libpcap-dev \
             libgnutls28-dev libxml2-dev liblz4-dev libzstd-dev libnghttp2-dev libbrotli-dev \
-            libspeexdsp-dev libnl-3-dev libnl-route-3-dev libicu-dev wireshark-common
+            libspeexdsp-dev libnl-3-dev libnl-route-3-dev libicu-dev libnghttp3-dev libsnappy-dev wireshark-common
           # The capture tests run a real dumpcap on the loopback interface, not as root.
           sudo chmod 755 /usr/bin/dumpcap
           sudo setcap cap_net_raw,cap_net_admin+eip /usr/bin/dumpcap
@@ -94,15 +94,60 @@ jobs:
           path: target/oracle/report.md
           if-no-files-found: ignore
 
+  worker-windows:
+    name: Worker for Windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: |
+            target/wireshark/windows/worker
+            target/wireshark/wireshark-5.0.1/test/captures
+          key: worker-windows-${{ hashFiles('worker/**') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang lld llvm gcc flex bison perl python3 \
+            pkg-config zstd
+          worker/packetide-worker/build.sh --windows
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packetide-worker-windows
+          path: target/wireshark/windows/worker
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: captures
+          path: target/wireshark/wireshark-5.0.1/test/captures
+          if-no-files-found: error
+          retention-days: 1
+
   windows:
     name: Windows
+    needs: worker-windows
     runs-on: windows-latest
     timeout-minutes: 90
     env:
-      # The worker isn't built for Windows yet.
+      PACKETIDE_WORKER: ${{ github.workspace }}\worker-windows\packetide-worker.exe
+      PACKETIDE_CORPUS: ${{ github.workspace }}\captures
+      # Leaves out only what compares with tshark, which has no Windows build here.
       PACKETIDE_SKIP_WORKER_TESTS: 1
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: packetide-worker-windows
+          path: worker-windows
+      - uses: actions/download-artifact@v7
+        with:
+          name: captures
+          path: captures
+      # Without these the tests would leave themselves out and pass.
+      - shell: bash
+        run: test -f worker-windows/packetide-worker-test.exe && test -f captures/dhcp.pcap
       - uses: actions/cache@v6
         with:
           path: |

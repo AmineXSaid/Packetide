@@ -262,7 +262,7 @@ impl Engine {
                     // Another window may tidy the folder away at any point: then it isn't
                     // the one others would find.
                     Ok(Some(l)) => break dir.join("lock").exists().then_some(l),
-                    Err(e) if removed_meanwhile(&e) => break None,
+                    Err(e) if packetide_core::cache::removed_meanwhile(&e) => break None,
                     Err(e) => return Err(e),
                     Ok(None) if t.elapsed() < Duration::from_millis(100) => {
                         std::thread::sleep(Duration::from_millis(10))
@@ -1715,7 +1715,7 @@ fn set_current_session(root: &Path, n: u64) -> io::Result<()> {
         N.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::write(&tmp, n.to_string())?;
-    std::fs::rename(&tmp, root.join(SESSION_FILE)).inspect_err(|_| {
+    packetide_core::cache::replace_file(&tmp, root.join(SESSION_FILE)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })
 }
@@ -1736,16 +1736,6 @@ fn lock_session(dir: &Path) -> io::Result<Option<std::fs::File>> {
     }
 }
 
-/// Another window removed the folder while we were making it or a file in it: it is missing,
-/// or was there a moment ago and isn't a folder now. Windows says "access denied" (5) or
-/// "delete pending" (303) until its last handle is closed.
-fn removed_meanwhile(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
-    ) || cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 303))
-}
-
 /// A session folder of our own. Another window opening the same file may take the number we
 /// picked, or tidy the folder away before it is locked: then the next one.
 fn new_session(root: &Path) -> io::Result<(u64, PathBuf, std::fs::File)> {
@@ -1757,7 +1747,7 @@ fn new_session(root: &Path) -> io::Result<(u64, PathBuf, std::fs::File)> {
             // Still the file in the folder, not one that was removed under us.
             Ok(Some(l)) if dir.join("lock").exists() => return Ok((n, dir, l)),
             Ok(_) => {}
-            Err(e) if removed_meanwhile(&e) => why = e,
+            Err(e) if packetide_core::cache::removed_meanwhile(&e) => why = e,
             Err(e) => return Err(e),
         }
     }
@@ -1896,8 +1886,8 @@ pub fn config_key(inputs: &[ConfigInput]) -> String {
     h.finalize().to_hex()[..16].to_string()
 }
 
-/// Files up to this size are hashed whole by [`config_key`]; larger ones (libraries) by
-/// size and time alone.
+/// Files up to this size are hashed whole by [`config_key`]; larger ones, and the libraries
+/// next to the Windows worker, by size and time alone.
 const CONTENT_HASH_LIMIT: u64 = 1 << 20;
 
 fn stamp_into(h: &mut blake3::Hasher, p: &Path, name: &str, content: bool) {
@@ -1945,7 +1935,10 @@ fn walk_into(h: &mut blake3::Hasher, root: &Path, dir: &Path, depth: u32) {
                 walk_into(h, root, &path, depth - 1);
             }
         } else if !(depth == 0 && e.file_name().to_string_lossy().starts_with("recent")) {
-            stamp_into(h, &path, &rel, true);
+            let library = path
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("dll") || x.eq_ignore_ascii_case("exe"));
+            stamp_into(h, &path, &rel, !library);
         }
     }
 }
@@ -2058,7 +2051,7 @@ impl Meta {
         }
         let tmp = dir.join(format!("{META}.tmp"));
         std::fs::write(&tmp, text)?;
-        std::fs::rename(tmp, dir.join(META))
+        packetide_core::cache::replace_file(&tmp, dir.join(META))
     }
 }
 

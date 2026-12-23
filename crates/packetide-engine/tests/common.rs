@@ -57,6 +57,20 @@ pub fn tmp(name: &str) -> PathBuf {
     d
 }
 
+/// Removes a test's folder. On Windows that fails while a worker that was just stopped still
+/// has its log open.
+pub fn remove(dir: &std::path::Path) {
+    let t = Instant::now();
+    while dir.exists() && std::fs::remove_dir_all(dir).is_err() {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "{} can't be removed",
+            dir.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Wakes waiters whenever the engine calls back.
 #[derive(Clone, Default)]
 pub struct Waker(pub Arc<(Mutex<u64>, Condvar)>);

@@ -40,6 +40,8 @@ fn a_crashing_frame_is_quarantined_and_pass1_completes() {
     let r = packetide_core::pass0::run(&cap2, &dir.join("raw"), &p).unwrap();
     let idx = packetide_core::frames::FrameIndex::open(&r.frames_idx_path).unwrap();
     let f = idx.get(4).unwrap();
+    // Closed, or Windows won't remove the folder below.
+    drop(idx);
     let at = f.packet_offset() as usize;
     let file = std::fs::read(&cap2).unwrap();
     assert_eq!(b.sources[0].data, file[at..at + f.cap_len as usize]);
@@ -59,7 +61,7 @@ fn a_crashing_frame_is_quarantined_and_pass1_completes() {
     assert_eq!(e.quarantined(), [4]);
     assert_eq!(e.state(), Pass1State::Done);
     drop(e);
-    let _ = std::fs::remove_dir_all(&dir);
+    remove(&dir);
 
     // A crash while dissecting rows again: by the time the caller hears of it the session
     // no longer counts as complete, and after the restart the other rows answer.
@@ -80,7 +82,7 @@ fn a_crashing_frame_is_quarantined_and_pass1_completes() {
     );
     unsafe { std::env::remove_var("PACKETIDE_TEST_CRASH_VISIT") };
     drop(e);
-    let _ = std::fs::remove_dir_all(&dir);
+    remove(&dir);
 
     // A crash while a finished file is dissected again after a reopen is remembered too.
     let start = |w: &Waker| {
@@ -103,7 +105,7 @@ fn a_crashing_frame_is_quarantined_and_pass1_completes() {
     let e = start(&w);
     assert_eq!(e.quarantined(), [8]);
     drop(e);
-    let _ = std::fs::remove_dir_all(&dir);
+    remove(&dir);
 
     // One crashing packet more than may be skipped: the analysis ends before it, and what
     // comes earlier stays.
@@ -136,7 +138,7 @@ fn a_crashing_frame_is_quarantined_and_pass1_completes() {
     assert_eq!(e.rows(), last as u64);
     unsafe { std::env::remove_var("PACKETIDE_TEST_CRASH_FROM") };
     drop(e);
-    let _ = std::fs::remove_dir_all(&dir);
+    remove(&dir);
 }
 
 /// A pcap file of `n` small Ethernet packets.

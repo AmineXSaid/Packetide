@@ -149,7 +149,7 @@ pub fn set(s: Settings) {
     if let Ok(json) = serde_json::to_vec_pretty(&s) {
         let tmp = p.with_extension("json.tmp");
         if std::fs::write(&tmp, json).is_ok() {
-            let _ = std::fs::rename(tmp, p);
+            let _ = packetide_core::cache::replace_file(&tmp, &p);
         }
     }
 }

@@ -1534,7 +1534,10 @@ static unsigned pref_input(pref_t *pref, void *data)
 
 static unsigned module_inputs(module_t *module, void *data)
 {
-	prefs_pref_foreach(module, pref_input, data);
+	/* Not the folder the Open dialog starts in (the user's Documents) or the capture
+	 * tools' temporary one: they have no part in dissection. */
+	if (module != prefs_find_module("gui") && module != prefs_find_module("capture"))
+		prefs_pref_foreach(module, pref_input, data);
 	return 0;
 }
 
@@ -1797,7 +1800,11 @@ packetide_serve_main(int argc, char *argv[])
 	if (g_out == NULL) return deliberate_exit(WS_EXIT_INIT_FAILED);
 	setvbuf(g_out, NULL, _IOFBF, 1 << 20);
 
+#ifdef _WIN32
+	setlocale(LC_ALL, ".UTF-8");
+#else
 	setlocale(LC_ALL, "");
+#endif
 	g_set_prgname("packetide-worker");
 	ws_tzset();
 	cmdarg_err_init(serve_cmdarg_err, serve_cmdarg_err_cont);

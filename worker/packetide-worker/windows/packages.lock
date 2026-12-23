@@ -1,0 +1,37 @@
+# MSYS2 packages (clang64: UCRT, x86-64) that packetide-worker.exe is built with, and their
+# SHA-256. From https://repo.msys2.org/mingw/clang64/; written by lock.py.
+82f0f2814b3c3465979d52096cdbd399e9f5def79c1601fd87a4962b7e962a12  mingw-w64-clang-x86_64-brotli-1.2.1-2-any.pkg.tar.zst
+bee14f4d52c1d58b59a17eb8953f1f4361689798d15709966a3d35ef7ce52dcf  mingw-w64-clang-x86_64-bzip2-1.0.8-4-any.pkg.tar.zst
+2a9b102cdca37a2b4b201bb79260e6ed2966052e7798d868787789738fa8600c  mingw-w64-clang-x86_64-c-ares-1.34.9-1-any.pkg.tar.zst
+3b0b9627ae956ff11a58e331eac220806cdee77f8f7e0b73f0f6b913b8838d17  mingw-w64-clang-x86_64-compiler-rt-23.1.8-1-any.pkg.tar.zst
+01823a5b045e2da8468fd79b0a912d345c63ba7d2b0c3f325df19da3c1194e0f  mingw-w64-clang-x86_64-crt-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst
+6f22a64727816c9d9c8289bac9493a3c50691da678de22489d0545114568bb90  mingw-w64-clang-x86_64-gettext-runtime-1.0-1-any.pkg.tar.zst
+1219e0ecb6af88c2464d4e69771f762bac9b938f2ae48499b5ec623d4ed496d6  mingw-w64-clang-x86_64-glib2-2.90.3-1-any.pkg.tar.zst
+da7d04364530c7e365e2c0f4eca868517086bde6133252139f4088ff88e804ed  mingw-w64-clang-x86_64-gmp-6.3.0-3-any.pkg.tar.zst
+1f0219849be08484ad4892607ef6ac0e485638947b6ade54657c3dcfcb141937  mingw-w64-clang-x86_64-gnutls-3.8.14-3-any.pkg.tar.zst
+7eafdb083e78f8d6be90016e0012b6e69cd93705d8e8d99b8e397a2bf3c8cda4  mingw-w64-clang-x86_64-headers-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst
+8c44f18cbab3ce7e70f9abe6821688e4da11e1ab1b0870beddc5cf4c5f752db2  mingw-w64-clang-x86_64-leancrypto-1.9.1-1-any.pkg.tar.zst
+00689f7a4c6819bff9c65c994c66edbc3642d0315d8e174281f5876b00639450  mingw-w64-clang-x86_64-libc++-23.1.8-1-any.pkg.tar.zst
+4a5930642e2763b04c2d217d2c65fd07cf803ea5e99c4c190a7f73ecc14bc7c1  mingw-w64-clang-x86_64-libc++-runtime-23.1.8-1-any.pkg.tar.zst
+854c20a5567c631a2b8535e4cadef0a34ac2e7cd01e71dcc3101eec7f915f5ad  mingw-w64-clang-x86_64-libffi-3.8.3-1-any.pkg.tar.zst
+7ae8485578815f82e692c2be82e4ab76a096233417f9310bb38e3f895618bdc7  mingw-w64-clang-x86_64-libgcrypt-1.12.5-1-any.pkg.tar.zst
+fc53ab2160cea65ad56a29fe0da85e4bae7e4574a6d5a828cb4ae7181a0abaec  mingw-w64-clang-x86_64-libgpg-error-1.62-1-any.pkg.tar.zst
+8d16ca846553838f36ea4098dc543e0261bc248f77228d6765f3419a2dfd48da  mingw-w64-clang-x86_64-libiconv-1.19.1-1-any.pkg.tar.zst
+dad9fa7fc4381edabd51b2e098d6e5b8068439a9495a026097848a60a9dc8893  mingw-w64-clang-x86_64-libidn2-2.3.8-5-any.pkg.tar.zst
+5f5eb7ac7a88da43b6c8b91594d3c52578e3485d9081bac10e7d8cb4d0b4d1fa  mingw-w64-clang-x86_64-libtasn1-4.21.0-2-any.pkg.tar.zst
+9ca57408572ec06ad613c432bbf980bf4932da9446cafb6c9738a0fdc382f006  mingw-w64-clang-x86_64-libunistring-1.5-1-any.pkg.tar.zst
+8d4c687167cb1d9662b8c8e86e927c832204fe634a5af588645a790065c7970b  mingw-w64-clang-x86_64-libunwind-23.1.8-1-any.pkg.tar.zst
+efa4606076def1de5c1da2da34fe1e7a3bd9b0332d0db9e019ee48efc915c417  mingw-w64-clang-x86_64-libwinpthread-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst
+10fecf310113c94e1c318b54a42647b58d6d9df4cfa5673de56a5a7ad1f7af18  mingw-w64-clang-x86_64-libxml2-2.15.4-3-any.pkg.tar.zst
+41d92a60b2773ac51eab5ec7370fe7840811be1efe26c41481bb3c6d773f0830  mingw-w64-clang-x86_64-lz4-1.11.1-3-any.pkg.tar.zst
+626c06c8e2198c2e5cc5c8e2ba0a1faa2670039ae1f5968ac8df8655a594b64c  mingw-w64-clang-x86_64-nettle-4.0-1-any.pkg.tar.zst
+f96c4285b7efae58728c8ef21675c0bbe0eee70b1192a7da5955a434c27550a9  mingw-w64-clang-x86_64-nghttp2-1.71.0-1-any.pkg.tar.zst
+ccac40525f8d41d63342cd0493ae914e7d3f10ae865f53e6e896c12a9a28a501  mingw-w64-clang-x86_64-nghttp3-1.19.0-1-any.pkg.tar.zst
+5f941def928b44452e1a05a654aa5c4f4af147d35285f519e63d3935df2a4d98  mingw-w64-clang-x86_64-p11-kit-0.26.6-1-any.pkg.tar.zst
+5a18722c26a3b6ec4a133b9df8501c334acce02817023492ce2f653dc84f1fe7  mingw-w64-clang-x86_64-pcre2-10.50-2-any.pkg.tar.zst
+79fa4d66fa123dd2eb656d0b60be5f57217962e1f5886537e1e5a4fb9618f47b  mingw-w64-clang-x86_64-snappy-1.3.1-1-any.pkg.tar.zst
+90b407be2f8a64dec2f362ed35b7be786377e78aafaecdc3633ab315764e591a  mingw-w64-clang-x86_64-speexdsp-1.2.1-2-any.pkg.tar.zst
+853aa831a43b781c157181c6bd35589014721e864d823f0c0a13dc80ba0a2d75  mingw-w64-clang-x86_64-wineditline-2.208-1-any.pkg.tar.zst
+261378f3d8b0bd4bb8f9c876db06af3610b3180dd003b95709640a5c2f3d83e3  mingw-w64-clang-x86_64-winpthreads-14.0.0.r777.g38da246f8-2-any.pkg.tar.zst
+7aa94952f051c8fc18af1d0eb893f29935fba83fc9f1a5dc7714e77ad64dac0d  mingw-w64-clang-x86_64-zlib-1.4-3-any.pkg.tar.zst
+2b277df2602e6e862800c261b0bc7fd479b00cc51e20bb2123191536ab10605e  mingw-w64-clang-x86_64-zstd-1.6.0-1-any.pkg.tar.zst

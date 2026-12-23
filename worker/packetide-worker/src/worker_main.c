@@ -33,6 +33,7 @@
 
 #include <wsutil/bits_ctz.h>
 #include <wsutil/cmdarg_err.h>
+#include <wsutil/file_util.h>
 #include <wsutil/filesystem.h>
 #include <wsutil/privileges.h>
 #include <wsutil/report_message.h>
@@ -123,6 +124,13 @@ int packetide_serve_main(int argc, char *argv[]);
 int
 main(int argc, char *argv[])
 {
+#ifdef _WIN32
+	/* As UTF-8: main()'s are in the system's code page, which can't hold every file name.
+	 * No DLLs from the current folder, and those of the plugins from ours. */
+	argv = g_win32_get_command_line();
+	argc = (int)g_strv_length(argv);
+	ws_init_dll_search_path();
+#endif
 	if (argc > 1 && strcmp(argv[1], "--serve") == 0) {
 		return packetide_serve_main(argc, argv);
 	}
@@ -177,7 +185,11 @@ main(int argc, char *argv[])
 		return WS_EXIT_INVALID_OPTION;
 	}
 
+#ifdef _WIN32
+	setlocale(LC_ALL, ".UTF-8");
+#else
 	setlocale(LC_ALL, "");
+#endif
 	g_set_prgname("packetide-worker");
 	ws_tzset();
 	cmdarg_err_init(worker_cmdarg_err, worker_cmdarg_err_cont);

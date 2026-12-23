@@ -1710,7 +1710,12 @@ fn check_fields(ctx: &Ctx) -> io::Result<Option<String>> {
     // One entry for each field of a name: a second of the same name isn't suggested again.
     theirs.dedup_by(|a, b| a[0] == b[0]);
     ours.dedup_by(|a, b| a[0] == b[0]);
-    let differ = (0..ours.len().max(theirs.len())).find(|&i| ours.get(i) != theirs.get(i));
+    // A limit in a name is the C library's macro, with parentheses of its own or not: the
+    // worker may be the Windows one.
+    let plain =
+        |f: Option<&[&str; 3]>| f.map(|f| f.map(|s| s.replace("((", "(").replace("))", ")")));
+    let differ =
+        (0..ours.len().max(theirs.len())).find(|&i| plain(ours.get(i)) != plain(theirs.get(i)));
     Ok(differ.map(|i| {
         format!(
             "{} fields, tshark {}; first difference: ours {:?}, tshark {:?}",

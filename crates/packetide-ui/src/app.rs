@@ -2580,7 +2580,7 @@ fn copy_capture(from: &Path, to: &Path) -> std::io::Result<()> {
     }
     let mut part = to.as_os_str().to_owned();
     part.push(".part");
-    let r = std::fs::copy(from, &part).and_then(|_| std::fs::rename(&part, to));
+    let r = std::fs::copy(from, &part).and_then(|_| packetide_core::cache::replace_file(&part, to));
     if r.is_err() {
         let _ = std::fs::remove_file(&part);
     }
