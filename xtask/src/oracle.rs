@@ -14,7 +14,8 @@
 //!   `tshark --selected-frame`; the frame layer of the packets a filter shows ("time since
 //!   the previous displayed packet") with `tshark -2 -Y`.
 //! * Damaged captures are generated and must list the packets tshark lists.
-//! * A synthetic capture of 10,005 frames (several Pass 1 slices, sampled trees) is added.
+//! * A synthetic capture of 10,005 frames (several Pass 1 slices, sampled trees) is added,
+//!   and one of car network traffic, which none of Wireshark's captures have.
 //!
 //! Use a tshark built from unpatched sources (`build.sh --tshark`) so a change the M0
 //! patch makes to dissection shows up as a difference.
@@ -172,6 +173,13 @@ const BYTES_FRAMES: usize = 2000;
 const DRIFT_FRAMES: usize = 32;
 const SYNTHETIC: &str = "synthetic-multislice.pcap";
 const SYNTHETIC_RECORDS: &str = "synthetic-records.pcapng";
+/// Car network traffic (DoIP, SOME/IP, MACsec, IPsec...), which Wireshark's captures lack: with
+/// its settings, and with SOME/IP's port set.
+const AUTOMOTIVE: [&str; 2] = [
+    "synthetic-automotive.pcap",
+    "synthetic-automotive-someip.pcap",
+];
+const AUTOMOTIVE_PACKETS: u64 = 4000;
 
 /// Every frame's tree is compared in files up to this size. Bigger files compare the
 /// first `TREE_HEAD` frames, `TREE_SPREAD` evenly spaced ones and the last `TREE_TAIL`.
@@ -359,6 +367,14 @@ pub fn run(o: Options) -> io::Result<bool> {
         let p = scratch.join(SYNTHETIC_RECORDS);
         std::fs::write(&p, synthetic_records())?;
         files.push(p);
+    }
+    for n in AUTOMOTIVE {
+        if o.only.as_ref().is_none_or(|s| n.contains(s.as_str())) {
+            let p = scratch.join(n);
+            let w = io::BufWriter::new(std::fs::File::create(&p)?);
+            crate::automotive::write(w, AUTOMOTIVE_PACKETS)?;
+            files.push(p);
+        }
     }
     for (n, bytes) in damaged_captures() {
         if o.only.as_ref().is_none_or(|s| n.contains(s.as_str())) {
@@ -676,6 +692,9 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     // Trees are compared with hidden items shown on both sides: PDML marks hidden fields
     // but not hidden text items, so with them hidden it can't be compared exactly.
     let mut prefs = keyed;
+    if name(file) == AUTOMOTIVE[1] {
+        prefs.push(crate::automotive::SOMEIP_PORT.into());
+    }
     prefs.push(SHOW_HIDDEN.into());
 
     // Columns, single pass.

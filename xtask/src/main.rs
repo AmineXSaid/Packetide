@@ -1,5 +1,8 @@
 //! `cargo xtask <task>`: developer tasks that need the built worker and tshark.
 
+#[path = "../../crates/packetide-core/examples/gen_automotive/traffic.rs"]
+mod automotive;
+mod bench;
 mod oracle;
 
 use std::path::PathBuf;
@@ -20,7 +23,17 @@ options:
   --jobs N        files checked at once (default: number of CPUs)
   --report PATH   markdown report       (default: target/oracle/report.md)
   --no-tree       skip tree comparison
-  --no-filters    skip filter comparison";
+  --no-filters    skip filter comparison
+
+usage: cargo xtask bench [options]
+
+Times Packetide and tshark, in turns, on a generated capture of car network traffic.
+
+options:
+  --packets N     size of that capture  (default: 300000)
+  --file PATH     measure this capture instead
+  --rounds N      how often each runs   (default: 5)
+  --worker PATH, --tshark PATH          as above; without a tshark only Packetide is timed";
 
 fn main() -> ExitCode {
     if std::env::args().skip(1).any(|a| a == "-h" || a == "--help") {
@@ -69,6 +82,36 @@ fn main() -> ExitCode {
                 Ok(false) => ExitCode::FAILURE,
                 Err(e) => {
                     eprintln!("oracle: {e}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Some("bench") => {
+            let mut o = bench::Options::default();
+            while let Some(a) = args.next() {
+                let v = args.next();
+                let mut ok = true;
+                match (a.as_str(), v) {
+                    ("--worker", Some(v)) => o.worker = Some(v.into()),
+                    ("--tshark", Some(v)) => o.tshark = Some(v.into()),
+                    ("--file", Some(v)) => o.file = Some(v.into()),
+                    ("--packets", Some(v)) => {
+                        v.parse().map_or_else(|_| ok = false, |n| o.packets = n)
+                    }
+                    ("--rounds", Some(v)) => {
+                        v.parse().map_or_else(|_| ok = false, |n| o.rounds = n)
+                    }
+                    _ => ok = false,
+                }
+                if !ok {
+                    eprintln!("{USAGE}");
+                    return ExitCode::from(2);
+                }
+            }
+            match bench::run(o) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("bench: {e}");
                     ExitCode::from(2)
                 }
             }

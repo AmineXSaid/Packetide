@@ -92,6 +92,12 @@ With `PACKETIDE_REQUIRE_DUMPCAP` set, a test that can't use dumpcap fails. Witho
   cargo test --release -p packetide-engine --test reopen_big -- --ignored --nocapture
   ```
 
+- [ ] **Loading car network traffic, against tshark** (about 4 minutes). Close other programs first. On Linux: 4.0 s for the packets and 12.9 s for everything, tshark 4.7 s. Without `PACKETIDE_TSHARK` only Packetide is timed.
+
+  ```powershell
+  cargo xtask bench
+  ```
+
 - [ ] **Filters on a large capture (milestone M3).** Selective filters take less than 100 ms (up to about 5,000 matches; on Linux the slowest took 99 ms), broad ones show their first match within 100 ms and stop within 5 ms. The first command makes a 6.6 GB capture of 12 million packets; the test then takes about 20 minutes and 11 GB of memory. For a quick look, use 1200000 packets instead.
 
   ```powershell

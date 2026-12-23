@@ -1,8 +1,26 @@
 # Speed plan
 
-Proposal, nothing here is started. Goal: clearly faster than Wireshark on first load, with the same results.
+Goal: clearly faster than Wireshark on first load, and everything ready sooner, on all PCs, with the same results. The captures that matter are car network traffic: DoIP, SOME/IP, TLS, IPsec, MACsec and more, not compressed.
 
-## Where the time goes (measured, Linux, 1.2 million packets)
+Step 0's benchmark is done; the rest isn't started.
+
+## The benchmark: car network traffic (measured, Linux)
+
+`cargo xtask bench` makes the capture (300,000 packets) and times both programs in turns, 5 rounds each. The mix is a guess, written down in `crates/packetide-core/examples/gen_automotive/traffic.rs`.
+
+| Best time (middle) | SOME/IP not set up | SOME/IP set up |
+|---|---|---|
+| Packetide, packets analyzed | 4.0 s (4.4) | 3.6 s (3.7) |
+| Packetide, index and colors too | 12.9 s (14.8) | 11.7 s (12.4) |
+| tshark, packet list | 4.7 s (5.5) | 3.7 s (4.2) |
+| Protocol guessing, share of the first load | 39% | 13% |
+
+- **First load: 4 to 15% ahead of tshark.** The background pass is about 70% of the time until everything is ready.
+- **Wireshark knows no SOME/IP by default,** not even service discovery: all of it is plain UDP and TCP until `someip.ports.udp` has port 30490 or the services' ports. The app uses the settings of the installed Wireshark's default profile.
+- **Same results as tshark:** 8,000 packets of this traffic, with both settings, are now part of `cargo xtask oracle`.
+- One run of a program varies by up to 50% on this machine, so only runs in turns count.
+
+## The older benchmark (measured, Linux, 1.2 million packets of TCP)
 
 | Step | Time | You wait for it? |
 |---|---|---|
@@ -40,7 +58,7 @@ Gains below marked "guess" are not measured.
 - **Risk:** medium: protocols can read that list while being tried. A small, wrong shortcut changes results quietly.
 - **Costs:** a larger patch to carry to every Wireshark version.
 - **Effort:** 1-2 days.
-- **Stop if:** the new benchmark shows under 5%. I expect that.
+- **Benchmark says:** worth doing. Guessing is 39% of the first load without SOME/IP set up, about half of it this bookkeeping; 13% with it set up.
 
 ## 3. Keep Windows from slowing the engine
 
@@ -91,16 +109,11 @@ Gains below marked "guess" are not measured.
 | "Cheap" index during the first load | Filters could silently miss packets |
 | Index only at the first filter | It now finds the colors too, and gives way to anything you do |
 
-## Suggested order
+## Order
 
-1. **0**, so that we measure the right thing.
-2. **1 and 3** together: one new Windows build for you to test.
-3. **4**, after its profile.
-4. **5**, whenever your PC is free.
-5. **2 and 6** only if the numbers ask for them.
-
-## To decide
-
-- Which matters more: the first load, or how soon everything is ready?
-- What are your files like: size, protocols, compressed or not?
-- Which PC should it be fast on: memory, laptop or desktop?
+1. ~~**0**, the benchmark.~~ Still open from it: the 12-million-packet run, the filter fuzzing and the Windows checks of the change that made the first load faster.
+2. **1 and 3** together: one new Windows build to test.
+3. **2**, for traffic without SOME/IP set up most of all.
+4. **4**, the largest block of time, after its profile.
+5. **5**, on a PC with 8 GB and one with 16.
+6. **6** isn't planned: it multiplies memory, which PCs with little of it can't give.
