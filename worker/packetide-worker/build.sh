@@ -4,7 +4,7 @@
 # patch makes to dissection shows up), then optionally stages a relocatable worker folder.
 #
 #   worker/packetide-worker/build.sh [--windows] [--work DIR] [--stage DIR] [--jobs N]
-#                                    [--no-tshark]
+#                                    [--no-tshark] [--lto]
 #
 #   --windows     build packetide-worker.exe instead (x86-64), on Linux, with clang and the MSYS2
 #                 libraries listed in windows/packages.lock. The finished folder is
@@ -16,6 +16,10 @@
 #   --jobs N      parallel build jobs (default: all CPUs)
 #   --no-tshark   don't build tshark (only needed by `cargo xtask oracle`; it is at
 #                 WORK/vanilla/build/run/tshark)
+#   --lto         optimize the worker as one program (LTO) and for real captures (with the
+#                 profile in profile/), with clang and lld, into WORK/build-lto. --windows
+#                 always does; on Linux this is to check that kind of build
+#   --instrument  the build that profile.sh measures captures with, in WORK/build-profile
 #
 # Re-running is incremental: the download is reused once its checksum matches, and the patch
 # is applied only if it isn't already. A source tree with any other change is re-extracted.
@@ -42,6 +46,8 @@ stage=""
 jobs="$(nproc 2>/dev/null || echo 4)"
 tshark=1
 windows=0
+lto=0
+instrument=0
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -49,14 +55,17 @@ while [ $# -gt 0 ]; do
 	--stage) stage="$2"; shift 2 ;;
 	--jobs) jobs="$2"; shift 2 ;;
 	--no-tshark) tshark=0; shift ;;
-	--windows) windows=1; tshark=0; shift ;;
-	-h | --help) sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	--windows) windows=1; lto=1; tshark=0; shift ;;
+	--lto) lto=1; shift ;;
+	--instrument) instrument=1; lto=1; tshark=0; shift ;;
+	-h | --help) sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	*) echo "build.sh: unknown option $1 (try --help)" >&2; exit 2 ;;
 	esac
 done
 
 tools="cmake ninja curl sha256sum tar xz patch"
 [ "$windows" = 0 ] || tools="$tools clang ld.lld llvm-ar llvm-objdump llvm-strip zstd pkg-config"
+[ "$lto" = 0 ] || tools="$tools clang ld.lld llvm-ar llvm-ranlib"
 for tool in $tools; do
 	command -v "$tool" >/dev/null || { echo "build.sh: $tool is required" >&2; exit 1; }
 done
@@ -75,6 +84,8 @@ fi
 tarball="$work/wireshark-${WS_VERSION}.tar.xz"
 src="$work/wireshark-${WS_VERSION}"
 build="$work/build"
+[ "$lto" = 0 ] || build="$work/build-lto"
+[ "$instrument" = 0 ] || build="$work/build-profile"
 [ "$windows" = 0 ] || build="$work/windows/build"
 patch_file="$here/patches/wireshark-v${WS_VERSION}-packetide.patch"
 
@@ -200,8 +211,38 @@ if [ "$windows" = 1 ]; then
 	# lemon, a tool of the build, has to run here.
 	cmake_args+=(-DCMAKE_TOOLCHAIN_FILE="$win/toolchain.cmake" -DLEMON_C_COMPILER="$here/windows/host-cc")
 fi
+# Optimized as one program and for what real captures make it do: about 25% faster. Not the
+# tshark to compare with, below.
+lto_args=()
+if [ "$lto" = 1 ]; then
+	# The profile names static functions by their file, without the folders of the PC it is from.
+	flags="-O2 -g1 -DNDEBUG -flto=thin -mllvm -static-func-strip-dirname-prefix=99"
+	if [ "$instrument" = 1 ]; then
+		flags="$flags -fprofile-generate -fprofile-update=atomic"
+		# What CMake runs to try things leaves no measurements in the current folder.
+		export LLVM_PROFILE_FILE=/dev/null
+	else
+		packed="$here/profile/worker.profdata.xz"
+		# A new name for a new profile: ninja then builds everything again.
+		profile="$work/worker-$(sha256sum "$packed" | cut -c1-12).profdata"
+		xz -dc "$packed" >"$profile"
+		# Code that no capture ran, or that is other code on Windows, is built as without it.
+		flags="$flags -fprofile-use=$profile -Wno-profile-instr-unprofiled"
+		flags="$flags -Wno-profile-instr-out-of-date -Wno-backend-plugin"
+	fi
+	lto_args=("-DCMAKE_C_FLAGS_RELWITHDEBINFO=$flags" "-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=$flags")
+	if [ "$windows" = 0 ]; then
+		lto_args+=(-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+			-DCMAKE_AR="$(command -v llvm-ar)" -DCMAKE_RANLIB="$(command -v llvm-ranlib)")
+		for kind in EXE SHARED MODULE; do
+			link="-fuse-ld=lld"
+			[ "$instrument" = 0 ] || link="$link -fprofile-generate"
+			lto_args+=("-DCMAKE_${kind}_LINKER_FLAGS=$link")
+		done
+	fi
+fi
 echo "==> configuring"
-cmake "${cmake_args[@]}" >"$work/cmake.log" 2>&1 || { tail -30 "$work/cmake.log" >&2; exit 1; }
+cmake "${cmake_args[@]}" "${lto_args[@]}" >"$work/cmake.log" 2>&1 || { tail -30 "$work/cmake.log" >&2; exit 1; }
 
 # Wireshark builds without these when they aren't there, and then doesn't decrypt or decompress.
 missing=""

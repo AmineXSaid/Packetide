@@ -26,6 +26,8 @@ fn trouble_in_the_profile_is_only_a_warning() {
         let e = Engine::start(c, w.callback()).unwrap();
         w.wait_until("pass 1", || e.state() != Pass1State::Running);
         assert_eq!(e.state(), Pass1State::Done, "{name}");
+        // The rows compared below have them.
+        w.wait_until("colors", || e.marked());
         assert!(e.quarantined().is_empty(), "{name}");
         let notices = e.take_notices();
         assert!(e.take_notices().is_empty(), "each is given once");

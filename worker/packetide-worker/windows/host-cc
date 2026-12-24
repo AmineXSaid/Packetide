@@ -4,8 +4,8 @@
 args=()
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--target=* | --sysroot=* | -resource-dir=* | -rtlib=* | -unwindlib=* | -fuse-ld=* | -Wl,* | -l* | -fcolor-diagnostics | -mwindows | -mconsole) ;;
-	-Xclang | -isystem) shift ;;
+	--target=* | --sysroot=* | -resource-dir=* | -rtlib=* | -unwindlib=* | -fuse-ld=* | -flto=* | -fprofile-* | -Wno-profile-* | -Wno-backend-plugin | -Wl,* | -l* | -fcolor-diagnostics | -mwindows | -mconsole) ;;
+	-Xclang | -isystem | -mllvm) shift ;;
 	*) args+=("$1") ;;
 	esac
 	shift

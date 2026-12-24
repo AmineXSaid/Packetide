@@ -25,6 +25,8 @@ fn editing_the_profile_invalidates_the_cache() {
         .unwrap();
         let instant = e.state() == Pass1State::Done;
         w.wait_until("pass 1", || e.state() != Pass1State::Running);
+        // The rows compared below have them.
+        w.wait_until("colors", || e.marked());
         (e, instant)
     };
     let (e, _) = start();

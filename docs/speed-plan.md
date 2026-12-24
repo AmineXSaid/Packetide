@@ -2,7 +2,7 @@
 
 Goal: clearly faster than Wireshark on first load, and everything ready sooner, on all PCs, with the same results. The captures that matter are car network traffic: DoIP, SOME/IP, TLS, IPsec, MACsec and more, not compressed.
 
-Step 0's benchmark is done; the rest isn't started.
+Step 0's benchmark and steps 1 and 3 are done; the rest isn't started.
 
 ## The benchmark: car network traffic (measured, Linux)
 
@@ -10,12 +10,15 @@ Step 0's benchmark is done; the rest isn't started.
 
 | Best time (middle) | SOME/IP not set up | SOME/IP set up |
 |---|---|---|
-| Packetide, packets analyzed | 4.0 s (4.4) | 3.6 s (3.7) |
-| Packetide, index and colors too | 12.9 s (14.8) | 11.7 s (12.4) |
-| tshark, packet list | 4.7 s (5.5) | 3.7 s (4.2) |
-| Protocol guessing, share of the first load | 39% | 13% |
+| Packetide, packets analyzed | **2.6 s** (2.8) | **2.5 s** (2.7) |
+| the same before step 1 | 4.0 s (4.4) | 3.6 s (3.7) |
+| Packetide, index and colors too | **8.8 s** (9.2) | **8.3 s** (10.4) |
+| the same before step 1 | 12.9 s (14.8) | 11.7 s (12.4) |
+| tshark, packet list | 4.7 s (4.8) | 3.8 s (4.0) |
+| Protocol guessing, share of the first load (before step 1) | 39% | 13% |
 
-- **First load: 4 to 15% ahead of tshark.** The background pass is about 70% of the time until everything is ready.
+- **First load: 33 to 43% less time than tshark,** which was built with gcc at its usual `-O2`. The Wireshark one installs on Windows is built with Microsoft's compiler: that comparison has to be made there.
+- The background pass is about 70% of the time until everything is ready.
 - **Wireshark knows no SOME/IP by default,** not even service discovery: all of it is plain UDP and TCP until `someip.ports.udp` has port 30490 or the services' ports. The app uses the settings of the installed Wireshark's default profile.
 - **Same results as tshark:** 8,000 packets of this traffic, with both settings, are now part of `cargo xtask oracle`.
 - One run of a program varies by up to 50% on this machine, so only runs in turns count.
@@ -41,15 +44,20 @@ Gains below marked "guess" are not measured.
 - **Risk:** none. **Effort:** about a day.
 - **Stop if:** never; all the rest depends on it.
 
-## 1. Compiler optimization (LTO, then PGO)
+## 1. Compiler optimization (done)
 
-- **What:** build Wireshark's engine optimized as one unit (LTO), then with a profile of real captures (PGO). It is a plain `-O2` build today.
-- **Gain:** guess 10-25% on both passes.
-- **Speed for the user:** first load, filters, details: everything the engine does.
-- **Risk:** low. Results should not change, but old C code can break under stronger optimization. The 365-capture comparison checks it, against a tshark built as today.
-- **Costs:** longer builds. For Windows the profile must come from a Windows build run under Wine or in CI, or be reused from a Linux clang build if that works.
-- **Effort:** LTO half a day, PGO 1-2 days.
-- **Stop if:** LTO gives under 3%: go straight to PGO. PGO under 8%: drop it.
+- **What:** the Windows worker is built as one program (LTO) and for what real captures make it do (PGO). `build.sh --windows` always does, `build.sh --lto` does on Linux.
+- **Gain** (Linux, best times, car traffic and a TCP capture the profile wasn't made from):
+
+  | | Packets analyzed | Index and colors too |
+  |---|---|---|
+  | clang instead of gcc | -9% | -12% |
+  | and LTO | -17 to -21% | -20 to -22% |
+  | and the profile | -34 to -36% | -32 to -35% |
+
+  The Windows worker was built with clang before, so expect about a quarter less time there, not a third.
+- **The profile** is `worker/packetide-worker/profile/worker.profdata.xz` (250 KB), made on Linux by `profile.sh` from car traffic and Wireshark's own captures, and used for Windows too. Protocols that aren't in those captures are built as before. Make it again after a new Wireshark version.
+- **Cost:** the Windows worker's build takes about twice as long.
 
 ## 2. Cheaper protocol guessing
 
@@ -60,14 +68,10 @@ Gains below marked "guess" are not measured.
 - **Effort:** 1-2 days.
 - **Benchmark says:** worth doing. Guessing is 39% of the first load without SOME/IP set up, about half of it this bookkeeping; 13% with it set up.
 
-## 3. Keep Windows from slowing the engine
+## 3. Keep Windows from slowing the engine (done, not measured)
 
-- **What:** turn off power throttling for the worker, and prefer the fast cores.
-- **Gain:** guess 0 on a desktop, possibly a lot on laptops with slow and fast cores.
-- **Risk:** very low for results. More battery use, so only while a file is loading; the background pass stays economical on battery.
-- **Costs:** can't be measured here: needs your PC. No fixed core pinning: let Windows choose, with a hint.
-- **Effort:** half a day, plus your test.
-- **Stop if:** no difference on your PC: keep only the throttling switch.
+- **What:** the worker tells Windows that somebody waits for it, so that Windows doesn't run it slower or on the slow cores. The background pass on battery is the exception: Windows decides.
+- **Gain:** none on most desktops, possibly a lot on laptops. It needs a real Windows PC: see `windows-tests.md`.
 
 ## 4. Faster background pass
 
@@ -112,7 +116,7 @@ Gains below marked "guess" are not measured.
 ## Order
 
 1. ~~**0**, the benchmark.~~ Still open from it: the 12-million-packet run, the filter fuzzing and the Windows checks of the change that made the first load faster.
-2. **1 and 3** together: one new Windows build to test.
+2. ~~**1 and 3** together~~, to be tried on Windows.
 3. **2**, for traffic without SOME/IP set up most of all.
 4. **4**, the largest block of time, after its profile.
 5. **5**, on a PC with 8 GB and one with 16.

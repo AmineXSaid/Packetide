@@ -9,7 +9,7 @@ Packetide has been built and tested on Linux, and its Windows build under Wine. 
 | Whole test suite, tshark comparison, reopen time on a 2 GB capture | Linux |
 | Core, engine and worker tests, with `packetide-worker.exe` | Wine |
 | `packetide-worker.exe` against the Linux tshark, all captures | Wine |
-| The app itself (`packetide.exe`) | Type-checked for Windows only: never linked or started |
+| The app itself (`packetide.exe`) | Built on Linux and started on one Windows PC; nothing measured |
 | Real capture with Npcap | Never |
 
 Wine doesn't show how fast Windows is, and nothing here has met Defender, a real display or a network adapter.
@@ -92,11 +92,13 @@ With `PACKETIDE_REQUIRE_DUMPCAP` set, a test that can't use dumpcap fails. Witho
   cargo test --release -p packetide-engine --test reopen_big -- --ignored --nocapture
   ```
 
-- [ ] **Loading car network traffic, against tshark** (about 4 minutes). Close other programs first. On Linux: 4.0 s for the packets and 12.9 s for everything, tshark 4.7 s. Without `PACKETIDE_TSHARK` only Packetide is timed.
+- [ ] **Loading car network traffic, against tshark** (about 4 minutes). Close other programs first. On Linux: 2.6 s for the packets and 8.8 s for everything, tshark 4.7 s. Without `PACKETIDE_TSHARK` only Packetide is timed.
 
   ```powershell
   cargo xtask bench
   ```
+
+- [ ] **Loading on a laptop: plugged in, then on battery.** The same command. The packets should take about as long on battery; the index may take longer. In Task Manager's Details tab, the column "Power throttling" says Disabled for `packetide-worker.exe` while it loads.
 
 - [ ] **Filters on a large capture (milestone M3).** Selective filters take less than 100 ms (up to about 5,000 matches; on Linux the slowest took 99 ms), broad ones show their first match within 100 ms and stop within 5 ms. The first command makes a 6.6 GB capture of 12 million packets; the test then takes about 20 minutes and 11 GB of memory. For a quick look, use 1200000 packets instead.
 

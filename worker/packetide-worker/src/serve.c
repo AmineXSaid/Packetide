@@ -291,6 +291,43 @@ static void breadcrumb_open(const char *path)
 static void abort_exit(int sig _U_) { _exit(PI_EXIT_ABORT); }
 #endif
 
+/* Windows takes a program without a window for one nobody waits for: on a laptop it may run it
+ * slower and on the slow cores to save power. `fast` tells it that somebody waits for this one.
+ * Otherwise Windows decides. */
+static void full_speed(bool fast)
+{
+#ifdef _WIN32
+	static int now = -1;
+	if (now == (int)fast) return;
+	now = fast;
+	PROCESS_POWER_THROTTLING_STATE s = {
+		.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+		.ControlMask = fast ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0,
+	};
+	/* Windows older than 10 version 1709 can't, and doesn't slow it either. */
+	SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &s, sizeof s);
+#else
+	(void)fast;
+#endif
+}
+
+static bool on_battery(void)
+{
+#ifdef _WIN32
+	static int64_t asked;
+	static bool battery;
+	const int64_t t = g_get_monotonic_time();
+	if (asked == 0 || t - asked > G_USEC_PER_SEC) {
+		SYSTEM_POWER_STATUS p;
+		battery = GetSystemPowerStatus(&p) && p.ACLineStatus == 0;
+		asked = t;
+	}
+	return battery;
+#else
+	return false;
+#endif
+}
+
 /* The capture is still being written: filters run on what's there (one pass). */
 static bool g_live;
 
@@ -2469,6 +2506,7 @@ packetide_serve_main(int argc, char *argv[])
 	signal(SIGABRT, abort_exit);
 	_set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
 #endif
+	full_speed(true);
 #ifdef PACKETIDE_TEST_HOOKS
 	const char *crash = g_getenv("PACKETIDE_TEST_CRASH_FRAME");
 	if (crash) ws_strtou32(crash, NULL, &g_test_crash_frame);
@@ -2620,7 +2658,10 @@ packetide_serve_main(int argc, char *argv[])
 		}
 		/* Answer everything that's waiting before the next slice. */
 		request_t *r;
-		while (running && (r = g_async_queue_try_pop(g_requests)) != NULL) running = handle(r, &available);
+		while (running && (r = g_async_queue_try_pop(g_requests)) != NULL) {
+			full_speed(true);
+			running = handle(r, &available);
+		}
 		if (!running) break;
 
 		const bool at_last = g_last_frame != 0 && cf.count >= g_last_frame && available != UINT32_MAX;
@@ -2666,7 +2707,12 @@ packetide_serve_main(int argc, char *argv[])
 			serve_pending(&available);
 			continue;
 		}
-		if (g_pass1_done && !g_job && index_step()) continue;
+		/* Nobody waits for the index: on battery it may take longer. */
+		if (g_pass1_done && !g_job) {
+			full_speed(!on_battery());
+			if (index_step()) continue;
+		}
+		full_speed(true);
 		r = g_async_queue_pop(g_requests);
 		running = handle(r, &available);
 	}
