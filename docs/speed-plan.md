@@ -2,7 +2,7 @@
 
 Goal: clearly faster than Wireshark on first load, and everything ready sooner, on all PCs, with the same results. The captures that matter are car network traffic: DoIP, SOME/IP, TLS, IPsec, MACsec and more, not compressed.
 
-Step 0's benchmark and steps 1, 2 and 3 are done; the rest isn't started.
+Step 0's benchmark and steps 1 to 4 are done; the rest isn't started.
 
 ## The benchmark: car network traffic (measured, Linux)
 
@@ -71,16 +71,26 @@ Gains below marked "guess" are not measured.
 - **What:** the worker tells Windows that somebody waits for it, so that Windows doesn't run it slower or on the slow cores. The background pass on battery is the exception: Windows decides.
 - **Gain:** none on most desktops, possibly a lot on laptops. It needs a real Windows PC: see `windows-tests.md`.
 
-## 4. Faster background pass
+## 4. Faster background pass (done)
 
-- **What:** it is the largest block of time.
-  - Test only the coloring rules that can match the protocols found in the packet. This is the proof the filter shortcuts already use.
-  - Record a packet's severity when Wireshark raises it, not by searching the finished tree.
-  - Show scrollbar marks as they are found, not all at the end.
-- **Gain:** guess 20-35% of the pass; marks appear from the first seconds.
-- **Risk:** low to medium. Rules on text or frame fields must always be tested. The comparison with tshark covers color and severity of every row.
-- **Effort:** 2-3 days.
-- **Stop if:** a profile of this pass shows the rules cost under 15%. That profile comes first; I couldn't get it yet.
+A profile came first: this pass was three times the work of the first load, and the coloring rules were 24% of it.
+
+- **What:**
+  - A rule that needs a protocol the packet doesn't have isn't tested, and testing stops at the first rule that matches. This is the proof the filter shortcuts already use; rules on text, columns or frame fields are always tested.
+  - What the rules look for is asked for once, not for every packet, and lists are reused between packets.
+  - The marks beside the scroll bar appear as they are found, not all at the end.
+- **Gain** (Linux, best of 6 rounds in turns with the build before; the first load didn't change):
+
+  | | Index and colors too | The background pass alone |
+  |---|---|---|
+  | Car traffic, SOME/IP not set up | 6.1 s to 4.8 s, -21% | -30% |
+  | Car traffic, SOME/IP set up | 6.0 s to 4.7 s, -22% | -29% |
+  | TCP nobody claims | 4.6 s to 3.5 s, -23% | -31% |
+
+- **Against tshark**, `cargo xtask bench` on that day: packets analyzed in 1.8 s to 3.6 s, everything ready in 4.9 s (SOME/IP not set up).
+- **What's left:** the rules are under 10% now. More than half of the pass is dissection itself.
+- **Not done:** recording the severity when Wireshark raises it. The profile showed that looking it up afterwards costs almost nothing.
+- **Found on the way:** a coloring rule about a column (`_ws.col.info contains "x"`) colored the row, but not the marks, the details or a filter on `frame.coloring_rule`. Fixed; `own_rules.rs` tests it and other unusual rules.
 
 ## 5. Memory on a normal PC
 
@@ -116,6 +126,6 @@ Gains below marked "guess" are not measured.
 1. ~~**0**, the benchmark.~~ The 12-million-packet capture is ready in 7.6 minutes instead of 16.6, and filter fuzzing found nothing.
 2. ~~**1 and 3** together~~, to be tried on Windows.
 3. ~~**2**~~.
-4. **4**, the largest block of time, after its profile.
+4. ~~**4**~~. Everything is ready about a fifth sooner. The 12-million-packet capture, with step 2 as well: 5.3 minutes instead of 7.6.
 5. **5**, on a PC with 8 GB and one with 16.
 6. **6** isn't planned: it multiplies memory, which PCs with little of it can't give.

@@ -73,6 +73,8 @@ fn pass1_sidecars_requests_and_instant_reopen() {
                 ..
             } => g.1 = Some((scanned_to, error, cancelled)),
         }
+        // Not under `got`'s lock: the waiter holds the waker's lock while it reads `got`.
+        drop(g);
         wk();
     });
     w.wait_until("filter", || got.lock().unwrap().1.is_some());

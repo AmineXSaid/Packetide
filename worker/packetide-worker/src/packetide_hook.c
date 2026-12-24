@@ -81,17 +81,26 @@ packetide_tls_state_free(gpointer p)
 	}
 }
 
+/* Frees the state when its thread ends. */
 static GPrivate g_tls_key = G_PRIVATE_INIT(packetide_tls_state_free);
+/* The same state, to look at: this happens for every field of a packet. */
+#ifdef _MSC_VER
+static __declspec(thread) packetide_tls_state_t *g_tls_state;
+#elif defined(__ELF__)
+/* libwireshark is loaded with the program, never later: no call is needed to find it. */
+static _Thread_local packetide_tls_state_t *g_tls_state __attribute__((tls_model("initial-exec")));
+#else
+static _Thread_local packetide_tls_state_t *g_tls_state;
+#endif
 
-static packetide_tls_state_t *
+static inline packetide_tls_state_t *
 get_tls_state(bool create)
 {
-	packetide_tls_state_t *st = (packetide_tls_state_t *)g_private_get(&g_tls_key);
-	if (st == NULL && create) {
-		st = g_new0(packetide_tls_state_t, 1);
-		g_private_set(&g_tls_key, st);
+	if (G_UNLIKELY(g_tls_state == NULL && create)) {
+		g_tls_state = g_new0(packetide_tls_state_t, 1);
+		g_private_set(&g_tls_key, g_tls_state);
 	}
-	return st;
+	return g_tls_state;
 }
 
 static void
@@ -238,6 +247,7 @@ packetide_hook_cleanup(void)
 	if (old != NULL) {
 		tables_unref(old);
 	}
+	g_tls_state = NULL;
 	g_private_replace(&g_tls_key, NULL);
 	reset_fake_nodes_reused();
 }
@@ -399,6 +409,17 @@ packetide_is_capturing(void)
 {
 	packetide_tls_state_t *st = get_tls_state(false);
 	return st != NULL && st->capturing;
+}
+
+const uint64_t *
+packetide_captured_so_far(const struct epan_dissect *edt, size_t *words)
+{
+	const packetide_tls_state_t *st = get_tls_state(false);
+	if (st == NULL || !st->capturing || st->active_edt != edt) {
+		return NULL;
+	}
+	*words = st->words;
+	return st->bitset;
 }
 
 void

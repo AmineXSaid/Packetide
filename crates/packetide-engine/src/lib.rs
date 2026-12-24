@@ -589,6 +589,14 @@ impl Engine {
                 || self.session_done() && self.indexing().is_none())
     }
 
+    /// How many rows, from the first, have their color and severity in [`Engine::block`].
+    pub fn marked_rows(&self) -> u64 {
+        if self.marked() {
+            return self.rows();
+        }
+        self.s.marked.load(Ordering::Acquire).min(self.rows())
+    }
+
     /// Changes whenever rows already read through [`Engine::block`] may be stale (the
     /// cache was rebuilt or cut back after a crash). Drop cached blocks when it moves.
     pub fn epoch(&self) -> u64 {

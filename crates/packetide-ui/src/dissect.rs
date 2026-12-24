@@ -25,6 +25,9 @@ const MAX_FINAL_CHUNKS: usize = 1024;
 /// Chunks waiting at most; after a fast scroll only the newest matter.
 const MAX_FINAL_QUEUE: usize = 256;
 
+/// How often the overview looks for more packets with their color, while they get it.
+const OVERVIEW_EVERY: Duration = Duration::from_millis(500);
+
 /// A chunk of [`FINAL_ROWS`] rows; None: keep Pass 1's row.
 pub type FinalChunk = Arc<Vec<Option<FinalRow>>>;
 
@@ -50,13 +53,15 @@ impl Final {
 }
 
 /// What the packet list's scrollbar and the status bar say about the whole file.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Overview {
     /// Frames with errors: an expert error, a broken-packet colouring rule, or skipped after a
     /// crash. Increasing.
     pub errors: Vec<u64>,
     /// Worst expert severity (0 none, 2 chat, 4 note, 6 warning, 8 error).
     pub worst: u8,
+    /// It covers every packet, not only those whose color and severity are known so far.
+    pub whole: bool,
 }
 
 #[derive(Default)]
@@ -261,10 +266,10 @@ impl Dissection {
 }
 
 impl Dissection {
-    /// The whole file at a glance, once every packet has its color and severity; the first call
-    /// reads the column blocks in the background.
+    /// The whole file at a glance, as far as its packets have their color and severity; the
+    /// first call starts reading the column blocks in the background.
     pub fn overview(self: &Arc<Self>) -> Option<Arc<Overview>> {
-        if self.engine.state() != Pass1State::Done || !self.engine.marked() {
+        if self.engine.state() != Pass1State::Done {
             return None;
         }
         let epoch = self.engine.epoch();
@@ -289,26 +294,42 @@ impl Dissection {
 
 fn overview_scan(weak: Weak<Dissection>, epoch: u64) {
     let mut out = Overview::default();
-    for block in 0.. {
+    let mut shown = (0, 0);
+    let mut block = 0;
+    loop {
         // Upgraded per block: closing the capture ends the scan.
         let Some(d) = weak.upgrade() else { return };
         if d.engine.epoch() != epoch {
             return;
         }
+        let whole = d.engine.marked();
+        if !whole && d.engine.marked_rows() < (block as u64 + 1) * BLOCK_ROWS {
+            // As far as the background pass is. What is known is worth showing meanwhile.
+            if shown != (out.errors.len(), out.worst) {
+                shown = (out.errors.len(), out.worst);
+                d.overview.lock().unwrap().show(epoch, out.clone());
+                (d.wake)();
+            }
+            drop(d);
+            std::thread::sleep(OVERVIEW_EVERY);
+            continue;
+        }
         match d.engine.block(block) {
             Ok(Some(b)) => out.add(block as u64 * BLOCK_ROWS, &b),
             Ok(None) => {
-                d.overview.lock().unwrap().finish(epoch, out);
+                out.whole = true;
+                d.overview.lock().unwrap().show(epoch, out);
                 (d.wake)();
                 return;
             }
             Err(_) => return,
         }
+        block += 1;
     }
 }
 
 impl OverviewSlot {
-    fn finish(&mut self, epoch: u64, o: Overview) {
+    fn show(&mut self, epoch: u64, o: Overview) {
         if self.epoch == epoch {
             self.done = Some(Arc::new(o));
         }

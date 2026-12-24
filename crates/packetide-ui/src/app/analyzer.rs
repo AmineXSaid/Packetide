@@ -911,7 +911,9 @@ impl Shell {
                 p.success,
             )
         });
-        let worst = c.dissection().and_then(|d| d.overview()).map(|o| {
+        // Once it is known of every packet: "no problems" would be a guess before.
+        let overview = c.dissection().and_then(|d| d.overview());
+        let worst = overview.filter(|o| o.whole).map(|o| {
             let (color, text) = match o.worst {
                 8.. => (p.danger, "Worst problem found: error"),
                 6..=7 => (p.accent, "Worst problem found: warning"),

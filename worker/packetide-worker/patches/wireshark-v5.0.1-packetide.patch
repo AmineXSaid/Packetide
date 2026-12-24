@@ -62,6 +62,77 @@ index 75c41ac..fc82db0 100644
  )
  
  add_dependencies(epan lemon generate_ps_c)
+diff --git a/epan/color_filters.c b/epan/color_filters.c
+index 3f06c4d..27d5af9 100644
+--- a/epan/color_filters.c
++++ b/epan/color_filters.c
+@@ -36,6 +36,8 @@
+ #include <epan/dfilter/dfilter.h>
+ #include <epan/prefs.h>
+ #include <epan/epan_dissect.h>
++#include "packetide_hook.h"
++#include "packetide_dfilter_bridge.h"
+ 
+ /*
+  * The coloring_rules.jsonc file is formatted as JSONC (jsonc.org). It
+@@ -746,6 +748,18 @@ color_filters_used(void)
+     return color_filter_list != NULL && filters_enabled;
+ }
+ 
++bool
++packetide_color_filters_need_columns(void)
++{
++    for (GSList *curr = color_filter_list; curr != NULL; curr = g_slist_next(curr)) {
++        const color_filter_t *colorf = (const color_filter_t *)curr->data;
++        if (color_filter_in_play(colorf, prefs.gui_coloring_rules_include_disabled) &&
++            dfilter_requires_columns(colorf->c_colorfilter))
++            return true;
++    }
++    return false;
++}
++
+ bool
+ tmp_color_filters_used(void)
+ {
+@@ -830,6 +844,20 @@ color_filters_colorize_packet_all(epan_dissect_t *edt,
+ 
+     /* If we have color filters, collect ALL matching ones. */
+     if ((edt->tree != NULL) && (color_filters_used())) {
++        /* The index pass wants the rule that colors the packet and no list, and knows what
++         * protocols the packet has: most rules need one that it hasn't. */
++        size_t words = 0;
++        const uint64_t *protos = packetide_captured_so_far(edt, &words);
++        if (protos != NULL) {
++            for (GSList *curr = color_filter_list; curr != NULL; curr = g_slist_next(curr)) {
++                const color_filter_t *colorf = (const color_filter_t *)curr->data;
++                if (colorf->enabled && colorf->c_colorfilter != NULL &&
++                    packetide_upper_admits(dfilter_get_upper_spec(colorf->c_colorfilter), protos, words) &&
++                    dfilter_apply_edt(colorf->c_colorfilter, edt))
++                    return colorf;
++            }
++            return NULL;
++        }
+         for (GSList *curr = color_filter_list; curr != NULL; curr = g_slist_next(curr)) {
+             color_filter_t *colorf = (color_filter_t *)curr->data;
+             if (color_filter_in_play(colorf, include_disabled) &&
+diff --git a/epan/color_filters.h b/epan/color_filters.h
+index 1e1f3dd..3d5bdd5 100644
+--- a/epan/color_filters.h
++++ b/epan/color_filters.h
+@@ -99,6 +99,13 @@ WS_DLL_PUBLIC void color_filters_cleanup(void);
+  */
+ WS_DLL_PUBLIC bool color_filters_used(void);
+ 
++/**
++ * @brief Check if an enabled color filter tests a column (_ws.col.info).
++ *
++ * @return true, if one does: packets have to be dissected with columns to find their color
++ */
++WS_DLL_PUBLIC bool packetide_color_filters_need_columns(void);
++
+ /**
+  * @brief Are there any temporary coloring filters used?
+  *
 diff --git a/epan/dfilter/CMakeLists.txt b/epan/dfilter/CMakeLists.txt
 index e4fd6bd..8f65c5d 100644
 --- a/epan/dfilter/CMakeLists.txt
@@ -83,10 +154,20 @@ index e4fd6bd..8f65c5d 100644
  
  set_target_properties(dfilter PROPERTIES
 diff --git a/epan/dfilter/dfilter-int.h b/epan/dfilter/dfilter-int.h
-index 931546d..72b2f9d 100644
+index 931546d..0ae2b72 100644
 --- a/epan/dfilter/dfilter-int.h
 +++ b/epan/dfilter/dfilter-int.h
-@@ -61,6 +61,7 @@ struct epan_dfilter {
+@@ -30,6 +30,9 @@ typedef struct {
+  */
+ typedef struct {
+     GPtrArray *array; /**< Array of pointers. */
++    GPtrArray *spare; /**< An empty array to use next, or NULL: a filter runs on many packets. */
++    bool owns;        /**< The array frees its values. */
++    bool lent;        /**< Someone else has a reference to the array. */
+ } df_cell_t;
+ 
+ /**
+@@ -61,6 +64,7 @@ struct epan_dfilter {
      GSList      *function_stack;         /**< Stack for function arguments. */
      GSList      *set_stack;              /**< Stack for set operations. */
      ftenum_t     ret_type;               /**< The return type of the display filter evaluation. */
@@ -95,7 +176,7 @@ index 931546d..72b2f9d 100644
  
  /**
 diff --git a/epan/dfilter/dfilter.c b/epan/dfilter/dfilter.c
-index 1591d8d..dd97056 100644
+index 1591d8d..f6f2dea 100644
 --- a/epan/dfilter/dfilter.c
 +++ b/epan/dfilter/dfilter.c
 @@ -27,6 +27,7 @@
@@ -106,7 +187,16 @@ index 1591d8d..dd97056 100644
  
  
  #define DFILTER_TOKEN_ID_OFFSET	1
-@@ -203,6 +204,7 @@ dfilter_free(dfilter_t *df)
+@@ -199,10 +200,16 @@ dfilter_free(dfilter_t *df)
+ 	if (df->warnings)
+ 		g_slist_free_full(df->warnings, g_free);
+ 
++	for (unsigned i = 0; i < df->num_registers; i++) {
++		df_cell_clear(&df->registers[i]);
++		if (df->registers[i].spare)
++			g_ptr_array_unref(df->registers[i].spare);
++	}
+ 	g_free(df->registers);
  	g_free(df->saved_accums);
  	g_free(df->expanded_text);
  	g_free(df->syntax_tree_str);
@@ -114,7 +204,7 @@ index 1591d8d..dd97056 100644
  	g_free(df);
  }
  
-@@ -490,11 +492,15 @@ dfwork_build(dfwork_t *dfw)
+@@ -490,11 +497,15 @@ dfwork_build(dfwork_t *dfw)
  		tree_str = dump_syntax_tree_str(dfw->st_root);
  	}
  
@@ -130,7 +220,7 @@ index 1591d8d..dd97056 100644
  	dfilter->insns = dfw->insns;
  	dfw->insns = NULL;
  	dfilter->interesting_fields = dfw_interesting_fields(dfw,
-@@ -827,6 +833,15 @@ dfilter_get_return_type(dfilter_t *df)
+@@ -827,6 +838,15 @@ dfilter_get_return_type(dfilter_t *df)
  	return df->ret_type;
  }
  
@@ -146,6 +236,47 @@ index 1591d8d..dd97056 100644
  void
  dfilter_log_full(const char *domain, enum ws_log_level level,
  			const char *file, long line, const char *func,
+@@ -996,6 +1016,7 @@ df_cell_ref(df_cell_t *rp)
+ {
+ 	if (rp->array == NULL)
+ 		return NULL;
++	rp->lent = true;
+ 	return g_ptr_array_ref(rp->array);
+ }
+ 
+@@ -1033,17 +1054,29 @@ void
+ df_cell_init(df_cell_t *rp, bool free_seg)
+ {
+ 	df_cell_clear(rp);
+-	if (free_seg)
++	rp->owns = free_seg;
++	rp->lent = false;
++	if (free_seg) {
+ 		rp->array = g_ptr_array_new_with_free_func((GDestroyNotify)fvalue_free);
+-	else
++	} else if (rp->spare != NULL) {
++		rp->array = rp->spare;
++		rp->spare = NULL;
++	} else {
+ 		rp->array = g_ptr_array_new();
++	}
+ }
+ 
+ void
+ df_cell_clear(df_cell_t *rp)
+ {
+-	if (rp->array)
++	if (rp->array == NULL)
++		return;
++	if (!rp->owns && !rp->lent && rp->spare == NULL) {
++		g_ptr_array_set_size(rp->array, 0);
++		rp->spare = rp->array;
++	} else {
+ 		g_ptr_array_unref(rp->array);
++	}
+ 	rp->array = NULL;
+ }
+ 
 diff --git a/epan/dfilter/dfilter.h b/epan/dfilter/dfilter.h
 index 2d69175..bbd2a76 100644
 --- a/epan/dfilter/dfilter.h
@@ -469,7 +600,7 @@ index bf1fcee..e02db64 100644
  
  #define PINFO_SRC(pi)		((pi)->use_conv_addr_port_endpoints ? conversation_addr_port_endpoints_addr1((pi)->conv_addr_port_endpoints) : &((pi)->src))
 diff --git a/epan/proto.c b/epan/proto.c
-index 0da24e8..17ecbb0 100644
+index 0da24e8..9e132ee 100644
 --- a/epan/proto.c
 +++ b/epan/proto.c
 @@ -56,6 +56,7 @@
@@ -498,7 +629,22 @@ index 0da24e8..17ecbb0 100644
  static void
  proto_tree_free_node(proto_node *node, void *data _U_)
  {
-@@ -956,6 +961,7 @@ proto_tree_reset(proto_tree *tree)
+@@ -940,7 +945,13 @@ proto_tree_reset(proto_tree *tree)
+ 	proto_tree_children_foreach(tree, proto_tree_free_node, NULL);
+ 
+ 	/* free tree data */
+-	if (tree_data->interesting_hfids) {
++	if (tree_data->interesting_hfids && tree_data->packetide_keep_primed) {
++		GHashTableIter iter;
++		void *ptrs;
++		g_hash_table_iter_init(&iter, tree_data->interesting_hfids);
++		while (g_hash_table_iter_next(&iter, NULL, &ptrs))
++			g_ptr_array_set_size((GPtrArray *)ptrs, 0);
++	} else if (tree_data->interesting_hfids) {
+ 		/* Free all the GPtrArray's in the interesting_hfids hash. */
+ 		g_hash_table_foreach(tree_data->interesting_hfids,
+ 			free_GPtrArray_value, NULL);
+@@ -956,6 +967,7 @@ proto_tree_reset(proto_tree *tree)
  	tree_data->idle_count_ds_tvb = NULL;
  	tree_data->max_start = 0;
  	tree_data->start_idle_count = 0;
@@ -506,7 +652,7 @@ index 0da24e8..17ecbb0 100644
  
  	PROTO_NODE_INIT(tree);
  }
-@@ -978,6 +984,9 @@ proto_tree_free(proto_tree *tree)
+@@ -978,6 +990,9 @@ proto_tree_free(proto_tree *tree)
  		g_hash_table_destroy(tree_data->interesting_hfids);
  	}
  
@@ -516,7 +662,7 @@ index 0da24e8..17ecbb0 100644
  	g_slice_free(tree_data_t, tree_data);
  
  	g_slice_free(proto_tree, tree);
-@@ -1023,6 +1032,10 @@ proto_field_is_referenced(proto_tree *tree, int proto_id)
+@@ -1023,6 +1038,10 @@ proto_field_is_referenced(proto_tree *tree, int proto_id)
  	if (PTREE_DATA(tree)->visible)
  		return true;
  
@@ -527,7 +673,7 @@ index 0da24e8..17ecbb0 100644
  	PROTO_REGISTRAR_GET_NTH(proto_id, hfinfo);
  	if (hfinfo->ref_type != HF_REF_TYPE_NONE)
  		return true;
-@@ -6603,6 +6616,91 @@ proto_tree_add_mac48_detail(const mac_hf_list_t *list_specific,
+@@ -6603,6 +6622,91 @@ proto_tree_add_mac48_detail(const mac_hf_list_t *list_specific,
  	return ret_val;
  }
  
@@ -619,7 +765,7 @@ index 0da24e8..17ecbb0 100644
  static proto_item *
  proto_tree_add_fake_node(proto_tree *tree, const header_field_info *hfinfo)
  {
-@@ -6646,7 +6744,11 @@ proto_tree_add_fake_node(proto_tree *tree, const header_field_info *hfinfo)
+@@ -6646,7 +6750,11 @@ proto_tree_add_fake_node(proto_tree *tree, const header_field_info *hfinfo)
  		/* XXX - is it safe to continue here? */
  	}
  
@@ -632,7 +778,7 @@ index 0da24e8..17ecbb0 100644
  	PROTO_NODE_INIT(pnode);
  	pnode->parent = tnode;
  	PNODE_HFINFO(pnode) = hfinfo;
-@@ -6742,6 +6844,9 @@ proto_tree_add_node(proto_tree *tree, field_info *fi)
+@@ -6742,6 +6850,9 @@ proto_tree_add_node(proto_tree *tree, field_info *fi)
  	tnode->last_child = pnode;
  
  	tree_data_add_maybe_interesting_field(pnode->tree_data, fi);
@@ -642,16 +788,17 @@ index 0da24e8..17ecbb0 100644
  
  	return (proto_item *)pnode;
  }
-@@ -8337,6 +8442,8 @@ proto_tree_create_root(packet_info *pinfo)
+@@ -8337,6 +8448,9 @@ proto_tree_create_root(packet_info *pinfo)
  	pnode->tree_data->idle_count_ds_tvb = NULL;
  	pnode->tree_data->max_start = 0;
  	pnode->tree_data->start_idle_count = 0;
 +	pnode->tree_data->packetide_capturing = false;
++	pnode->tree_data->packetide_keep_primed = false;
 +	pnode->tree_data->packetide_fake_pool = NULL;
  
  	return (proto_tree *)pnode;
  }
-@@ -9059,14 +9166,7 @@ proto_list_layers(const packet_info *pinfo)
+@@ -9059,14 +9173,7 @@ proto_list_layers(const packet_info *pinfo)
  uint8_t
  proto_get_layer_num(const packet_info *pinfo, const int proto_id)
  {
@@ -667,7 +814,7 @@ index 0da24e8..17ecbb0 100644
  }
  
  bool
-@@ -11855,6 +11955,27 @@ proto_registrar_get_count(struct proto_registrar_stats *stats)
+@@ -11855,6 +11962,27 @@ proto_registrar_get_count(struct proto_registrar_stats *stats)
  	return total_count;
  }
  
@@ -695,8 +842,33 @@ index 0da24e8..17ecbb0 100644
  /* Looks for a protocol or a field in a proto_tree. Returns true if
   * it exists anywhere, or false if it exists nowhere. */
  bool
+@@ -11881,13 +12009,21 @@ proto_get_finfo_ptr_array(const proto_tree *tree, const int id)
+ 	if (!tree)
+ 		return NULL;
+ 
+-	if (PTREE_DATA(tree)->interesting_hfids != NULL)
+-		return (GPtrArray *)g_hash_table_lookup(PTREE_DATA(tree)->interesting_hfids,
++	if (PTREE_DATA(tree)->interesting_hfids != NULL) {
++		GPtrArray *ptrs = (GPtrArray *)g_hash_table_lookup(PTREE_DATA(tree)->interesting_hfids,
+ 					   GINT_TO_POINTER(id));
+-	else
++		/* An empty one is of an earlier packet: see packetide_tree_keep_primed(). */
++		return ptrs != NULL && ptrs->len > 0 ? ptrs : NULL;
++	} else
+ 		return NULL;
+ }
+ 
++void
++packetide_tree_keep_primed(proto_tree *tree, bool keep)
++{
++	PTREE_DATA(tree)->packetide_keep_primed = keep;
++}
++
+ bool
+ proto_tracking_interesting_fields(const proto_tree *tree)
+ {
 diff --git a/epan/proto.h b/epan/proto.h
-index 176fc57..f0b8518 100644
+index 176fc57..ecf9ae8 100644
 --- a/epan/proto.h
 +++ b/epan/proto.h
 @@ -897,6 +897,8 @@ typedef struct
@@ -708,16 +880,17 @@ index 176fc57..f0b8518 100644
  /** One of these exists for the entire protocol tree. Each proto_node
   * in the protocol tree points to the same copy. */
  typedef struct {
-@@ -908,6 +910,8 @@ typedef struct {
+@@ -908,6 +910,9 @@ typedef struct {
      tvbuff_t            *idle_count_ds_tvb;
      unsigned             max_start;
      unsigned             start_idle_count;
 +    bool                 packetide_capturing;
++    bool                 packetide_keep_primed;
 +    struct packetide_fake_pool *packetide_fake_pool;
  } tree_data_t;
  
  /** Each proto_tree, proto_item is one of these. */
-@@ -3056,6 +3060,11 @@ struct proto_registrar_stats {
+@@ -3056,6 +3061,11 @@ struct proto_registrar_stats {
   @return Count of all registered fields. */
  WS_DLL_PUBLIC size_t proto_registrar_get_count(struct proto_registrar_stats *stats);
  
@@ -729,6 +902,19 @@ index 176fc57..f0b8518 100644
  /** Routines to use to iterate over the protocols and their fields;
   * they return the item number of the protocol in question or the
   * appropriate hfinfo pointer, and keep state in "*cookie". */
+@@ -3274,6 +3284,12 @@ extern bool proto_check_for_protocol_or_field(const proto_tree* tree, const int
+    handles that. */
+ WS_DLL_PUBLIC GPtrArray* proto_get_finfo_ptr_array(const proto_tree *tree, const int hfindex);
+ 
++/** Keep the fields primed when the tree is reset, for whoever dissects many packets for the
++ * same ones: that is much of the work for a small packet.
++ @param tree the tree
++ @param keep whether to */
++WS_DLL_PUBLIC void packetide_tree_keep_primed(proto_tree *tree, bool keep);
++
+ /** Return whether we're tracking any interesting fields.
+     Only works with primed trees, and is fast.
+  @param tree tree of interest
 diff --git a/wiretap/file_wrappers.c b/wiretap/file_wrappers.c
 index 18b0f77..f83a928 100644
 --- a/wiretap/file_wrappers.c

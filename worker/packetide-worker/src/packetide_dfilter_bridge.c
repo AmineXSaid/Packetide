@@ -347,6 +347,25 @@ build_upper_node(stnode_t *node, const packetide_hook_tables_t *tables, size_t n
 	}
 }
 
+/* Where the words are that aren't 0, for packetide_upper_admits(). */
+static void
+find_words(packetide_upper_node_t *node, size_t num_words)
+{
+	if (node == NULL) {
+		return;
+	}
+	find_words(node->left, num_words);
+	find_words(node->right, num_words);
+	if (node->kind != PACKETIDE_UPPER_PROTO_SET) {
+		return;
+	}
+	size_t first = 0, end = num_words;
+	while (first < end && node->bitset[first] == 0) first++;
+	while (end > first && node->bitset[end - 1] == 0) end--;
+	node->first = first;
+	node->end = end;
+}
+
 packetide_upper_spec_t *
 packetide_build_upper_from_ast(struct stnode *st_root)
 {
@@ -365,6 +384,7 @@ packetide_build_upper_from_ast(struct stnode *st_root)
 	spec->num_protos = packetide_hook_tables_num_protos(tables);
 	spec->root = build_upper_node((stnode_t *)st_root, tables, num_words, 0);
 	spec->has_bytes = has_bytes(spec->root);
+	find_words(spec->root, num_words);
 
 	packetide_hook_tables_release(tables);
 	return spec;
@@ -657,4 +677,33 @@ bool
 packetide_dfilter_tests_field(const struct epan_dfilter *df, int hfid)
 {
 	return dfilter_interested_in_field(df, hfid);
+}
+
+static bool
+admits(const packetide_upper_node_t *node, const uint64_t *protos, size_t words)
+{
+	if (node == NULL) {
+		return true;
+	}
+	switch (node->kind) {
+		case PACKETIDE_UPPER_PROTO_SET:
+			for (size_t w = node->first; w < node->end; w++) {
+				if (w >= words || (node->bitset[w] & protos[w]) != 0) {
+					return true;
+				}
+			}
+			return false;
+		case PACKETIDE_UPPER_AND:
+			return admits(node->left, protos, words) && admits(node->right, protos, words);
+		case PACKETIDE_UPPER_OR:
+			return admits(node->left, protos, words) || admits(node->right, protos, words);
+		default:
+			return true;
+	}
+}
+
+bool
+packetide_upper_admits(const packetide_upper_spec_t *spec, const uint64_t *protos, size_t words)
+{
+	return spec == NULL || admits(spec->root, protos, words);
 }

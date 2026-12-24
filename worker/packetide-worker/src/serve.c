@@ -405,6 +405,15 @@ static void want_afresh(uint32_t who)
 	}
 }
 
+/* The columns, for a dissection that finds a packet's color but doesn't use them itself: a
+ * coloring rule can test one (_ws.col.info). NULL if none does, which is quicker. */
+static column_info *columns_for_rules(void)
+{
+	static int needed = -1;
+	if (needed < 0) needed = color_filters_used() && packetide_color_filters_need_columns();
+	return needed ? &cf.cinfo : NULL;
+}
+
 static void recolor(epan_dissect_t *edt, frame_data *fd)
 {
 	if (!color_filters_used()) return;
@@ -769,7 +778,7 @@ static char *sel_load(uint32_t frame, uint64_t file_off)
 		breadcrumb(2, frame);
 		sel.edt = epan_dissect_new(cf.epan, true, true);
 		recolor(sel.edt, &g_peek_fd);
-		epan_dissect_run(sel.edt, cf.cd_t, &sel.rec, &g_peek_fd, NULL);
+		epan_dissect_run(sel.edt, cf.cd_t, &sel.rec, &g_peek_fd, columns_for_rules());
 		breadcrumb(0, 0);
 		if (sel.edt->tree) flatten((proto_node *)sel.edt->tree, 0);
 		return NULL;
@@ -791,7 +800,7 @@ static char *sel_load(uint32_t frame, uint64_t file_off)
 	sel.edt = epan_dissect_new(cf.epan, true, true);
 	recolor(sel.edt, fd);
 	const fd_view_t keep = fd_view_enter(fd);
-	epan_dissect_run(sel.edt, cf.cd_t, &sel.rec, fd, NULL);
+	epan_dissect_run(sel.edt, cf.cd_t, &sel.rec, fd, columns_for_rules());
 	fd_view_leave(fd, keep);
 	breadcrumb(0, 0);
 	if (sel.edt->tree) flatten((proto_node *)sel.edt->tree, 0);
@@ -1379,6 +1388,11 @@ static bool index_step(void)
 		bm_grow(cf.count - 1);
 	}
 	want_afresh(WANTS_INDEX);
+	/* Every packet wants the same fields. Asked for again in each step, as what is done between
+	 * two of them can take the marks away (freeing the tree of the packet shown does). */
+	if (color_filters_used()) color_filters_prime_edt(g_ix_edt);
+	if (hf_expert_severity >= 0) epan_dissect_prime_with_hfid(g_ix_edt, hf_expert_severity);
+	packetide_tree_keep_primed(g_ix_edt->tree, true);
 	frame_data *keep_prev_cap = cf.provider.prev_cap;
 	const int64_t until = g_get_monotonic_time() + STEP_US;
 	packetide_capture_every_field(true);
@@ -1397,9 +1411,8 @@ static bool index_step(void)
 			}
 			breadcrumb(6, fn);
 			cf.provider.prev_cap = fn > 1 ? frame_data_sequence_find(cf.provider.frames, fn - 1) : NULL;
-			recolor(g_ix_edt, fd);
-			if (hf_expert_severity >= 0) epan_dissect_prime_with_hfid(g_ix_edt, hf_expert_severity);
-			packetide_dissect_run_captured(g_ix_edt, cf.cd_t, &g_ix_rec, fd, NULL, g_frame_bitset, g_proto_words);
+			if (color_filters_used()) fd->need_colorize = 1;
+			packetide_dissect_run_captured(g_ix_edt, cf.cd_t, &g_ix_rec, fd, columns_for_rules(), g_frame_bitset, g_proto_words);
 			mark(fd->color_filter, severity_of(g_ix_edt));
 			drop_rule_list(&g_ix_edt->pi);
 			epan_dissect_reset(g_ix_edt);
@@ -1932,8 +1945,8 @@ static void serve_apply(const request_t *r)
 					    wtap_get_compression_type(cf.provider.wth) == WS_FILE_UNCOMPRESSED;
 			}
 		}
-		j->need_cols = dfilter_requires_columns(df);
 		j->need_color = wants_color(df);
+		j->need_cols = dfilter_requires_columns(df) || (j->need_color && columns_for_rules());
 		wtap_rec_init(&j->rec, DEFAULT_INIT_BUFFER_SIZE_2048);
 		j->edt = epan_dissect_new(cf.epan, true, false);
 	}
@@ -2585,14 +2598,22 @@ packetide_serve_main(int argc, char *argv[])
 	}
 	prefs_apply_all();
 
+	/* Before the coloring rules are compiled, so that each knows which protocols it needs. */
+	packetide_hook_init();
+	const int n_fields = proto_registrar_n();
 	char *cerr = NULL;
 	if (!color_filters_init(&cerr, NULL, application_configuration_environment_prefix())) {
 		notice(g_strdup_printf("The coloring rules can't be read: %s", cerr ? cerr : "unavailable"));
 		g_free(cerr);
 	}
 	if (!color_filters_used()) fprintf(stderr, "packetide-worker: no coloring rules loaded\n");
+	if (proto_registrar_n() != n_fields) {
+		/* A rule made a protocol register its fields. The rules before it don't know them. */
+		packetide_hook_init();
+		cerr = NULL;
+		if (!color_filters_reload(&cerr, NULL, application_configuration_environment_prefix())) g_free(cerr);
+	}
 
-	packetide_hook_init();
 	g_num_protos = packetide_num_protos();
 	g_proto_words = packetide_bitset_words();
 	g_frame_bitset = g_new0(uint64_t, g_proto_words ? g_proto_words : 1);

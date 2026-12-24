@@ -79,6 +79,8 @@ WS_DLL_PUBLIC bool packetide_field_gates_work(int hfid);
  * Pass 1 fake leaf proto_node reuse status and counter hooks.
  */
 WS_DLL_PUBLIC bool packetide_is_capturing(void);
+/** The protocols found so far in the packet that `edt` is capturing, or NULL if it isn't. */
+WS_DLL_PUBLIC const uint64_t *packetide_captured_so_far(const struct epan_dissect *edt, size_t *words);
 WS_DLL_PUBLIC void packetide_record_fake_node_reused(void);
 WS_DLL_PUBLIC uint64_t packetide_fake_nodes_reused(void);
 

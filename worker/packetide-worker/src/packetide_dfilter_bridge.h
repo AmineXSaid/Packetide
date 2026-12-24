@@ -23,6 +23,7 @@ typedef enum {
 typedef struct packetide_upper_node {
 	packetide_upper_kind_t kind;
 	uint64_t *bitset; /* non-NULL only when kind == PACKETIDE_UPPER_PROTO_SET */
+	size_t first, end; /* its words that aren't 0 are in first..end */
 	struct packetide_upper_node *left;
 	struct packetide_upper_node *right;
 	uint8_t *needle; /* PACKETIDE_UPPER_BYTES only */
@@ -75,6 +76,12 @@ WS_DLL_PUBLIC void packetide_upper_eval_bitmaps(const packetide_upper_spec_t *sp
 WS_DLL_PUBLIC bool packetide_upper_test(const packetide_upper_spec_t *spec,
 					uint64_t *const *proto_frame_bitmaps,
 					size_t frame_idx, const uint8_t *data, size_t len);
+
+/**
+ * The same for the one packet whose protocols are the bits of `protos`, whatever its bytes.
+ */
+WS_DLL_PUBLIC bool packetide_upper_admits(const packetide_upper_spec_t *spec,
+					  const uint64_t *protos, size_t words);
 
 /**
  * Search for `needle` in `hay` (memmem, with SSE2 where there is any).
