@@ -2,7 +2,7 @@
 
 Goal: clearly faster than Wireshark on first load, and everything ready sooner, on all PCs, with the same results. The captures that matter are car network traffic: DoIP, SOME/IP, TLS, IPsec, MACsec and more, not compressed.
 
-Step 0's benchmark and steps 1 and 3 are done; the rest isn't started.
+Step 0's benchmark and steps 1, 2 and 3 are done; the rest isn't started.
 
 ## The benchmark: car network traffic (measured, Linux)
 
@@ -52,14 +52,19 @@ Gains below marked "guess" are not measured.
 - **The profile** is `worker/packetide-worker/profile/worker.profdata.xz` (250 KB), made on Linux by `profile.sh` from car traffic and Wireshark's own captures, and used for Windows too. Protocols that aren't in those captures are built as before. Make it again after a new Wireshark version.
 - **Cost:** the Windows worker's build takes about twice as long.
 
-## 2. Cheaper protocol guessing
+## 2. Cheaper protocol guessing (done)
 
-- **What:** when Wireshark tries a protocol that says "not mine", it still adds and removes it from the packet's layer list. Do that bookkeeping only if the protocol looks at it or accepts.
-- **Gain:** up to about 15% on the present benchmark, a few percent on real traffic.
-- **Risk:** medium: protocols can read that list while being tried. A small, wrong shortcut changes results quietly.
-- **Costs:** a larger patch to carry to every Wireshark version.
-- **Effort:** 1-2 days.
-- **Benchmark says:** worth doing. Guessing is 39% of the first load without SOME/IP set up, about half of it this bookkeeping; 13% with it set up.
+- **What:** without a known port, Wireshark tries about 45 protocols on a packet. Each was added to the packet's list of layers and removed again. Now the next one takes the place of the one before. Every protocol still finds the same list, so nothing it could look at has changed.
+- **Gain** (Linux, best of 6 rounds in turns with the build before):
+
+  | | Packets analyzed | Index and colors too |
+  |---|---|---|
+  | Car traffic, SOME/IP not set up | -9% | -7% |
+  | Car traffic, SOME/IP set up | -3% | -1% |
+  | TCP nobody claims | -13% | -6% |
+
+- **Against tshark**, `cargo xtask bench` on that day: 2.0 s to 3.8 s without SOME/IP set up, 1.9 s to 3.0 s with it. The machine was faster than for the table above: only times taken in turns compare.
+- **What's left:** guessing is still 34% of the first load without SOME/IP set up, but it is the protocols' own checks and many small steps. Leaving protocols out would change results.
 
 ## 3. Keep Windows from slowing the engine (done, not measured)
 
@@ -110,7 +115,7 @@ Gains below marked "guess" are not measured.
 
 1. ~~**0**, the benchmark.~~ The 12-million-packet capture is ready in 7.6 minutes instead of 16.6, and filter fuzzing found nothing.
 2. ~~**1 and 3** together~~, to be tried on Windows.
-3. **2**, for traffic without SOME/IP set up most of all.
+3. ~~**2**~~.
 4. **4**, the largest block of time, after its profile.
 5. **5**, on a PC with 8 GB and one with 16.
 6. **6** isn't planned: it multiplies memory, which PCs with little of it can't give.

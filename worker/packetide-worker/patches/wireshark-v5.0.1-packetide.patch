@@ -190,7 +190,7 @@ index e5a4000..7d95b8b 100644
  	 * highest_severity - the highest severity in the entire capture,
  	 *	used to set the color/tooltip in the main status bar
 diff --git a/epan/packet.c b/epan/packet.c
-index 8ac76e8..88b8988 100644
+index 8ac76e8..356310c 100644
 --- a/epan/packet.c
 +++ b/epan/packet.c
 @@ -44,6 +44,7 @@
@@ -201,10 +201,12 @@ index 8ac76e8..88b8988 100644
  
  static int proto_malformed;
  static dissector_handle_t frame_handle;
-@@ -900,37 +901,52 @@ struct dissector_handle {
+@@ -900,37 +901,69 @@ struct dissector_handle {
  	protocol_t	*protocol;
  };
  
+-static void
+-add_layer(packet_info *pinfo, int proto_id)
 +/*
 + * How many layers of each protocol the packet has. Only those it has now: heuristic dissectors
 + * are tried one after another, each added as a layer and removed again, so a map of all
@@ -217,38 +219,26 @@ index 8ac76e8..88b8988 100644
 +
 +int
 +packetide_layer_num(const packet_info *pinfo, int proto_id)
-+{
+ {
+-	int *proto_layer_num_ptr;
 +	const struct packetide_layer_nums *l = pinfo->proto_layers;
 +	for (unsigned i = l ? l->len : 0; i-- > 0;)
 +		if (l->of[i].proto_id == proto_id) return l->of[i].num;
 +	return 0;
 +}
-+
- static void
- add_layer(packet_info *pinfo, int proto_id)
- {
--	int *proto_layer_num_ptr;
+ 
+-	pinfo->curr_layer_num++;
+-	wmem_list_append(pinfo->layers, GINT_TO_POINTER(proto_id));
++/* One more layer of this protocol. */
++static inline void
++count_layer(packet_info *pinfo, int proto_id)
++{
 +	struct packetide_layer_nums *l = pinfo->proto_layers;
 +	unsigned i = 0;
  
- 	pinfo->curr_layer_num++;
- 	wmem_list_append(pinfo->layers, GINT_TO_POINTER(proto_id));
- 
- 	/* Increment layer number for this proto id. */
+-	/* Increment layer number for this proto id. */
 -	if (pinfo->proto_layers == NULL) {
 -		pinfo->proto_layers = wmem_map_new(pinfo->pool, g_direct_hash, g_direct_equal);
--	}
--
--	proto_layer_num_ptr = wmem_map_lookup(pinfo->proto_layers, GINT_TO_POINTER(proto_id));
--	if (proto_layer_num_ptr == NULL) {
--		/* Insert new layer */
--		proto_layer_num_ptr = wmem_new(pinfo->pool, int);
--		*proto_layer_num_ptr = 1;
--		wmem_map_insert(pinfo->proto_layers, GINT_TO_POINTER(proto_id), proto_layer_num_ptr);
--	}
--	else {
--		/* Increment layer number */
--		(*proto_layer_num_ptr)++;
 +	if (l == NULL) l = pinfo->proto_layers = wmem_new0(pinfo->pool, struct packetide_layer_nums);
 +	while (i < l->len && l->of[i].proto_id != proto_id) i++;
 +	if (i == l->len) {
@@ -260,8 +250,38 @@ index 8ac76e8..88b8988 100644
 +		l->of[i].num = 0;
 +		l->len++;
  	}
--	pinfo->curr_proto_layer_num = *proto_layer_num_ptr;
 +	pinfo->curr_proto_layer_num = ++l->of[i].num;
++}
+ 
+-	proto_layer_num_ptr = wmem_map_lookup(pinfo->proto_layers, GINT_TO_POINTER(proto_id));
+-	if (proto_layer_num_ptr == NULL) {
+-		/* Insert new layer */
+-		proto_layer_num_ptr = wmem_new(pinfo->pool, int);
+-		*proto_layer_num_ptr = 1;
+-		wmem_map_insert(pinfo->proto_layers, GINT_TO_POINTER(proto_id), proto_layer_num_ptr);
+-	}
+-	else {
+-		/* Increment layer number */
+-		(*proto_layer_num_ptr)++;
++/* One less. */
++static inline void
++uncount_layer(packet_info *pinfo, int proto_id)
++{
++	struct packetide_layer_nums *l = pinfo->proto_layers;
++	for (unsigned i = l->len; i-- > 0;) {
++		if (l->of[i].proto_id != proto_id) continue;
++		if (--l->of[i].num == 0) l->of[i] = l->of[--l->len];
++		break;
+ 	}
+-	pinfo->curr_proto_layer_num = *proto_layer_num_ptr;
++}
++
++static void
++add_layer(packet_info *pinfo, int proto_id)
++{
++	pinfo->curr_layer_num++;
++	wmem_list_append(pinfo->layers, GINT_TO_POINTER(proto_id));
++	count_layer(pinfo, proto_id);
  }
  
  static void
@@ -271,22 +291,29 @@ index 8ac76e8..88b8988 100644
  	wmem_list_frame_t *frame;
  	int proto_id;
  
-@@ -944,9 +960,11 @@ remove_last_layer(packet_info *pinfo, bool reduce_count)
+@@ -944,13 +977,17 @@ remove_last_layer(packet_info *pinfo, bool reduce_count)
  
  	if (reduce_count) {
  		/* Reduce count for removed protocol layer. */
 -		proto_layer_num_ptr = wmem_map_lookup(pinfo->proto_layers, GINT_TO_POINTER(proto_id));
 -		if (proto_layer_num_ptr && *proto_layer_num_ptr > 0) {
 -			(*proto_layer_num_ptr)--;
-+		struct packetide_layer_nums *l = pinfo->proto_layers;
-+		for (unsigned i = l->len; i-- > 0;) {
-+			if (l->of[i].proto_id != proto_id) continue;
-+			if (--l->of[i].num == 0) l->of[i] = l->of[--l->len];
-+			break;
- 		}
+-		}
++		uncount_layer(pinfo, proto_id);
  	}
  }
-@@ -1030,6 +1048,10 @@ call_dissector_work(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo
+ 
++/* Removes the layers after the first `keep`. */
++static void
++remove_layers(packet_info *pinfo, unsigned keep, bool reduce_count)
++{
++	while (wmem_list_count(pinfo->layers) > keep) remove_last_layer(pinfo, reduce_count);
++}
++
+ 
+ /* This function will return
+  *   >0  this protocol was successfully dissected and this was this protocol.
+@@ -1030,6 +1067,10 @@ call_dissector_work(dissector_handle_t handle, tvbuff_t *tvb, packet_info *pinfo
  		return 0;
  	}
  
@@ -297,7 +324,63 @@ index 8ac76e8..88b8988 100644
  	saved_proto = pinfo->current_proto;
  	saved_proto_layer_num = pinfo->curr_proto_layer_num;
  	saved_can_desegment = pinfo->can_desegment;
-@@ -3212,6 +3234,8 @@ dissector_try_heuristic(heur_dissector_list_t sub_dissectors, tvbuff_t *tvb,
+@@ -3132,6 +3173,9 @@ dissector_try_heuristic(heur_dissector_list_t sub_dissectors, tvbuff_t *tvb,
+ 	bool               consumed_none;
+ 	unsigned           saved_desegment_len;
+ 	unsigned           saved_tree_count = tree ? tree->tree_data->count : 0;
++	/* The layers of a dissector that took nothing are still in the list: dozens are tried on a
++	 * packet, and the next one can have its place. They are gone before anything looks. */
++	bool               stale = false;
+ 
+ 	/* can_desegment is set to 2 by anyone which offers this api/service.
+ 	   then every time a subdissector is called it is decremented by one.
+@@ -3181,8 +3225,18 @@ dissector_try_heuristic(heur_dissector_list_t sub_dissectors, tvbuff_t *tvb,
+ 			 * Add the protocol name to the layers; we'll remove it
+ 			 * if the dissector fails.
+ 			 */
+-			add_layer(pinfo, proto_id);
++			void *layer = GINT_TO_POINTER(proto_id);
++			if (stale && packetide_list_replace_last(pinfo->layers, saved_layers_len + 1, &layer)) {
++				uncount_layer(pinfo, GPOINTER_TO_INT(layer));
++				count_layer(pinfo, proto_id);
++			} else {
++				if (stale) remove_layers(pinfo, saved_layers_len, true);
++				add_layer(pinfo, proto_id);
++			}
++		} else if (stale) {
++			remove_layers(pinfo, saved_layers_len, true);
+ 		}
++		stale = false;
+ 
+ 		pinfo->heur_list_name = hdtbl_entry->list_name;
+ 
+@@ -3195,16 +3249,16 @@ dissector_try_heuristic(heur_dissector_list_t sub_dissectors, tvbuff_t *tvb,
+ 			 * We added a protocol layer above. The dissector
+ 			 * didn't consume any data or it didn't add any
+ 			 * items to the tree so remove it from the list.
++			 *
++			 * Only reduce the layer number if the dissector
++			 * didn't consume data. Since tree can be NULL on
++			 * the first pass, we cannot check it or it will
++			 * break dissectors that rely on a stable value.
+ 			 */
+-			while (wmem_list_count(pinfo->layers) > saved_layers_len) {
+-				/*
+-				 * Only reduce the layer number if the dissector
+-				 * didn't consume data. Since tree can be NULL on
+-				 * the first pass, we cannot check it or it will
+-				 * break dissectors that rely on a stable value.
+-				 */
+-				remove_last_layer(pinfo, consumed_none);
+-			}
++			if (len == 0)
++				stale = true;
++			else
++				remove_layers(pinfo, saved_layers_len, consumed_none);
+ 		}
+ 		if (len) {
+ 			if (ws_log_msg_is_active(WS_LOG_DOMAIN, LOG_LEVEL_DEBUG)) {
+@@ -3212,6 +3266,8 @@ dissector_try_heuristic(heur_dissector_list_t sub_dissectors, tvbuff_t *tvb,
  			}
  
  			*heur_dtbl_entry = hdtbl_entry;
@@ -306,7 +389,15 @@ index 8ac76e8..88b8988 100644
  
  			/* Bubble the matched entry to the top for faster search next time. */
  			if (prev_entry != NULL) {
-@@ -3810,6 +3834,7 @@ void call_heur_dissector_direct(heur_dtbl_entry_t *heur_dtbl_entry, tvbuff_t *tv
+@@ -3223,6 +3279,7 @@ dissector_try_heuristic(heur_dissector_list_t sub_dissectors, tvbuff_t *tvb,
+ 		}
+ 		prev_entry = entry;
+ 	}
++	if (stale) remove_layers(pinfo, saved_layers_len, true);
+ 
+ 	pinfo->current_proto = saved_curr_proto;
+ 	pinfo->curr_proto_layer_num = saved_proto_layer_num;
+@@ -3810,6 +3867,7 @@ void call_heur_dissector_direct(heur_dtbl_entry_t *heur_dtbl_entry, tvbuff_t *tv
  			to determine which Lua-based heuristic dissector to call */
  		pinfo->current_proto = proto_get_protocol_short_name(heur_dtbl_entry->protocol);
  		add_layer(pinfo, proto_get_id(heur_dtbl_entry->protocol));
@@ -314,7 +405,7 @@ index 8ac76e8..88b8988 100644
  	}
  
  	pinfo->heur_list_name = heur_dtbl_entry->list_name;
-@@ -4275,6 +4300,25 @@ have_postdissector(void)
+@@ -4275,6 +4333,25 @@ have_postdissector(void)
  	return false;
  }
  
@@ -705,3 +796,47 @@ index 18b0f77..f83a928 100644
          buf_reset(&file->out);
          file->eof = false;
          file->seek_pending = false;
+diff --git a/wsutil/wmem/wmem_list.c b/wsutil/wmem/wmem_list.c
+index b4936f4..a29cd2e 100644
+--- a/wsutil/wmem/wmem_list.c
++++ b/wsutil/wmem/wmem_list.c
+@@ -62,6 +62,16 @@ wmem_list_frame_data(const wmem_list_frame_t *frame)
+     return frame->data;
+ }
+ 
++bool
++packetide_list_replace_last(const wmem_list_t *list, unsigned count, void **data)
++{
++    if (list->count != count || count == 0) return false;
++    void *old = list->tail->data;
++    list->tail->data = *data;
++    *data = old;
++    return true;
++}
++
+ void
+ wmem_list_remove(wmem_list_t *list, void *data)
+ {
+diff --git a/wsutil/wmem/wmem_list.h b/wsutil/wmem/wmem_list.h
+index 13d8d71..83ce27b 100644
+--- a/wsutil/wmem/wmem_list.h
++++ b/wsutil/wmem/wmem_list.h
+@@ -136,6 +136,18 @@ WS_DLL_PUBLIC
+ void *
+ wmem_list_frame_data(const wmem_list_frame_t *frame);
+ 
++/**
++ * @brief Replace the data of the last frame of a list that has `count` frames.
++ *
++ * The same as removing the frame and appending the data, without a new frame.
++ *
++ * @param[in,out] data The new data, and then the old.
++ * @return false, with nothing changed, if the list has another number of frames.
++ */
++WS_DLL_PUBLIC
++bool
++packetide_list_replace_last(const wmem_list_t *list, unsigned count, void **data);
++
+ /**
+  * @brief Remove the first occurrence of a data element from a wmem list.
+  *
