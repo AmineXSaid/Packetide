@@ -206,7 +206,7 @@ U_expr(STTYPE_FUNCTION)        = Universe  (safe vs variadic min()/max()/count()
 
 *As built (M3):* Analyze, Memory use offers *Automatic* (default), *Full analysis* and *Bounded-RAM mode*. In Automatic, the app asks when the capture is likely to need more memory than is free, and starts over in Bounded-RAM mode by itself when memory runs out. If even that doesn't fit, the analysis stops there and says so; the packets analyzed so far stay usable. Bounded-RAM mode turns off `tcp.analyze_sequence_numbers`, `tcp.calculate_timestamps` and `http.desegment_body`.
 
-*Memory per packet*, measured on generated TCP, DNS and HTTP traffic: about 774 bytes in full (915 before the coloring rules' leftovers were freed), 185 bytes bounded, and about 42 more for the index. **The compact `frame_data` above isn't built:** the array is 88 to 96 of those bytes, so it would save about a tenth in full mode and half in bounded mode, at the cost of patching everything in Wireshark that keeps a pointer into it.
+*Memory per packet*, measured with 1.2 to 12 million generated packets, index included: TCP, DNS and HTTP about 730 bytes in full and 130 bounded; car traffic 440 and 258. What fits on a PC with 8 or 16 GB is in `docs/speed-plan.md`, section 5. **The compact `frame_data` above isn't built:** the array is 88 to 96 of those bytes, so it would save an eighth to a fifth in full mode and a third or more in bounded mode, at the cost of patching everything in Wireshark that keeps a pointer into it.
 
 ---
 

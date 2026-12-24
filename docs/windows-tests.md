@@ -153,6 +153,8 @@ Remove-Item Env:PACKETIDE_WORKER
   Remove-Item Env:PACKETIDE_MEMORY_LIMIT
   ```
 
+- [ ] A capture too big for the PC, without pretending: open the 12-million-packet capture on a PC with 8 GB. The app asks within a few seconds. Leave the question unanswered: after a minute or two it goes on in Bounded-RAM mode by itself, and Windows stays usable meanwhile. On a PC with 16 GB it isn't asked, unless other programs need a lot, and `packetide-worker.exe` ends at about 8.5 GB. Then open the same file in Wireshark and note its memory in Task Manager and the time
+
 **Live capture**
 
 - [ ] The interface list shows your adapters

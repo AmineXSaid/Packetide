@@ -2,7 +2,7 @@
 
 Goal: clearly faster than Wireshark on first load, and everything ready sooner, on all PCs, with the same results. The captures that matter are car network traffic: DoIP, SOME/IP, TLS, IPsec, MACsec and more, not compressed.
 
-Step 0's benchmark and steps 1 to 4 are done; the rest isn't started.
+Step 0's benchmark and steps 1 to 5 are done on Linux. What needs a Windows PC is in `docs/windows-tests.md`.
 
 ## The benchmark: car network traffic (measured, Linux)
 
@@ -92,14 +92,30 @@ A profile came first: this pass was three times the work of the first load, and 
 - **Not done:** recording the severity when Wireshark raises it. The profile showed that looking it up afterwards costs almost nothing.
 - **Found on the way:** a coloring rule about a column (`_ws.col.info contains "x"`) colored the row, but not the marks, the details or a filter on `frame.coloring_rule`. Fixed; `own_rules.rs` tests it and other unusual rules.
 
-## 5. Memory on a normal PC
+## 5. Memory on a normal PC (measured on Linux, not on Windows)
 
-- **What:** measure Packetide and Wireshark on 12M packets with 8 and 16 GB.
-- **Expected:** about 9 GB of analysis state in full mode, 2.2 GB in Bounded-RAM mode. Wireshark has no such mode, so this may be our clearest win.
-- **Risk:** none for results. Bounded mode shows less TCP analysis and says so.
-- **Costs:** a real test needs Windows. A memory limit here gives a first idea.
-- **Effort:** half a day here, an hour of your PC.
-- **Then decide:** whether the compact packet table (plan.md section 6) is worth it.
+The PCs are simulated: 3 GB for Windows and other programs, and 1 GB that Packetide always leaves free. That leaves the analysis 4 GB on an 8 GB PC and 12 GB on a 16 GB one.
+
+**12 million packets (6.6 GB, TCP), memory use on Automatic:**
+
+| PC | What happens | Most memory | Packets analyzed | Everything ready |
+|---|---|---|---|---|
+| 16 GB | Full analysis | 8.5 GB | 1.5 min | 4.4 min |
+| 8 GB | Warns after 2 s. If nobody answers, starts over in Bounded-RAM mode after 56 s | 4.1 GB, then 1.6 GB | 2.4 min | 4.9 min |
+
+**What fits** (calculated from the memory per packet):
+
+| | Bytes per packet | 8 GB PC | 16 GB PC |
+|---|---|---|---|
+| Car traffic, full | 440 | 9 million packets | 29 million |
+| Car traffic, bounded | 258 | 16 million | 49 million |
+| TCP, full | 728 | 6 million | 17 million |
+| TCP, bounded | 128 | 32 million | 99 million |
+
+- **Against Wireshark:** full analysis takes the same as `tshark -2`: 1.84 GB each for 4 million packets of car traffic, 1.0 GB each for 1.2 million of TCP. Bounded mode is what Wireshark has no answer to. Wireshark's own window wasn't measured; it needs more than tshark for its packet list.
+- **Bounded mode saves less on car traffic** (41%) than on TCP (82%): it leaves out TCP's records, and most car traffic is UDP.
+- **Decision: the compact packet table (plan.md section 6) isn't worth it now.** It would save about 90 bytes per packet, a fifth of full analysis on car traffic, at the cost of patching everything in Wireshark that points into it.
+- **Still open:** the same on a real PC (`docs/windows-tests.md`).
 
 ## 6. Several cores, the exact way
 
@@ -127,5 +143,5 @@ A profile came first: this pass was three times the work of the first load, and 
 2. ~~**1 and 3** together~~, to be tried on Windows.
 3. ~~**2**~~.
 4. ~~**4**~~. Everything is ready about a fifth sooner. The 12-million-packet capture, with step 2 as well: 5.3 minutes instead of 7.6.
-5. **5**, on a PC with 8 GB and one with 16.
+5. ~~**5**~~, simulated. A real PC with 8 GB and one with 16 are still to do.
 6. **6** isn't planned: it multiplies memory, which PCs with little of it can't give.
