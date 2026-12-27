@@ -49,6 +49,51 @@ fn every_request_and_message_round_trips() {
             offset: 53,
         },
         Request::Protos(slice()),
+        Request::Find {
+            req: 8,
+            from: 1,
+            to: u32::MAX,
+            selected: 4,
+            place: FindIn::Details,
+            how: FindHow {
+                case: true,
+                regex: false,
+                displayed: true,
+            },
+            what: "GET".into(),
+        },
+        Request::FindField {
+            req: 9,
+            frame: 4,
+            file_off: 1 << 40,
+            how: FindHow {
+                regex: true,
+                ..Default::default()
+            },
+            what: "GET|POST".into(),
+        },
+        Request::Follow {
+            req: 10,
+            frame: 4,
+            stream: None,
+            protocol: "tcp".into(),
+        },
+        Request::Follow {
+            req: 11,
+            frame: 0,
+            stream: Some((3, Some(5))),
+            protocol: "http2".into(),
+        },
+        Request::Mark {
+            what: MarkKind::TimeReference,
+            on: true,
+            runs: vec![(7, 7)],
+        },
+        Request::Mark {
+            what: MarkKind::Mark,
+            on: false,
+            runs: vec![(1, u32::MAX), (3, 9)],
+        },
         Request::Quit,
     ];
     let mut wire = Vec::new();
@@ -148,11 +193,37 @@ fn every_request_and_message_round_trips() {
                 columns: ["ip.src == 10.0.0.1".into(), "".into(), "".into(), "".into()],
                 conversations: vec![("IPv4".into(), "ip.addr eq 10.0.0.1".into())],
                 members: vec![4, 1],
+                streams: vec![StreamOf {
+                    protocol: "tcp".into(),
+                    name: "TCP".into(),
+                    filter: "tcp.stream eq 0".into(),
+                }],
             },
         },
         Message::FieldAt {
             req: 10,
             path: vec![1, 5, 9],
+        },
+        Message::Stream {
+            req: 11,
+            stream: Stream {
+                filter: "tcp.stream eq 3 and http2.streamid eq 5".into(),
+                number: 3,
+                streams: 9,
+                sub_stream: Some(5),
+                before: None,
+                after: Some(7),
+                client: "10.0.0.1:5000".into(),
+                server: "[::1]:443".into(),
+            },
+        },
+        Message::StreamData {
+            req: 11,
+            parts: vec![StreamPart {
+                from_server: true,
+                frame: 12,
+                data: b"HTTP/2".to_vec(),
+            }],
         },
         Message::Tree {
             req: 1,

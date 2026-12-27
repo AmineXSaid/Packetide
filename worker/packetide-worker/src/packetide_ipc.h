@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 12u
+#define PACKETIDE_IPC_VERSION 13u
 
 /* app -> worker */
 enum {
@@ -33,6 +33,24 @@ enum {
 	                               the field that byte belongs to */
 	PI_REQ_PROTOS = 0x0D,       /* as PI_MSG_PROTOS: what an earlier session found, in order from
 	                               frame 1, before the first ADVANCE */
+	PI_REQ_FIND = 0x0E,         /* u32 req, u32 from_frame, u32 to_frame, u32 selected_frame, u8 where
+	                               (PI_FIND_IN_*), u8 flags (PI_FIND_*), str what. Answered like
+	                               APPLY_FILTER, but what is displayed stays, and it doesn't stop a
+	                               filter's run; a new FIND or FOLLOW stops this one */
+	PI_REQ_FIND_FIELD = 0x0F,   /* u32 req, u32 frame, u64 file_off, u8 flags (PI_FIND_*), str text:
+	                               the first field of the details that has it, as FIELD_AT */
+	PI_REQ_FOLLOW = 0x10,       /* u32 req, u32 frame, u32 stream (UINT32_MAX: the one the frame is in),
+	                               u32 sub-stream, str protocol: STREAM, STREAM_DATA..., STREAM, then
+	                               FILTER_DONE */
+	PI_REQ_MARK = 0x11,         /* u8 what (0 marks, 1 time references), u8 on, u32 n, n x (u32 first,
+	                               u32 last frame); references are set one at a time (first == last) */
+};
+
+enum { PI_FIND_IN_FILTER = 0, PI_FIND_IN_LIST = 1, PI_FIND_IN_DETAILS = 2 };
+enum {
+	PI_FIND_CASE = 1,      /* upper and lower case differ */
+	PI_FIND_REGEX = 2,
+	PI_FIND_DISPLAYED = 4, /* only packets the applied filter displays */
 };
 
 /* worker -> app */
@@ -61,7 +79,9 @@ enum {
 	                               ft_framenum_type), 4 x str filter (source, destination, protocol,
 	                               info; "": none), u32 n, n x (str name, str filter), u32 n,
 	                               n x u32 frame (a live capture: the conversation's packets so
-	                               far, the last CONVERSATION_FRAMES of them) */
+	                               far, the last CONVERSATION_FRAMES of them), u32 n, n x (str
+	                               protocol, str its short name, str filter): the streams it is part
+	                               of that FOLLOW takes */
 	PI_MSG_FIELD_AT = 0x8F,     /* u32 req, u32 n, n x u32 node id: from the root to the field
 	                               (n = 0: none) */
 	PI_MSG_NOTICE = 0x8E,       /* str text: a warning of libwireshark's for the user (a bad line in
@@ -74,6 +94,10 @@ enum {
 	                               r,g,b, u16 bg r,g,b, u8 severity (PI_SEVERITY >> 20; 0 = none)):
 	                               the coloring rule and severity of runs of packets, for the packets
 	                               of the PROTOS message that follows */
+	PI_MSG_STREAM = 0x92,       /* u32 req, str filter, u32 stream, u32 how many streams, u32 sub-stream
+	                               (UINT32_MAX: none, as in the next two), u32 the one before, u32 the
+	                               one after, str client, str server (empty until it has data) */
+	PI_MSG_STREAM_DATA = 0x93,  /* u32 req, u32 n, n x (u8 from the server, u32 frame, u32 len, bytes) */
 };
 
 /*

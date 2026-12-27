@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 12;
+pub const IPC_VERSION: u32 = 13;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -28,6 +28,10 @@ mod tag {
     pub const ABOUT: u8 = 0x0B;
     pub const FIELD_AT: u8 = 0x0C;
     pub const PROTOS: u8 = 0x0D;
+    pub const FIND: u8 = 0x0E;
+    pub const FIND_FIELD: u8 = 0x0F;
+    pub const FOLLOW: u8 = 0x10;
+    pub const MARK: u8 = 0x11;
 
     pub const HELLO: u8 = 0x81;
     pub const SLICE: u8 = 0x82;
@@ -46,6 +50,8 @@ mod tag {
     pub const FIELD_AT_REPLY: u8 = 0x8F;
     pub const PROTOS_FOUND: u8 = 0x90;
     pub const MARKS: u8 = 0x91;
+    pub const STREAM: u8 = 0x92;
+    pub const STREAM_DATA: u8 = 0x93;
 }
 
 /// Frame numbers are 1-based, as in Wireshark.
@@ -116,7 +122,84 @@ pub enum Request {
     },
     /// What an earlier session's [`Message::Protos`] said, in the same order.
     Protos(ProtoSlice),
+    /// Which packets from `from` to `to` have `what`. Answered like [`Request::ApplyFilter`],
+    /// but what is displayed stays. A new one, or a [`Request::Follow`], stops it.
+    Find {
+        req: u32,
+        from: u32,
+        to: u32,
+        /// The packet `${field}` references read (0 = none).
+        selected: u32,
+        place: FindIn,
+        how: FindHow,
+        what: String,
+    },
+    /// The first field of `frame`'s details that has `what`; answered as [`Request::FieldAt`].
+    FindField {
+        req: u32,
+        frame: u32,
+        file_off: u64,
+        how: FindHow,
+        what: String,
+    },
+    /// The bytes of a stream: [`Message::Stream`], [`Message::StreamData`]..., another `Stream`,
+    /// then [`Message::FilterDone`].
+    Follow {
+        req: u32,
+        /// Follow the stream this packet is in, unless `stream` says which.
+        frame: u32,
+        stream: Option<(u32, Option<u32>)>,
+        protocol: String,
+    },
+    /// Marks packets or takes marks away, by runs of frames (first, last).
+    Mark {
+        what: MarkKind,
+        on: bool,
+        runs: Vec<(u32, u32)>,
+    },
     Quit,
+}
+
+/// Where a search looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FindIn {
+    /// `what` is a display filter.
+    #[default]
+    Filter,
+    /// The packet list's text columns.
+    List,
+    /// The text of the fields in the details.
+    Details,
+}
+
+/// How a search looks for text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct FindHow {
+    pub case: bool,
+    pub regex: bool,
+    /// Only among the packets the applied filter displays.
+    pub displayed: bool,
+}
+
+impl FindHow {
+    fn to_wire(self) -> u8 {
+        self.case as u8 | (self.regex as u8) << 1 | (self.displayed as u8) << 2
+    }
+    fn from_wire(v: u8) -> Self {
+        FindHow {
+            case: v & 1 != 0,
+            regex: v & 2 != 0,
+            displayed: v & 4 != 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkKind {
+    /// A mark of the user's.
+    Mark,
+    /// Times count from this packet. Set one at a time.
+    TimeReference,
 }
 
 /// The protocols a filter could find in a run of packets.
@@ -199,6 +282,41 @@ pub struct About {
     pub conversations: Vec<(String, String)>,
     /// Only while a live capture runs: the conversation's packets so far, or the last 20,000.
     pub members: Vec<u32>,
+    /// The streams it is part of that [`Request::Follow`] takes, the lowest protocol first.
+    pub streams: Vec<StreamOf>,
+}
+
+/// A stream a packet is part of.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct StreamOf {
+    /// The protocol's filter name (`tcp`) and its short name (`TCP`).
+    pub protocol: String,
+    pub name: String,
+    pub filter: String,
+}
+
+/// What is being followed: see [`Request::Follow`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Stream {
+    pub filter: String,
+    pub number: u32,
+    /// How many streams of its kind the capture has (0: unknown).
+    pub streams: u32,
+    /// Its sub-stream (HTTP/2, QUIC), and the ones before and after it.
+    pub sub_stream: Option<u32>,
+    pub before: Option<u32>,
+    pub after: Option<u32>,
+    /// Its ends, "address:port"; empty until it has data.
+    pub client: String,
+    pub server: String,
+}
+
+/// Bytes one packet added to a stream.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct StreamPart {
+    pub from_server: bool,
+    pub frame: u32,
+    pub data: Vec<u8>,
 }
 
 /// How a frame is related to the one that refers to it (`ft_framenum_type`).
@@ -386,6 +504,14 @@ pub enum Message {
         req: u32,
         path: Vec<u32>,
     },
+    Stream {
+        req: u32,
+        stream: Stream,
+    },
+    StreamData {
+        req: u32,
+        parts: Vec<StreamPart>,
+    },
     /// A warning of libwireshark's for the user: a bad line in the profile, a damaged part of
     /// the file. The session goes on.
     Notice(String),
@@ -395,6 +521,9 @@ pub enum Message {
         message: String,
     },
 }
+
+/// On the wire: no number.
+const NONE: u32 = u32::MAX;
 
 // ---------- encoding ----------
 
@@ -547,6 +676,53 @@ impl Request {
                 w
             }
             Request::Protos(p) => p.encode(tag::PROTOS),
+            Request::Find {
+                req,
+                from,
+                to,
+                selected,
+                place,
+                how,
+                what,
+            } => {
+                let mut w = W::new(tag::FIND);
+                w.u32(*req).u32(*from).u32(*to).u32(*selected);
+                w.u8(*place as u8).u8(how.to_wire()).str(what);
+                w
+            }
+            Request::FindField {
+                req,
+                frame,
+                file_off,
+                how,
+                what,
+            } => {
+                let mut w = W::new(tag::FIND_FIELD);
+                w.u32(*req).u32(*frame).u64(*file_off);
+                w.u8(how.to_wire()).str(what);
+                w
+            }
+            Request::Follow {
+                req,
+                frame,
+                stream,
+                protocol,
+            } => {
+                let mut w = W::new(tag::FOLLOW);
+                let (stream, sub) = stream.unwrap_or((NONE, None));
+                w.u32(*req).u32(*frame).u32(stream);
+                w.u32(sub.unwrap_or(NONE)).str(protocol);
+                w
+            }
+            Request::Mark { what, on, runs } => {
+                let mut w = W::new(tag::MARK);
+                w.u8((*what == MarkKind::TimeReference) as u8).u8(*on as u8);
+                w.u32(runs.len() as u32);
+                for (first, last) in runs {
+                    w.u32(*first).u32(*last);
+                }
+                w
+            }
             Request::Quit => W::new(tag::QUIT),
         };
         w.finish()
@@ -583,6 +759,48 @@ impl Request {
             },
             tag::FIELDS => Request::Fields { req: c.u32()? },
             tag::PROTOS => Request::Protos(ProtoSlice::decode(&mut c)?),
+            tag::FIND => Request::Find {
+                req: c.u32()?,
+                from: c.u32()?,
+                to: c.u32()?,
+                selected: c.u32()?,
+                place: match c.u8()? {
+                    0 => FindIn::Filter,
+                    1 => FindIn::List,
+                    2 => FindIn::Details,
+                    k => return Err(bad(format!("unknown place to search {k}"))),
+                },
+                how: FindHow::from_wire(c.u8()?),
+                what: c.str()?,
+            },
+            tag::FIND_FIELD => Request::FindField {
+                req: c.u32()?,
+                frame: c.u32()?,
+                file_off: c.u64()?,
+                how: FindHow::from_wire(c.u8()?),
+                what: c.str()?,
+            },
+            tag::FOLLOW => Request::Follow {
+                req: c.u32()?,
+                frame: c.u32()?,
+                stream: {
+                    let (stream, sub) = (c.opt()?, c.opt()?);
+                    stream.map(|s| (s, sub))
+                },
+                protocol: c.str()?,
+            },
+            tag::MARK => {
+                let what = match c.u8()? {
+                    0 => MarkKind::Mark,
+                    _ => MarkKind::TimeReference,
+                };
+                let on = c.u8()? != 0;
+                let n = c.count(8)?;
+                let runs = (0..n)
+                    .map(|_| Ok((c.u32()?, c.u32()?)))
+                    .collect::<io::Result<_>>()?;
+                Request::Mark { what, on, runs }
+            }
             tag::APPLY_FILTER => Request::ApplyFilter {
                 req: c.u32()?,
                 from: c.u32()?,
@@ -794,6 +1012,10 @@ impl Message {
                 for f in &about.members {
                     w.u32(*f);
                 }
+                w.u32(about.streams.len() as u32);
+                for s in &about.streams {
+                    w.str(&s.protocol).str(&s.name).str(&s.filter);
+                }
                 w
             }
             Message::FieldAt { req, path } => {
@@ -801,6 +1023,23 @@ impl Message {
                 w.u32(*req).u32(path.len() as u32);
                 for id in path {
                     w.u32(*id);
+                }
+                w
+            }
+            Message::Stream { req, stream: s } => {
+                let mut w = W::new(tag::STREAM);
+                w.u32(*req).str(&s.filter).u32(s.number).u32(s.streams);
+                for v in [s.sub_stream, s.before, s.after] {
+                    w.u32(v.unwrap_or(NONE));
+                }
+                w.str(&s.client).str(&s.server);
+                w
+            }
+            Message::StreamData { req, parts } => {
+                let mut w = W::new(tag::STREAM_DATA);
+                w.u32(*req).u32(parts.len() as u32);
+                for p in parts {
+                    w.u8(p.from_server as u8).u32(p.frame).bytes(&p.data);
                 }
                 w
             }
@@ -1047,6 +1286,15 @@ impl Message {
                 }
                 let n = c.count(4)?;
                 let members = (0..n).map(|_| c.u32()).collect::<io::Result<_>>()?;
+                let n = c.count(12)?;
+                let mut streams = Vec::with_capacity(n);
+                for _ in 0..n {
+                    streams.push(StreamOf {
+                        protocol: c.str()?,
+                        name: c.str()?,
+                        filter: c.str()?,
+                    });
+                }
                 let about = About {
                     conversation,
                     first,
@@ -1055,6 +1303,7 @@ impl Message {
                     columns,
                     conversations,
                     members,
+                    streams,
                 };
                 Message::About { req, frame, about }
             }
@@ -1063,6 +1312,32 @@ impl Message {
                 let n = c.count(4)?;
                 let path = (0..n).map(|_| c.u32()).collect::<io::Result<_>>()?;
                 Message::FieldAt { req, path }
+            }
+            tag::STREAM => Message::Stream {
+                req: c.u32()?,
+                stream: Stream {
+                    filter: c.str()?,
+                    number: c.u32()?,
+                    streams: c.u32()?,
+                    sub_stream: c.opt()?,
+                    before: c.opt()?,
+                    after: c.opt()?,
+                    client: c.str()?,
+                    server: c.str()?,
+                },
+            },
+            tag::STREAM_DATA => {
+                let req = c.u32()?;
+                let n = c.count(9)?;
+                let mut parts = Vec::with_capacity(n);
+                for _ in 0..n {
+                    parts.push(StreamPart {
+                        from_server: c.u8()? != 0,
+                        frame: c.u32()?,
+                        data: c.bytes()?.to_vec(),
+                    });
+                }
+                Message::StreamData { req, parts }
             }
             tag::NOTICE => Message::Notice(c.str()?),
             tag::ERROR => Message::Error {
@@ -1122,6 +1397,9 @@ impl<'a> R<'a> {
     }
     fn u32(&mut self) -> io::Result<u32> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn opt(&mut self) -> io::Result<Option<u32>> {
+        Ok(Some(self.u32()?).filter(|v| *v != NONE))
     }
     fn u64(&mut self) -> io::Result<u64> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))

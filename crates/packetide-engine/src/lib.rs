@@ -24,7 +24,8 @@ mod process;
 
 pub use packetide_core::cols::{BLOCK_ROWS, ColBlock, ColRow, RowRef};
 pub use packetide_ipc::{
-    About, Color, ConfigInput, ConfigKind, DataSource, Field, FieldKind, FinalRow, Node, Relation,
+    About, Color, ConfigInput, ConfigKind, DataSource, Field, FieldKind, FinalRow, FindHow, FindIn,
+    MarkKind, Node, Relation, Stream, StreamOf, StreamPart,
 };
 pub use process::find_worker;
 
@@ -206,11 +207,87 @@ pub enum FilterEvent {
     },
 }
 
+/// What to mark or unmark: runs of frames, 1-based.
+type MarkOrder = (MarkKind, bool, Vec<(u32, u32)>);
 type FilterSink = Box<dyn FnMut(FilterEvent) + Send>;
+
+/// A search: see [`Engine::find`]. Frames are 0-based, `to` is the last one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Search {
+    pub what: String,
+    pub place: FindIn,
+    pub how: FindHow,
+    pub from: u64,
+    pub to: Option<u64>,
+    /// The packet `${field}` references read.
+    pub selected: Option<u64>,
+}
+
+/// Which stream [`Engine::follow`] is to follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    /// The one this packet (0-based) is in.
+    Of(u64),
+    /// By number, with the sub-stream for the protocols that have those.
+    Number(u32, Option<u32>),
+}
+
+#[derive(Clone, Debug)]
+pub enum FollowEvent {
+    /// What is followed: at the start, and at the end with what has become known.
+    Stream(Stream),
+    /// Its next bytes. Packet numbers start at 1.
+    Data(Vec<StreamPart>),
+    /// Frames up to `scanned_to` (exclusive) were looked at.
+    Progress { scanned_to: u64 },
+    /// `one_pass`: collected as packets arrived (a live capture).
+    Done {
+        cancelled: bool,
+        one_pass: bool,
+        error: Option<String>,
+    },
+}
+
+type FollowSink = Box<dyn FnMut(FollowEvent) + Send>;
+
+/// The end of a run that never got to do anything.
+fn never_ran(why: &str) -> FilterEvent {
+    FilterEvent::Done {
+        scanned_to: 0,
+        matched: 0,
+        cancelled: false,
+        one_pass: false,
+        error: Some(why.to_string()),
+    }
+}
+
+fn never_followed(why: &str) -> FollowEvent {
+    FollowEvent::Done {
+        cancelled: false,
+        one_pass: false,
+        error: Some(why.to_string()),
+    }
+}
 
 enum Pending {
     Reply(mpsc::Sender<Message>),
     Filter(FilterSink),
+    Follow(FollowSink),
+}
+
+impl Pending {
+    fn fail(self, req: u32, why: &str) {
+        match self {
+            Pending::Reply(tx) => {
+                let _ = tx.send(Message::Error {
+                    req,
+                    message: why.to_string(),
+                });
+            }
+            Pending::Filter(mut sink) => sink(never_ran(why)),
+            Pending::Follow(mut sink) => sink(never_followed(why)),
+        }
+    }
 }
 
 struct Peek {
@@ -299,6 +376,8 @@ struct Shared {
     /// Why the worker was just stopped by us; its reader thread takes it from there.
     stopped_for: Mutex<Option<StoppedFor>>,
     forecast: Mutex<Option<Forecast>>,
+    /// The packets the user marked, as told: a restarted worker is told again.
+    user_marks: Mutex<Vec<MarkOrder>>,
     /// The analysis went over to [`BOUNDED_PREFS`] by itself.
     ran_out: AtomicBool,
 }
@@ -456,6 +535,7 @@ impl Engine {
             memory: Mutex::new(cfg.memory),
             bounded: AtomicBool::new(bounded),
             stopped_for: Mutex::new(None),
+            user_marks: Mutex::new(Vec::new()),
             forecast: Mutex::new(None),
             ran_out: AtomicBool::new(false),
             cfg,
@@ -996,30 +1076,96 @@ impl Engine {
         selected: Option<u64>,
         sink: impl FnMut(FilterEvent) + Send + 'static,
     ) -> u32 {
-        let req = self.s.next_req.fetch_add(1, Ordering::Relaxed);
+        self.s.run(Pending::Filter(Box::new(sink)), |req| {
+            Request::ApplyFilter {
+                req,
+                from: from as u32 + 1,
+                selected: selected.map_or(0, |f| f as u32 + 1),
+                expr: expr.to_string(),
+            }
+        })
+    }
+
+    /// Looks for packets without touching the applied filter: events as for
+    /// [`Engine::apply_filter`], stopped by [`Engine::cancel_filter`] or by the next search or
+    /// followed stream.
+    pub fn find(&self, s: &Search, sink: impl FnMut(FilterEvent) + Send + 'static) -> u32 {
         self.s
-            .pending
-            .lock()
-            .unwrap()
-            .insert(req, Pending::Filter(Box::new(sink)));
-        let r = Request::ApplyFilter {
-            req,
-            from: from as u32 + 1,
-            selected: selected.map_or(0, |f| f as u32 + 1),
-            expr: expr.to_string(),
+            .run(Pending::Filter(Box::new(sink)), |req| Request::Find {
+                req,
+                from: s.from as u32 + 1,
+                to: s.to.map_or(u32::MAX, |f| f as u32 + 1),
+                selected: s.selected.map_or(0, |f| f as u32 + 1),
+                place: s.place,
+                how: s.how,
+                what: s.what.clone(),
+            })
+    }
+
+    /// The first field of `frame`'s open tree whose text has `what`: node ids from the root
+    /// down, empty for none.
+    pub fn find_field(
+        &self,
+        frame: u64,
+        at: Option<u64>,
+        what: &str,
+        how: FindHow,
+        timeout: Duration,
+    ) -> io::Result<Vec<u32>> {
+        let peek = match *self.s.tree_src.lock().unwrap() {
+            Some((f, peek)) if f == frame => peek,
+            _ => return Err(io::Error::other("the packet's tree isn't open")),
         };
-        if !self.s.send_main(&r)
-            && let Some(Pending::Filter(mut sink)) = self.s.pending.lock().unwrap().remove(&req)
-        {
-            sink(FilterEvent::Done {
-                scanned_to: 0,
-                matched: 0,
-                cancelled: false,
-                one_pass: false,
-                error: Some("the dissection engine isn't running".into()),
-            });
+        let file_off = self.peek_offset(peek, at)?;
+        let m = self.s.call(peek, timeout, |req| Request::FindField {
+            req,
+            frame: frame as u32 + 1,
+            file_off,
+            how,
+            what: what.to_string(),
+        })?;
+        match m {
+            Message::FieldAt { path, .. } => Ok(path),
+            other => Err(self.request_error(other, peek)),
         }
-        req
+    }
+
+    /// Collects the bytes of a stream of `protocol` (a filter name, see [`About::streams`]).
+    /// Stopped like a search, and stops one.
+    pub fn follow(
+        &self,
+        protocol: &str,
+        which: Which,
+        sink: impl FnMut(FollowEvent) + Send + 'static,
+    ) -> u32 {
+        self.s
+            .run(Pending::Follow(Box::new(sink)), |req| Request::Follow {
+                req,
+                frame: match which {
+                    Which::Of(f) => f as u32 + 1,
+                    Which::Number(..) => 0,
+                },
+                stream: match which {
+                    Which::Of(_) => None,
+                    Which::Number(n, sub) => Some((n, sub)),
+                },
+                protocol: protocol.to_string(),
+            })
+    }
+
+    /// Marks packets (0-based, first and last of each run) or makes them time references, or
+    /// takes that back. Filters applied and trees opened afterwards know.
+    pub fn mark(&self, what: MarkKind, on: bool, runs: &[(u64, u64)]) {
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|(a, b)| (*a as u32 + 1, *b as u32 + 1))
+            .collect();
+        self.s.mark(what, on, runs);
+    }
+
+    /// Takes every mark (or time reference) back.
+    pub fn unmark_all(&self, what: MarkKind) {
+        self.s.mark(what, false, vec![(1, u32::MAX)]);
     }
 
     pub fn cancel_filter(&self, req: u32) {
@@ -1170,6 +1316,16 @@ impl Shared {
         let args = self.worker_args(false, emit_from);
         let (mut proc, out) =
             process::spawn(&self.cfg.worker, &args, &self.own_file("worker.log"))?;
+        // Held until the worker is in place: a mark made meanwhile is sent to it.
+        let marks = self.user_marks.lock().unwrap();
+        for (what, on, runs) in marks.iter() {
+            Request::Mark {
+                what: *what,
+                on: *on,
+                runs: runs.clone(),
+            }
+            .write_to(&mut proc.stdin)?;
+        }
         let adv = self.advance.load(Ordering::Relaxed);
         if adv > 0 {
             Request::Advance(adv).write_to(&mut proc.stdin)?;
@@ -1186,6 +1342,7 @@ impl Shared {
             }
             *g = Some(proc);
         }
+        drop(marks);
         let inc = self.incarnation.fetch_add(1, Ordering::AcqRel) + 1;
         let me = Arc::clone(self);
         std::thread::Builder::new()
@@ -1228,6 +1385,29 @@ impl Shared {
             Some(p) => r.write_to(&mut p.stdin).is_ok(),
             None => false,
         }
+    }
+
+    fn mark(&self, what: MarkKind, on: bool, runs: Vec<(u32, u32)>) {
+        let mut g = self.user_marks.lock().unwrap();
+        if !on && runs == [(1, u32::MAX)] {
+            g.retain(|(w, ..)| *w != what);
+        } else {
+            g.push((what, on, runs.clone()));
+        }
+        self.send_main(&Request::Mark { what, on, runs });
+    }
+
+    /// Starts something the main worker answers with several messages. Returns its number.
+    fn run(&self, sink: Pending, build: impl FnOnce(u32) -> Request) -> u32 {
+        let req = self.next_req.fetch_add(1, Ordering::Relaxed);
+        self.pending.lock().unwrap().insert(req, sink);
+        if !self.send_main(&build(req)) {
+            let p = self.pending.lock().unwrap().remove(&req);
+            if let Some(p) = p {
+                p.fail(req, "the dissection engine isn't running");
+            }
+        }
+        req
     }
 
     fn call(
@@ -1328,13 +1508,38 @@ impl Shared {
             }
             (Some(Pending::Filter(mut sink)), Message::Error { message, .. }) => {
                 drop(g);
-                sink(FilterEvent::Done {
-                    scanned_to: 0,
-                    matched: 0,
-                    cancelled: false,
-                    one_pass: false,
-                    error: Some(message),
-                });
+                sink(never_ran(&message));
+            }
+            (Some(Pending::Follow(mut sink)), m) => {
+                drop(g);
+                let more = match m {
+                    Message::Stream { stream, .. } => FollowEvent::Stream(stream),
+                    Message::StreamData { parts, .. } => FollowEvent::Data(parts),
+                    Message::FilterMatches { scanned_to, .. } => FollowEvent::Progress {
+                        scanned_to: scanned_to as u64,
+                    },
+                    Message::FilterDone {
+                        cancelled,
+                        one_pass,
+                        error,
+                        ..
+                    } => {
+                        return sink(FollowEvent::Done {
+                            cancelled,
+                            one_pass,
+                            error: (!error.is_empty()).then_some(error),
+                        });
+                    }
+                    Message::Error { message, .. } => return sink(never_followed(&message)),
+                    _ => return,
+                };
+                sink(more);
+                let mut g = self.pending.lock().unwrap();
+                g.insert(req, Pending::Follow(sink));
+                drop(g);
+                if self.shutting_down.load(Ordering::Acquire) {
+                    self.fail_pending("the capture was closed");
+                }
             }
             (Some(p), _) => {
                 g.insert(req, p);
@@ -1359,21 +1564,7 @@ impl Shared {
                 .collect()
         };
         for (req, p) in drained {
-            match p {
-                Pending::Reply(tx) => {
-                    let _ = tx.send(Message::Error {
-                        req,
-                        message: why.to_string(),
-                    });
-                }
-                Pending::Filter(mut sink) => sink(FilterEvent::Done {
-                    scanned_to: 0,
-                    matched: 0,
-                    cancelled: false,
-                    one_pass: false,
-                    error: Some(why.to_string()),
-                }),
-            }
+            p.fail(req, why);
         }
     }
 
@@ -1747,6 +1938,8 @@ impl Shared {
                 | Message::Value { req, .. }
                 | Message::About { req, .. }
                 | Message::FieldAt { req, .. }
+                | Message::Stream { req, .. }
+                | Message::StreamData { req, .. }
                 | Message::Error { req, .. } => {
                     self.route(req, m);
                     Ok(())
@@ -2094,6 +2287,8 @@ impl Shared {
                 | Message::Value { req, .. }
                 | Message::About { req, .. }
                 | Message::FieldAt { req, .. }
+                | Message::Stream { req, .. }
+                | Message::StreamData { req, .. }
                 | Message::Error { req, .. } => {
                     self.peek.lock().unwrap().reqs.retain(|&r| r != req);
                     self.route(req, m)

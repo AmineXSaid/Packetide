@@ -31,6 +31,7 @@ use std::time::{Duration, Instant};
 
 use packetide_engine::{DataSource, Node};
 use packetide_engine::{Engine, EngineConfig, FilterCheck, FilterEvent, Pass1State};
+use packetide_engine::{FollowEvent, Stream, StreamOf, Which};
 use quick_xml::events::{BytesStart, Event};
 
 /// Display filters run on every file. They cover the M0 pruner's soundness cases (negation,
@@ -114,6 +115,10 @@ const WARNINGS: &[(&str, &str)] = &[
          Please use ‹\"warning\"› instead",
     ),
 ];
+
+/// Streams are looked for in the first packets of a file, and this many of a protocol compared.
+const FOLLOW_FRAMES: u64 = 60;
+const FOLLOW_EACH: usize = 3;
 
 /// Filters about the selected packet: the one in the middle of the file.
 const REFERENCES: &[&str] = &[
@@ -276,6 +281,8 @@ struct Outcome {
     no_preview: usize,
     /// Values, and filters the app makes for a field, a column or a conversation.
     offered: usize,
+    /// Streams followed, and those of them with data.
+    followed: (usize, usize),
 }
 
 pub fn run(o: Options) -> io::Result<bool> {
@@ -513,6 +520,9 @@ pub fn run(o: Options) -> io::Result<bool> {
     let previews: usize = checked.iter().map(|(_, o)| o.previews).sum();
     let no_preview: usize = checked.iter().map(|(_, o)| o.no_preview).sum();
     let offered: usize = checked.iter().map(|(_, o)| o.offered).sum();
+    let (followed, with_data) = checked
+        .iter()
+        .fold((0, 0), |a, (_, o)| (a.0 + o.followed.0, a.1 + o.followed.1));
     let timing = checked.iter().filter(|(_, o)| o.timing).count();
     let (derived_runs, derived_hit) = checked
         .iter()
@@ -546,7 +556,7 @@ pub fn run(o: Options) -> io::Result<bool> {
         "Coverage: {nonempty} of {filters} filter runs matched at least one frame in tshark \
          ({derived_hit} of the {derived_runs} made from each file's own field values); \
          bytes compared for {bytes} frames; final rows (columns and color) for {final_rows} frames; {previews} previews \
-         ({no_preview} more could not be); {offered} field values and offered filters; No./Time/Length for {timing} files (the formats \
+         ({no_preview} more could not be); {offered} field values and offered filters; {followed} followed streams ({with_data} with data); No./Time/Length for {timing} files (the formats \
          Pass 0 reads); {keyed} files dissected with keys.\n"
     );
     if !failed.is_empty() {
@@ -1065,6 +1075,11 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
                 .or(check_hidden(ctx, &hidden, &plain, &path, &plain_sample)?)
         {
             out.failures.push(("default view tree".into(), d));
+        }
+    }
+    if ctx.filters {
+        for d in check_follow(ctx, &engine, &prefs, &path, &mut out.followed)? {
+            out.failures.push(("followed stream".into(), d));
         }
     }
     for d in check_final_rows(ctx, &engine, &prefs, &path, &mut out.final_rows)? {
@@ -2089,6 +2104,93 @@ fn check_filter(
         Ok(ours) => diff_matches(&ours, &theirs),
     };
     Ok((d, !theirs.is_empty()))
+}
+
+/// Follows the streams the first packets are in, a few of each protocol, and compares them with
+/// `tshark -z follow`.
+fn check_follow(
+    ctx: &Ctx,
+    engine: &Engine,
+    prefs: &[String],
+    path: &str,
+    counts: &mut (usize, usize),
+) -> io::Result<Vec<String>> {
+    let mut streams: Vec<(u64, StreamOf)> = Vec::new();
+    for frame in 0..engine.dissected().min(FOLLOW_FRAMES) {
+        for s in engine.about(frame, None, TIMEOUT)?.streams {
+            let same = streams.iter().filter(|(_, o)| o.protocol == s.protocol);
+            if same.clone().count() < FOLLOW_EACH && !same.clone().any(|(_, o)| *o == s) {
+                streams.push((frame, s));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (frame, s) in streams {
+        let (tx, rx) = std::sync::mpsc::channel();
+        engine.follow(&s.protocol, Which::Of(frame), move |ev| {
+            let _ = tx.send(ev);
+        });
+        let (mut stream, mut ours) = (Stream::default(), String::new());
+        let error = loop {
+            match rx.recv_timeout(TIMEOUT).map_err(io::Error::other)? {
+                FollowEvent::Stream(s) => stream = s,
+                FollowEvent::Data(parts) => {
+                    for p in parts {
+                        ours.push_str(if p.from_server { "\t" } else { "" });
+                        ours.extend(p.data.iter().map(|b| format!("{b:02x}")));
+                        ours.push('\n');
+                    }
+                }
+                FollowEvent::Progress { .. } => {}
+                FollowEvent::Done { error, .. } => break error,
+            }
+        };
+        let what = format!("{} of #{}", s.protocol, frame + 1);
+        if let Some(e) = error {
+            out.push(format!("{what}: {e}"));
+            continue;
+        }
+        if stream.filter != s.filter {
+            out.push(format!("{what}: {} is not {}", stream.filter, s.filter));
+        }
+        counts.0 += 1;
+        counts.1 += !ours.is_empty() as usize;
+        // tshark can't follow a SIP call.
+        if s.protocol == "sip" {
+            continue;
+        }
+        let sub = stream.sub_stream.map_or(String::new(), |n| format!(",{n}"));
+        let arg = format!("follow,{},raw,{}{sub}", s.protocol, stream.number);
+        let (_, text, _) = tshark(ctx, prefs, &["-2", "-r", path, "-q", "-z", &arg])?;
+        let mut lines = text.lines().skip_while(|l| !l.starts_with("Filter: "));
+        // It selects by number; the app does so by the packet, which can say more.
+        lines.next();
+        for (n, end) in [(0, &stream.client), (1, &stream.server)] {
+            let theirs = lines.next().unwrap_or_default();
+            // With no data there are no addresses: tshark writes ":0" then.
+            if !ours.is_empty() && !stream_end_is(theirs, n, end) {
+                out.push(format!("{what}: node {n} is {end}, tshark: {theirs}"));
+            }
+        }
+        let theirs: String = lines
+            .take_while(|l| !l.starts_with("====="))
+            .flat_map(|l| [l, "\n"])
+            .collect();
+        if ours != theirs {
+            let at = ours.lines().zip(theirs.lines()).position(|(a, b)| a != b);
+            out.push(format!(
+                "{what}: {} parts, tshark {}; first difference at {at:?}",
+                ours.lines().count(),
+                theirs.lines().count()
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn stream_end_is(line: &str, n: u32, end: &str) -> bool {
+    let theirs = line.strip_prefix(&format!("Node {n}: ")).unwrap_or(line);
+    theirs == end || theirs.strip_suffix(":0") == Some(end)
 }
 
 /// Applies `f` and compares the "Frame" layer of the first packets it shows, which says how
