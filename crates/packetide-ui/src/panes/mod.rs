@@ -4,6 +4,7 @@ pub mod marked;
 pub mod order;
 pub mod packet_table;
 pub mod related;
+pub mod stream_view;
 
 use gpui_kit::*;
 

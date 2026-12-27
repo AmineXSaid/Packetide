@@ -8,6 +8,7 @@ mod menus;
 mod packets;
 #[cfg(test)]
 mod smoke;
+mod stream;
 mod welcome;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -40,6 +41,8 @@ use packetide_engine::{FilterCheck, FilterEvent, Pass1State};
 
 pub use menus::bind_keys;
 use menus::*;
+/// Actions that panes answer themselves while they have the focus.
+pub use menus::{CopyFocused, FindNext, FindPacket, FindPrevious};
 use packets::What;
 
 /// Wait this long before showing any loading UI.
@@ -293,6 +296,8 @@ pub struct Shell {
     find: find::Find,
     /// Marks the worker hasn't been told of.
     marks_due: bool,
+    /// The stream being followed.
+    streaming: Option<stream::Following>,
     /// A step along a conversation under way.
     stepping: Option<(u64, Task<()>)>,
 
@@ -515,6 +520,7 @@ impl Shell {
             history: History::default(),
             find,
             marks_due: false,
+            streaming: None,
             stepping: None,
             filter,
             check: Check::Empty,
@@ -648,6 +654,7 @@ impl Shell {
         self.follow = None;
         self.find.reset();
         self.marks_due = false;
+        self.streaming = None;
         self.stepping = None;
         self.queued = None;
         self.ac = None;
@@ -1066,15 +1073,19 @@ impl Shell {
         if self.screen != Screen::Analyzer {
             return;
         }
-        let panes = [
-            self.table.read(cx).focus.clone(),
-            self.details.read(cx).focus.clone(),
-            self.hex.read(cx).focus.clone(),
-        ];
+        let table = self.table.read(cx).focus.clone();
+        let panes = match &self.streaming {
+            Some(s) => vec![table, s.view.read(cx).focus.clone()],
+            None => vec![
+                table,
+                self.details.read(cx).focus.clone(),
+                self.hex.read(cx).focus.clone(),
+            ],
+        };
         let next = match panes.iter().position(|p| p.is_focused(window)) {
-            Some(i) => (i as isize + by).rem_euclid(3) as usize,
+            Some(i) => (i as isize + by).rem_euclid(panes.len() as isize) as usize,
             None if by > 0 => 0,
-            None => 2,
+            None => panes.len() - 1,
         };
         window.focus(&panes[next], cx);
         self.repaint_panes(cx);
@@ -2650,6 +2661,11 @@ impl Render for Shell {
             FindNext => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.find_go(false, w, cx),
             FindPrevious => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.find_go(true, w, cx),
             ToggleReference => Self::act_reference,
+            FollowStream => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_follow(None, w, cx),
+            FollowTcp => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_follow(Some("tcp"), w, cx),
+            FollowUdp => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_follow(Some("udp"), w, cx),
+            FollowTls => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_follow(Some("tls"), w, cx),
+            FollowHttp => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_follow(Some("http"), w, cx),
             NextInConversation => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_conversation(false, w, cx),
             PreviousInConversation => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_conversation(true, w, cx),
             CopyFocused => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_copy(What::Focused, w, cx),

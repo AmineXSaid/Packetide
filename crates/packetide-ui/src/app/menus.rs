@@ -7,9 +7,11 @@ use gpui_kit::component::menu::PopupMenu;
 use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::*;
 
+use super::stream::follow_menu;
 use super::*;
 use crate::settings::{Density, Layout, Memory, ThemeChoice, TimeFormat};
 use crate::theme::BODY;
+use packetide_engine::StreamOf;
 
 actions!(
     packetide,
@@ -45,6 +47,12 @@ actions!(
         PreviousReference,
         NextInConversation,
         PreviousInConversation,
+        /// Follows the selected packet's stream of its highest protocol.
+        FollowStream,
+        FollowTcp,
+        FollowUdp,
+        FollowTls,
+        FollowHttp,
         /// Copies from the pane that has the focus.
         CopyFocused,
         CopyText,
@@ -122,6 +130,10 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-alt-b", PreviousReference, None),
         KeyBinding::new("ctrl-.", NextInConversation, None),
         KeyBinding::new("ctrl-,", PreviousInConversation, None),
+        KeyBinding::new("ctrl-alt-shift-t", FollowTcp, None),
+        KeyBinding::new("ctrl-alt-shift-u", FollowUdp, None),
+        KeyBinding::new("ctrl-alt-shift-s", FollowTls, None),
+        KeyBinding::new("ctrl-alt-shift-h", FollowHttp, None),
         KeyBinding::new("ctrl-c", CopyFocused, Some("Packetide && !Input")),
         KeyBinding::new("ctrl-shift-d", CopyDescription, None),
         KeyBinding::new("ctrl-shift-f", CopyName, None),
@@ -193,6 +205,18 @@ impl Menu {
         items.iter().fold(self, |m, l| m.item(l, NotYet, false))
     }
 
+    /// Follow stream, for the streams the selected packet is in.
+    fn follow(
+        mut self,
+        (shell, streams): Streams,
+        window: &mut Window,
+        cx: &mut Context<PopupMenu>,
+    ) -> Self {
+        let (f, streams) = streams.unwrap_or_default();
+        self.m = follow_menu(self.m, "Follow stream", &shell, f, streams, window, cx);
+        self
+    }
+
     fn needs_m4(self, items: &[&'static str]) -> Self {
         self.note("Arrives with the analysis tools")
             .sep()
@@ -223,6 +247,9 @@ impl Menu {
         self
     }
 }
+
+/// The window, and the selected packet with its streams.
+type Streams = (WeakEntity<Shell>, Option<(u64, Vec<StreamOf>)>);
 
 /// The menu that is open.
 pub(super) struct OpenMenu {
@@ -265,6 +292,7 @@ fn build(
     title: &str,
     m: PopupMenu,
     can: Can,
+    streams: Streams,
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
@@ -397,6 +425,7 @@ fn build(
             .later(&["Capture filters…", "Refresh interfaces"]),
         "Analyze" => m
             .item("Display filter", FocusFilter, can.file)
+            .follow(streams, window, cx)
             .sub("Memory use", window, cx, move |m| {
                 let on = |v| settings::get().memory == v;
                 m.check("Automatic", on(Memory::Auto), MemoryAuto)
@@ -408,7 +437,6 @@ fn build(
                 "Apply as column",
                 "Enabled protocols…",
                 "Decode as…",
-                "Follow stream",
                 "Expert information",
             ]),
         "Statistics" => m.needs_m4(&[
@@ -462,8 +490,16 @@ impl Shell {
             return;
         };
         let (can, back) = (self.can(cx), focus.clone());
+        let streams = (cx.weak_entity(), self.streams(cx));
         let popup = PopupMenu::build(window, cx, move |m, window, cx| {
-            build(TITLES[i].1, m.action_context(back), can, window, cx)
+            build(
+                TITLES[i].1,
+                m.action_context(back),
+                can,
+                streams,
+                window,
+                cx,
+            )
         });
         let sub = cx.subscribe_in(&popup, window, |this, m, _: &DismissEvent, _, cx| {
             // The menu has given the focus back by itself.

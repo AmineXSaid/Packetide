@@ -10,6 +10,7 @@ mod recents;
 mod render;
 mod search;
 mod settings;
+mod stream_text;
 mod theme;
 mod timefmt;
 

@@ -720,6 +720,7 @@ impl Shell {
         let filter = self.render_filter(window, cx).into_any_element();
         let status = self.render_status(cx).into_any_element();
         let list = self.render_table_area(cx).into_any_element();
+        let stream = self.streaming.as_ref().map(|s| s.view.clone());
         let tree = self.details.clone().into_any_element();
         let bytes = self.render_bytes(cx).into_any_element();
 
@@ -732,13 +733,21 @@ impl Shell {
                 .size_range(px(min)..Pixels::MAX)
                 .child(child)
         };
-        let panes = match set.layout {
-            Layout::Stacked => v_resizable("panes-stacked")
+        let panes = match (stream, set.layout) {
+            (Some(s), Layout::Stacked) => v_resizable("panes-stream")
+                .child(panel(h * 0.38, 96.0, list))
+                .child(panel(h * 0.62, 128.0, s.into_any_element()))
+                .into_any_element(),
+            (Some(s), Layout::Side) => h_resizable("panes-stream-side")
+                .child(panel(view.width * 0.5, 240.0, list))
+                .child(panel(view.width * 0.5, 240.0, s.into_any_element()))
+                .into_any_element(),
+            (_, Layout::Stacked) => v_resizable("panes-stacked")
                 .child(panel(h * 0.38, 96.0, list))
                 .child(panel(h * 0.36, 64.0, tree))
                 .child(panel(h * 0.26, 64.0, bytes))
                 .into_any_element(),
-            Layout::Side => h_resizable("panes-side")
+            (_, Layout::Side) => h_resizable("panes-side")
                 .child(panel(view.width * 0.58, 240.0, list))
                 .child(panel(
                     view.width * 0.42,

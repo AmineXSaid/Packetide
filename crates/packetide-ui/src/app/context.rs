@@ -5,6 +5,7 @@
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use packetide_engine::About;
 
+use super::stream::follow_menu;
 use super::*;
 use crate::panes::hex_view::{self, CopyAs};
 
@@ -162,7 +163,13 @@ fn filter_menus(
 
 impl Shell {
     /// Puts `text` in the filter bar, and applies it if asked to.
-    fn use_filter(&mut self, text: &str, apply: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn use_filter(
+        &mut self,
+        text: &str,
+        apply: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.filter
             .update(cx, |f, cx| f.set_value(text.to_string(), window, cx));
         self.on_filter_change(text, cx);
@@ -290,10 +297,8 @@ impl Shell {
             let m = filter_menus(m, &shell, &filter, &current, window, cx);
             let m = conversation_menu(m, &shell, about.conversations, window, cx);
             // These arrive with the analysis tools.
-            let m = m
-                .item(item("Colorize Conversation", false, |_, _| {}))
-                .item(item("Follow", false, |_, _| {}))
-                .separator();
+            let m = m.item(item("Colorize Conversation", false, |_, _| {}));
+            let m = follow_menu(m, "Follow", &shell, f, about.streams, window, cx).separator();
             m.submenu("Copy", window, cx, move |m, _, _| {
                 m.item(copy("Value", Some(value.clone())))
                     .item(copy("Summary as Text", Some(texts.join("\t"))))
