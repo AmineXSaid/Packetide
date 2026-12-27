@@ -155,6 +155,13 @@ Remove-Item Env:PACKETIDE_WORKER
 
 - [ ] A capture too big for the PC, without pretending: open the 12-million-packet capture on a PC with 8 GB. The app asks within a few seconds. Leave the question unanswered: after a minute or two it goes on in Bounded-RAM mode by itself, and Windows stays usable meanwhile. On a PC with 16 GB it isn't asked, unless other programs need a lot, and `packetide-worker.exe` ends at about 8.5 GB. Then open the same file in Wireshark and note its memory in Task Manager and the time
 
+**Preferences, Decode as and columns**
+
+- [ ] Edit, Preferences: with a TLS key log file chosen under Decryption keys (Browse…), the TLS packets are decrypted, also after closing and starting the app again
+- [ ] The tables of your own Wireshark profile (SOME/IP services, DoIP addresses, CAN names) are listed as "From your Wireshark profile", and their names are in the packets
+- [ ] Decode as on a packet of an unusual port shows it as the protocol chosen
+- [ ] Right-click a field in the details, Apply as Column adds it to the list; right-click its title moves, edits and removes it
+
 **Live capture**
 
 - [ ] The interface list shows your adapters

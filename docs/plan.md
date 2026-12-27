@@ -116,7 +116,7 @@ Instead of keeping two heavy `libwireshark` sessions permanently resident with d
 
 *As built (M2):* a worker of another IPC version, or one whose messages can't be read, is given up on at once with a message. After 32 crashing packets the dissection ends before the next one; the rows so far stay. Fields marked as wanted by one filter are cleared before the next runs, so results don't depend on what ran before.
 
-*As built (M2), packet list:* a click on a column title sorts by it, in the background; by text columns only once the file is fully dissected and with up to 200,000 packets shown, by the others with up to 20 million. The `About` request gives a packet's conversation, the packets it refers to, and the filters its context menu offers (IPC version 9). Colorize Conversation, Follow and Decode As are in the menus, disabled until their milestones.
+*As built (M2), packet list:* a click on a column title sorts by it, in the background; by text columns only once the file is fully dissected and with up to 200,000 packets shown, by the others with up to 20 million. The `About` request gives a packet's conversation, the packets it refers to, and the filters its context menu offers (IPC version 9). Colorize Conversation is in the menus, disabled until its milestone.
 
 ---
 
@@ -258,3 +258,12 @@ Packetide/
 | **M2 — Stateful Worker, Sidecars & Oracle** | Single Stateful Interleaved Worker + Provisional Peek Worker + crash quarantine + `cols.lz4` / `protos.roarchunk` sidecars + `dfilter` autocomplete + lazy tree/hex RPCs. | Automated `tshark` differential oracle passes 100% column, tree, and filter parity across fragmented, reassembled, encrypted, tunneled, non-Ethernet, and malformed captures; reopen `<200 ms`. **Met on Linux.** The Windows worker, run under Wine, matches the Linux tshark on the whole corpus but for `dtn_udpcl_bpv7_eid_schemes.pcap`, where Wireshark's BPv7 dissector sorts blocks with a comparison that leaves ties to the C library's `qsort`. Nothing has run on Windows itself yet: the gate is open until it has. |
 | **M3 — Pruner, Streaming & Bounded-RAM** | Sound `dfw_semcheck` AST pruner + `proptest` fuzzing (`TSharkMatches ⊆ Upper`), sub-filter bitmap cache, `frame contains` sequential SIMD pruner, `<5 ms` streaming cancel, Bounded-RAM profile. | Selective L7 filters on 6 GB / 12M-pkt capture complete in `<100 ms`; broad unindexed filters stream first results `<100 ms` and cancel `<5 ms`; `0` false negatives vs. `tshark`. |
 | **M4 — Universal All-Protocol Workflows** | Generic Follow Stream (`follow_iterate_followers()`), generic Export Objects (`eo_iterate_tables()`), generic Conversations/Endpoints/Expert/I/O Taps, Profiles/UAT/`Decode As`/live `DSB`, Coloring Rules & Custom Columns, dependency-preserving lossless `.pcapng` export, optional inner-5-tuple Turbo Mode. | Follow Stream, Export Objects, and Decryption work across arbitrary non-TCP/TLS protocols (`QUIC`, `HTTP/2–3`, `SIP`, `SMB`, `USB`, etc.); exported `.pcapng` preserves `IDB`/`DSB`/`NRB` and reassembly dependencies. |
+
+*As built (M4, first part):*
+
+- **Daily basics:** find (text, bytes, regular expression or filter; in the list, details or bytes), marks, time references, time formats, copying, and steps along a conversation.
+- **Follow stream** for every protocol libwireshark can follow.
+- **Preferences** (Edit, Preferences): all of Wireshark's that change the dissection, its tables included, with those for keys and for vehicle networks together at the top. They go over the user's Wireshark profile, which is read and never written. They are in `options.json` next to `settings.json`, without passwords, and the worker gets them over its input rather than its command line, which other programs can read. Changing them dissects the capture again; the filter, selection and marks stay.
+- **Decode as** offers what the selected packet has, and takes ranges of ports.
+- **Columns** of the user's own: a field, the first of several (`a || b`) or an expression, with the texts tshark shows for them. They are made for the rows on screen as they are shown, not kept in the sidecars, so they cost nothing when the file is loaded. Sorting by one dissects every packet shown once more, with the limits of the other text columns.
+- IPC version 14.
