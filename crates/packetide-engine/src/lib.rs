@@ -24,8 +24,9 @@ mod process;
 
 pub use packetide_core::cols::{BLOCK_ROWS, ColBlock, ColRow, RowRef};
 pub use packetide_ipc::{
-    About, Color, ConfigInput, ConfigKind, DataSource, Field, FieldKind, FinalRow, FindHow, FindIn,
-    MarkKind, Node, Relation, Stream, StreamOf, StreamPart,
+    About, Choice, Color, ConfigInput, ConfigKind, DataSource, DecodeTable, DecodeValue, Field,
+    FieldKind, FinalRow, FindHow, FindIn, MarkKind, Node, Opt, Pref, PrefColumn, PrefKind,
+    PrefModule, Prefs, Relation, Stream, StreamOf, StreamPart,
 };
 pub use process::find_worker;
 
@@ -93,6 +94,22 @@ pub enum MemoryMode {
     Bounded,
 }
 
+/// Wireshark's preferences as the user's profile and `options` make them, and which of the
+/// options can't be. Needs no capture; takes a fraction of a second.
+pub fn preferences(worker: &Path, options: &[Opt]) -> io::Result<Prefs> {
+    let args = ["--serve", "--describe", "--options"].map(Into::into);
+    let (mut proc, mut out) = process::spawn(worker, &args, None)?;
+    let sent = Request::Options(options.to_vec()).write_to(&mut proc.stdin);
+    let reply = sent.and_then(|()| Message::read_from(&mut out));
+    let _ = process::reap(&mut proc.child);
+    match reply? {
+        Some(Message::Prefs(p)) => Ok(p),
+        _ => Err(io::Error::other(
+            "the analysis engine didn't say what its preferences are",
+        )),
+    }
+}
+
 /// See [`Engine::memory_forecast`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Forecast {
@@ -113,6 +130,9 @@ pub struct EngineConfig {
     pub live: bool,
     /// libwireshark preference overrides (`name:value`), part of the cache key.
     pub prefs: Vec<String>,
+    /// What the user set, also part of the cache key. Not on the worker's command line, where
+    /// other programs could read keys; one that can't be is a notice.
+    pub options: Vec<Opt>,
     /// Requests this far past the Pass 1 frontier go to the peek worker.
     pub peek_distance: u64,
     /// Don't start Pass 1 until [`Engine::advance`] / [`Engine::run_to_end`] (tests, live).
@@ -133,6 +153,7 @@ impl EngineConfig {
             cache_dir,
             live: false,
             prefs: Vec::new(),
+            options: Vec::new(),
             peek_distance: PEEK_DISTANCE,
             start_paused: false,
             shortcuts: true,
@@ -145,6 +166,18 @@ impl EngineConfig {
         let extra: &[&str] = if bounded { &BOUNDED_PREFS } else { &[] };
         let own = self.prefs.iter().cloned();
         own.chain(extra.iter().map(|p| p.to_string())).collect()
+    }
+
+    /// Names what the preferences and options make of a dissection.
+    fn prefs_key(&self, bounded: bool) -> String {
+        let mut all = self.prefs(bounded);
+        for o in &self.options {
+            all.push(match o {
+                Opt::Pref(t) => format!("\0o{t}"),
+                Opt::DecodeAs(t) => format!("\0d{t}"),
+            });
+        }
+        blake3::hash(all.join("\n").as_bytes()).to_hex()[..16].to_string()
     }
 }
 
@@ -436,7 +469,7 @@ impl Engine {
         let bounded = match cfg.memory {
             MemoryMode::Auto => meta
                 .as_ref()
-                .is_some_and(|m| m.prefs == prefs_key(&cfg.prefs(true))),
+                .is_some_and(|m| m.prefs == cfg.prefs_key(true)),
             m => m == MemoryMode::Bounded,
         };
         // Sidecars from another file, other preferences or other settings are useless,
@@ -444,7 +477,7 @@ impl Engine {
         let key_ok = meta.as_ref().is_some_and(|m| {
             stamp.is_some()
                 && m.stamp == stamp
-                && m.prefs == prefs_key(&cfg.prefs(bounded))
+                && m.prefs == cfg.prefs_key(bounded)
                 && m.env == env_key(&cfg.worker)
                 && m.config == config_key(&m.inputs)
                 // There may be more memory this time.
@@ -1002,6 +1035,50 @@ impl Engine {
         }
     }
 
+    /// What custom columns (fields, or expressions) show for `frames`, a text for each column.
+    /// None while the worker hasn't got to all of them.
+    pub fn cells(
+        &self,
+        frames: &[u64],
+        columns: &[String],
+        timeout: Duration,
+    ) -> io::Result<Option<Vec<Vec<String>>>> {
+        let so_far = self.dissected();
+        if !self.session_done() && frames.iter().any(|f| *f >= so_far) {
+            return Ok(None);
+        }
+        let m = self.s.call(false, timeout, |req| Request::Cells {
+            req,
+            frames: frames.iter().map(|f| *f as u32 + 1).collect(),
+            columns: columns.to_vec(),
+        })?;
+        match m {
+            Message::Cells { rows, .. } => Ok(Some(rows)),
+            other => Err(reply_error(other)),
+        }
+    }
+
+    /// What Decode As can change about a packet: the tables it has values in. `at` as for
+    /// [`Engine::about`].
+    pub fn decode_as(
+        &self,
+        frame: u64,
+        at: Option<u64>,
+        timeout: Duration,
+    ) -> io::Result<Vec<DecodeTable>> {
+        let peek = self.use_peek(frame);
+        let file_off = self.peek_offset(peek, at)?;
+        let m = self.s.call(peek, timeout, |req| Request::DecodeAs {
+            req,
+            frame: frame as u32 + 1,
+            file_off,
+        })?;
+        match m {
+            Message::DecodeAs { tables, .. } => Ok(tables),
+            other => Err(self.request_error(other, peek)),
+        }
+    }
+
     /// Packets the worker has dissected in this session.
     pub fn dissected(&self) -> u64 {
         self.s.session.load(Ordering::Acquire)
@@ -1308,14 +1385,25 @@ impl Shared {
             a.push("-o".into());
             a.push(p.into());
         }
+        if !self.cfg.options.is_empty() {
+            a.push("--options".into());
+        }
         a
+    }
+
+    fn send_options(&self, proc: &mut process::WorkerProc) -> io::Result<()> {
+        if self.cfg.options.is_empty() {
+            return Ok(());
+        }
+        Request::Options(self.cfg.options.clone()).write_to(&mut proc.stdin)
     }
 
     fn spawn_main(self: &Arc<Self>, emit_from: u64) -> io::Result<()> {
         let _ = std::fs::remove_file(self.breadcrumb_path());
         let args = self.worker_args(false, emit_from);
         let (mut proc, out) =
-            process::spawn(&self.cfg.worker, &args, &self.own_file("worker.log"))?;
+            process::spawn(&self.cfg.worker, &args, Some(&self.own_file("worker.log")))?;
+        self.send_options(&mut proc)?;
         // Held until the worker is in place: a mark made meanwhile is sent to it.
         let marks = self.user_marks.lock().unwrap();
         for (what, on, runs) in marks.iter() {
@@ -1361,7 +1449,9 @@ impl Shared {
         }
         if g.proc.is_none() {
             let args = self.worker_args(true, 0);
-            let (proc, out) = process::spawn(&self.cfg.worker, &args, &self.own_file("peek.log"))?;
+            let (mut proc, out) =
+                process::spawn(&self.cfg.worker, &args, Some(&self.own_file("peek.log")))?;
+            self.send_options(&mut proc)?;
             g.proc = Some(proc);
             g.generation += 1;
             g.reqs.clear();
@@ -1822,7 +1912,7 @@ impl Shared {
         Meta {
             frames,
             complete,
-            prefs: prefs_key(&self.cfg.prefs(self.bounded.load(Ordering::Acquire))),
+            prefs: self.cfg.prefs_key(self.bounded.load(Ordering::Acquire)),
             env: env_key(&self.cfg.worker),
             config: config_key(&inputs),
             inputs,
@@ -1903,6 +1993,8 @@ impl Shared {
                 }
                 Message::Slice { first, rows } => self.on_slice(first, rows),
                 Message::Pass1Done { frames } => self.on_pass1_done(frames),
+                // Only `preferences` asks for them.
+                Message::Prefs(_) => Ok(()),
                 Message::Marks { first, runs } => {
                     if self.on_marks(first, &runs).is_err() {
                         // As below: only the marks beside the scroll bar go without.
@@ -1935,6 +2027,8 @@ impl Shared {
                 | Message::FilterMatches { req, .. }
                 | Message::FilterDone { req, .. }
                 | Message::Rows { req, .. }
+                | Message::Cells { req, .. }
+                | Message::DecodeAs { req, .. }
                 | Message::Value { req, .. }
                 | Message::About { req, .. }
                 | Message::FieldAt { req, .. }
@@ -2373,10 +2467,6 @@ fn read_breadcrumb(path: &Path) -> (u32, u32) {
     } else {
         (u(4), u(8))
     }
-}
-
-fn prefs_key(prefs: &[String]) -> String {
-    blake3::hash(prefs.join("\n").as_bytes()).to_hex()[..16].to_string()
 }
 
 fn parse_frames(v: &str) -> Vec<u32> {

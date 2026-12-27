@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 13u
+#define PACKETIDE_IPC_VERSION 14u
 
 /* app -> worker */
 enum {
@@ -44,8 +44,14 @@ enum {
 	                               FILTER_DONE */
 	PI_REQ_MARK = 0x11,         /* u8 what (0 marks, 1 time references), u8 on, u32 n, n x (u32 first,
 	                               u32 last frame); references are set one at a time (first == last) */
+	PI_REQ_CELLS = 0x12,        /* u32 req, u32 n, n x u32 frame (that SLICEs have covered), u32 n,
+	                               n x str field or expression: what custom columns show */
+	PI_REQ_DECODE_AS = 0x13,    /* u32 req, u32 frame, u64 file_off: what Decode As can change about it */
+	PI_REQ_OPTIONS = 0x14,      /* u32 n, n x (u8 kind (PI_OPTION_*), str): the first message, and only
+	                               if the worker was started with --options */
 };
 
+enum { PI_OPTION_PREF = 0 /* as tshark's -o */, PI_OPTION_DECODE_AS = 1 /* as its -d */ };
 enum { PI_FIND_IN_FILTER = 0, PI_FIND_IN_LIST = 1, PI_FIND_IN_DETAILS = 2 };
 enum {
 	PI_FIND_CASE = 1,      /* upper and lower case differ */
@@ -98,6 +104,18 @@ enum {
 	                               (UINT32_MAX: none, as in the next two), u32 the one before, u32 the
 	                               one after, str client, str server (empty until it has data) */
 	PI_MSG_STREAM_DATA = 0x93,  /* u32 req, u32 n, n x (u8 from the server, u32 frame, u32 len, bytes) */
+	PI_MSG_CELLS = 0x94,        /* u32 req, u32 n frames, u32 n columns, n frames x n columns x str */
+	PI_MSG_DECODE_AS = 0x95,    /* u32 req, u32 n, n x (str table, str its name, u8 kind (0 no value,
+	                               1 number, 2 text), u32 n, n x (str value, str label, str protocol
+	                               it is decoded as now), u32 n, n x (str protocol, str its name)) */
+	PI_MSG_PREFS = 0x96,        /* what --describe answers with: u32 n, n x (u32 option of OPTIONS that
+	                               can't be, str why), u32 n modules, n x (str name, str title, str the
+	                               title of what it is under, u32 n, n x (str name for OPTIONS, str
+	                               title, str description, u8 type (pref_type_e), str value, str
+	                               default, u32 n choices, n x (str value, str label); for a table (6):
+	                               u32 n columns, n x (str title, str description, u8 mode
+	                               (uat_text_mode_t), u32 n choices, n x (str value, str label)),
+	                               u32 n rows, n x n columns x str)) */
 };
 
 /*

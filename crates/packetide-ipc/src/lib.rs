@@ -6,7 +6,7 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 13;
+pub const IPC_VERSION: u32 = 14;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -32,6 +32,9 @@ mod tag {
     pub const FIND_FIELD: u8 = 0x0F;
     pub const FOLLOW: u8 = 0x10;
     pub const MARK: u8 = 0x11;
+    pub const CELLS: u8 = 0x12;
+    pub const DECODE_AS: u8 = 0x13;
+    pub const OPTIONS: u8 = 0x14;
 
     pub const HELLO: u8 = 0x81;
     pub const SLICE: u8 = 0x82;
@@ -52,6 +55,9 @@ mod tag {
     pub const MARKS: u8 = 0x91;
     pub const STREAM: u8 = 0x92;
     pub const STREAM_DATA: u8 = 0x93;
+    pub const CELLS_REPLY: u8 = 0x94;
+    pub const DECODE_AS_REPLY: u8 = 0x95;
+    pub const PREFS: u8 = 0x96;
 }
 
 /// Frame numbers are 1-based, as in Wireshark.
@@ -157,7 +163,166 @@ pub enum Request {
         on: bool,
         runs: Vec<(u32, u32)>,
     },
+    /// What custom columns show for `frames`: each of `columns` is a field, several with `||`
+    /// between them, or an expression.
+    Cells {
+        req: u32,
+        frames: Vec<u32>,
+        columns: Vec<String>,
+    },
+    /// What Decode As can change about a packet.
+    DecodeAs {
+        req: u32,
+        frame: u32,
+        file_off: u64,
+    },
+    /// The first message to a worker started with `--options`, and only to such a one.
+    Options(Vec<Opt>),
     Quit,
+}
+
+/// Something the user sets for the dissection.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Opt {
+    /// As tshark's `-o`: `tls.keylog_file:/a/file`, `uat:esp_sa:"IPv4","*",...`.
+    Pref(String),
+    /// As tshark's `-d`: `tcp.port==8888,http`.
+    DecodeAs(String),
+}
+
+/// A table of protocols that Decode As can change, with its values in one packet.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DecodeTable {
+    /// `tcp.port`
+    pub table: String,
+    /// `TCP port`
+    pub title: String,
+    pub values: Vec<DecodeValue>,
+    pub choices: Vec<Choice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DecodeValue {
+    /// Empty for a table without values.
+    pub value: String,
+    pub label: String,
+    /// The protocol (its filter name) it is decoded as now; empty for none.
+    pub now: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Choice {
+    pub value: String,
+    pub label: String,
+}
+
+/// Wireshark's preferences, with the values the user's profile and options give them.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Prefs {
+    /// Options that can't be, by their place among those given, and why.
+    pub refused: Vec<(u32, String)>,
+    pub modules: Vec<PrefModule>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct PrefModule {
+    pub name: String,
+    pub title: String,
+    /// The title of the module it is under; empty for none.
+    pub under: String,
+    pub prefs: Vec<Pref>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PrefKind {
+    Number,
+    Bool,
+    Choice,
+    #[default]
+    Text,
+    /// Ports or other numbers: `80,8000-8080`.
+    Range,
+    File,
+    Folder,
+    /// Its value isn't told.
+    Password,
+    Table,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Pref {
+    /// As in [`Opt::Pref`]: `tls.keylog_file`, `uat:esp_sa`.
+    pub name: String,
+    pub title: String,
+    pub about: String,
+    pub kind: PrefKind,
+    pub value: String,
+    pub default: String,
+    pub choices: Vec<Choice>,
+    /// Of a table.
+    pub columns: Vec<PrefColumn>,
+    pub rows: Vec<Vec<String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct PrefColumn {
+    pub title: String,
+    pub about: String,
+    pub kind: PrefKind,
+    /// Its values are bytes in hex, written without quotes.
+    pub hex: bool,
+    pub choices: Vec<Choice>,
+}
+
+impl PrefKind {
+    /// `pref_type_e` in Wireshark's epan/prefs-int.h.
+    fn from_wire(v: u8) -> Self {
+        match v {
+            0 | 16 | 17 => Self::Number,
+            1 => Self::Bool,
+            2 | 14 => Self::Choice,
+            4 | 11 => Self::Range,
+            6 => Self::Table,
+            7 | 12 => Self::File,
+            10 => Self::Folder,
+            13 => Self::Password,
+            _ => Self::Text,
+        }
+    }
+    fn to_wire(self) -> u8 {
+        match self {
+            Self::Number => 0,
+            Self::Bool => 1,
+            Self::Choice => 2,
+            Self::Text => 3,
+            Self::Range => 4,
+            Self::Table => 6,
+            Self::File => 12,
+            Self::Folder => 10,
+            Self::Password => 13,
+        }
+    }
+    /// `uat_text_mode_t` in Wireshark's epan/uat.h, and whether it is hex.
+    fn from_mode(v: u8) -> (Self, bool) {
+        match v {
+            2 => (Self::Text, true),
+            3 => (Self::Choice, false),
+            6 => (Self::File, false),
+            7 => (Self::Folder, false),
+            10 => (Self::Bool, false),
+            _ => (Self::Text, false),
+        }
+    }
+    fn to_mode(self, hex: bool) -> u8 {
+        match self {
+            _ if hex => 2,
+            Self::Choice => 3,
+            Self::File => 6,
+            Self::Folder => 7,
+            Self::Bool => 10,
+            _ => 1,
+        }
+    }
 }
 
 /// Where a search looks.
@@ -488,6 +653,16 @@ pub enum Message {
         /// None: the frame couldn't be dissected again; keep Pass 1's row.
         rows: Vec<Option<FinalRow>>,
     },
+    /// A row for each frame asked for, with a text for each column.
+    Cells {
+        req: u32,
+        rows: Vec<Vec<String>>,
+    },
+    DecodeAs {
+        req: u32,
+        tables: Vec<DecodeTable>,
+    },
+    Prefs(Prefs),
     Value {
         req: u32,
         value: String,
@@ -558,6 +733,13 @@ impl W {
     }
     fn str(&mut self, s: &str) -> &mut Self {
         self.bytes(s.as_bytes())
+    }
+    fn choices(&mut self, all: &[Choice]) -> &mut Self {
+        self.u32(all.len() as u32);
+        for c in all {
+            self.str(&c.value).str(&c.label);
+        }
+        self
     }
     fn color(&mut self, c: Option<Color>) -> &mut Self {
         self.u8(c.is_some() as u8);
@@ -714,6 +896,43 @@ impl Request {
                 w.u32(sub.unwrap_or(NONE)).str(protocol);
                 w
             }
+            Request::Cells {
+                req,
+                frames,
+                columns,
+            } => {
+                let mut w = W::new(tag::CELLS);
+                w.u32(*req).u32(frames.len() as u32);
+                for f in frames {
+                    w.u32(*f);
+                }
+                w.u32(columns.len() as u32);
+                for c in columns {
+                    w.str(c);
+                }
+                w
+            }
+            Request::DecodeAs {
+                req,
+                frame,
+                file_off,
+            } => {
+                let mut w = W::new(tag::DECODE_AS);
+                w.u32(*req).u32(*frame).u64(*file_off);
+                w
+            }
+            Request::Options(all) => {
+                let mut w = W::new(tag::OPTIONS);
+                w.u32(all.len() as u32);
+                for o in all {
+                    let (kind, text) = match o {
+                        Opt::Pref(t) => (0, t),
+                        Opt::DecodeAs(t) => (1, t),
+                    };
+                    w.u8(kind).str(text);
+                }
+                w
+            }
             Request::Mark { what, on, runs } => {
                 let mut w = W::new(tag::MARK);
                 w.u8((*what == MarkKind::TimeReference) as u8).u8(*on as u8);
@@ -808,6 +1027,22 @@ impl Request {
                 expr: c.str()?,
             },
             tag::CANCEL => Request::Cancel { req: c.u32()? },
+            tag::CELLS => Request::Cells {
+                req: c.u32()?,
+                frames: c.list(4, |c| c.u32())?,
+                columns: c.list(4, |c| c.str())?,
+            },
+            tag::DECODE_AS => Request::DecodeAs {
+                req: c.u32()?,
+                frame: c.u32()?,
+                file_off: c.u64()?,
+            },
+            tag::OPTIONS => Request::Options(c.list(5, |c| {
+                Ok(match c.u8()? {
+                    0 => Opt::Pref(c.str()?),
+                    _ => Opt::DecodeAs(c.str()?),
+                })
+            })?),
             tag::ROWS => Request::Rows {
                 req: c.u32()?,
                 first: c.u32()?,
@@ -974,6 +1209,57 @@ impl Message {
                     .u32(*matched)
                     .u8(*cancelled as u8 | (*one_pass as u8) << 1)
                     .str(error);
+                w
+            }
+            Message::Cells { req, rows } => {
+                let mut w = W::new(tag::CELLS_REPLY);
+                w.u32(*req).u32(rows.len() as u32);
+                w.u32(rows.first().map_or(0, Vec::len) as u32);
+                for text in rows.iter().flatten() {
+                    w.str(text);
+                }
+                w
+            }
+            Message::DecodeAs { req, tables } => {
+                let mut w = W::new(tag::DECODE_AS_REPLY);
+                w.u32(*req).u32(tables.len() as u32);
+                for t in tables {
+                    w.str(&t.table).str(&t.title);
+                    w.u8(0).u32(t.values.len() as u32);
+                    for v in &t.values {
+                        w.str(&v.value).str(&v.label).str(&v.now);
+                    }
+                    w.choices(&t.choices);
+                }
+                w
+            }
+            Message::Prefs(p) => {
+                let mut w = W::new(tag::PREFS);
+                w.u32(p.refused.len() as u32);
+                for (at, why) in &p.refused {
+                    w.u32(*at).str(why);
+                }
+                w.u32(p.modules.len() as u32);
+                for m in &p.modules {
+                    w.str(&m.name).str(&m.title).str(&m.under);
+                    w.u32(m.prefs.len() as u32);
+                    for p in &m.prefs {
+                        w.str(&p.name).str(&p.title).str(&p.about);
+                        w.u8(p.kind.to_wire()).str(&p.value).str(&p.default);
+                        w.choices(&p.choices);
+                        if p.kind == PrefKind::Table {
+                            w.u32(p.columns.len() as u32);
+                            for c in &p.columns {
+                                w.str(&c.title).str(&c.about).u8(c.kind.to_mode(c.hex));
+                                w.choices(&c.choices);
+                            }
+                            w.u32(p.rows.len() as u32);
+                            for text in p.rows.iter().flatten() {
+                                w.str(text);
+                            }
+                        }
+                    }
+                }
                 w
             }
             Message::Rows { req, first, rows } => {
@@ -1265,6 +1551,44 @@ impl Message {
                 }
                 Message::Rows { req, first, rows }
             }
+            tag::CELLS_REPLY => {
+                let req = c.u32()?;
+                let (rows, columns) = (c.u32()?, c.u32()?);
+                Message::Cells {
+                    req,
+                    rows: c.table(rows, columns)?,
+                }
+            }
+            tag::DECODE_AS_REPLY => Message::DecodeAs {
+                req: c.u32()?,
+                tables: c.list(17, |c| {
+                    let (table, title) = (c.str()?, c.str()?);
+                    c.u8()?;
+                    Ok(DecodeTable {
+                        table,
+                        title,
+                        values: c.list(12, |c| {
+                            Ok(DecodeValue {
+                                value: c.str()?,
+                                label: c.str()?,
+                                now: c.str()?,
+                            })
+                        })?,
+                        choices: c.choices()?,
+                    })
+                })?,
+            },
+            tag::PREFS => Message::Prefs(Prefs {
+                refused: c.list(8, |c| Ok((c.u32()?, c.str()?)))?,
+                modules: c.list(16, |c| {
+                    Ok(PrefModule {
+                        name: c.str()?,
+                        title: c.str()?,
+                        under: c.str()?,
+                        prefs: c.list(25, R::pref)?,
+                    })
+                })?,
+            }),
             tag::VALUE_REPLY => Message::Value {
                 req: c.u32()?,
                 value: c.str()?,
@@ -1422,6 +1746,67 @@ impl<'a> R<'a> {
             fg: [v[0], v[1], v[2]],
             bg: [v[3], v[4], v[5]],
         }))
+    }
+    /// A count, then that many of what `item` reads, each at least `min` bytes long.
+    fn list<T>(
+        &mut self,
+        min: usize,
+        mut item: impl FnMut(&mut Self) -> io::Result<T>,
+    ) -> io::Result<Vec<T>> {
+        (0..self.count(min)?).map(|_| item(self)).collect()
+    }
+    /// `rows` rows of `columns` strings.
+    fn table(&mut self, rows: u32, columns: u32) -> io::Result<Vec<Vec<String>>> {
+        // Rows without columns take no bytes, so they'd need no message to be many.
+        let least = (rows as u64).saturating_mul((columns as u64).max(1) * 4);
+        if columns > 0 && least > self.b.len() as u64 || columns == 0 && rows > 1 << 20 {
+            return Err(bad("item count exceeds message".into()));
+        }
+        (0..rows)
+            .map(|_| (0..columns).map(|_| self.str()).collect())
+            .collect()
+    }
+    fn choices(&mut self) -> io::Result<Vec<Choice>> {
+        self.list(8, |c| {
+            Ok(Choice {
+                value: c.str()?,
+                label: c.str()?,
+            })
+        })
+    }
+    fn pref(&mut self) -> io::Result<Pref> {
+        let mut p = Pref {
+            name: self.str()?,
+            title: self.str()?,
+            about: self.str()?,
+            kind: PrefKind::from_wire(self.u8()?),
+            value: self.str()?,
+            default: self.str()?,
+            choices: self.choices()?,
+            ..Pref::default()
+        };
+        // A choice is told by its label.
+        for v in [&mut p.value, &mut p.default] {
+            if let Some(c) = p.choices.iter().find(|c| c.label == *v) {
+                *v = c.value.clone();
+            }
+        }
+        if p.kind == PrefKind::Table {
+            p.columns = self.list(13, |c| {
+                let (title, about) = (c.str()?, c.str()?);
+                let (kind, hex) = PrefKind::from_mode(c.u8()?);
+                Ok(PrefColumn {
+                    title,
+                    about,
+                    kind,
+                    hex,
+                    choices: c.choices()?,
+                })
+            })?;
+            let rows = self.u32()?;
+            p.rows = self.table(rows, p.columns.len() as u32)?;
+        }
+        Ok(p)
     }
     /// A count of items each at least `min` bytes long, checked against what remains.
     fn count(&mut self, min: usize) -> io::Result<usize> {

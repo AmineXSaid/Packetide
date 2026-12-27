@@ -124,6 +124,12 @@ WS_DLL_PUBLIC const char *packetide_dense_to_proto_name(int32_t dense);
 WS_DLL_PUBLIC int packetide_dense_to_proto_id(int32_t dense);
 WS_DLL_PUBLIC bool packetide_dense_is_postdissector(int32_t dense);
 
+/**
+ * What a custom column shows for a dissected packet: `fields` is a list of col_custom_t. (The
+ * columns of the session itself are fixed; proto_custom_set isn't exported.)
+ */
+WS_DLL_PUBLIC void packetide_custom_text(struct epan_dissect *edt, GSList *fields, char *text, int size);
+
 #ifdef __cplusplus
 }
 #endif

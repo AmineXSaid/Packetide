@@ -16,7 +16,7 @@ pub fn setup() -> Option<(PathBuf, PathBuf)> {
     }
 }
 
-fn skip<T>(why: &str) -> Option<T> {
+pub fn skip<T>(why: &str) -> Option<T> {
     assert!(
         std::env::var_os("PACKETIDE_SKIP_WORKER_TESTS").is_some(),
         "{why}. Build the worker (worker/packetide-worker/build.sh) and set them, or set \

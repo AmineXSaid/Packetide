@@ -12,6 +12,7 @@
 #include <epan/epan_dissect.h>
 #include <epan/exceptions.h>
 #include <epan/proto.h>
+#include <epan/column-utils.h>
 #include <epan/packet.h>
 #include <epan/ftypes/ftypes.h>
 
@@ -576,4 +577,12 @@ packetide_dense_is_postdissector(int32_t dense)
 	bool ret = packetide_hook_tables_dense_is_postdissector(g_tables, dense);
 	g_mutex_unlock(&g_hook_mutex);
 	return ret;
+}
+
+void
+packetide_custom_text(struct epan_dissect *edt, GSList *fields, char *text, int size)
+{
+	char expr[COL_MAX_LEN];
+	text[0] = expr[0] = '\0';
+	proto_custom_set(edt->tree, fields, 0, false, text, expr, size);
 }

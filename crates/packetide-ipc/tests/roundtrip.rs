@@ -84,6 +84,20 @@ fn every_request_and_message_round_trips() {
             stream: Some((3, Some(5))),
             protocol: "http2".into(),
         },
+        Request::Cells {
+            req: 7,
+            frames: vec![1, 900],
+            columns: vec!["tcp.port".into(), "udp.port || frame.len + 1".into()],
+        },
+        Request::DecodeAs {
+            req: 8,
+            frame: 3,
+            file_off: 1 << 40,
+        },
+        Request::Options(vec![
+            Opt::Pref("tls.keylog_file:/k".into()),
+            Opt::DecodeAs("tcp.port==8888,http".into()),
+        ]),
         Request::Mark {
             what: MarkKind::TimeReference,
             on: true,
@@ -122,6 +136,63 @@ fn every_request_and_message_round_trips() {
                 },
             ],
         },
+        Message::Cells {
+            req: 7,
+            rows: vec![vec!["80".into(), "".into()], vec!["".into(), "61".into()]],
+        },
+        Message::DecodeAs {
+            req: 8,
+            tables: vec![DecodeTable {
+                table: "tcp.port".into(),
+                title: "TCP port".into(),
+                values: vec![DecodeValue {
+                    value: "80".into(),
+                    label: "source (80)".into(),
+                    now: "http".into(),
+                }],
+                choices: vec![Choice {
+                    value: "http".into(),
+                    label: "HTTP".into(),
+                }],
+            }],
+        },
+        Message::Prefs(Prefs {
+            refused: vec![(1, "no".into())],
+            modules: vec![PrefModule {
+                name: "esp".into(),
+                title: "ESP".into(),
+                under: "Protocols".into(),
+                prefs: vec![
+                    Pref {
+                        name: "esp.mode".into(),
+                        kind: PrefKind::Choice,
+                        value: "b".into(),
+                        choices: vec![Choice {
+                            value: "b".into(),
+                            label: "Both".into(),
+                        }],
+                        ..Pref::default()
+                    },
+                    Pref {
+                        name: "uat:esp_sa".into(),
+                        kind: PrefKind::Table,
+                        columns: vec![
+                            PrefColumn {
+                                title: "SPI".into(),
+                                ..PrefColumn::default()
+                            },
+                            PrefColumn {
+                                title: "Key".into(),
+                                hex: true,
+                                ..PrefColumn::default()
+                            },
+                        ],
+                        rows: vec![vec!["0x1".into(), "ABCD".into()]],
+                        ..Pref::default()
+                    },
+                ],
+            }],
+        }),
         Message::Rows {
             req: 6,
             first: 9,

@@ -46,6 +46,7 @@
 #include <epan/column.h>
 #include <epan/conversation.h>
 #include <epan/conversation_filter.h>
+#include <epan/decode_as.h>
 #include <epan/dfilter/dfilter.h>
 #include <epan/epan.h>
 #include <epan/epan_dissect.h>
@@ -63,6 +64,9 @@
 #include <epan/secrets.h>
 #include <epan/tap.h>
 #include <epan/timestamp.h>
+#include <epan/uat-int.h>
+
+#include <ui/decode_as_utils.h>
 
 #include <wiretap/wtap.h>
 #include <wiretap/pcap-encap.h>
@@ -217,6 +221,7 @@ static gpointer reader_thread(gpointer data _U_)
 			r->node = rd_u32(p + 16); r->offset = rd_u32(p + 20);
 			break;
 		case PI_REQ_ABOUT:
+		case PI_REQ_DECODE_AS:
 		case PI_REQ_BYTES: NEED(16); r->req = rd_u32(p); r->frame = rd_u32(p + 4); r->file_off = rd_u64(p + 8); break;
 		case PI_REQ_FIELDS: NEED(4); r->req = rd_u32(p); break;
 		case PI_REQ_CANCEL: NEED(4); {
@@ -257,6 +262,11 @@ static gpointer reader_thread(gpointer data _U_)
 			r->expr = g_strndup((const char *)p + 20, n);
 			break;
 		}
+		case PI_REQ_CELLS:
+			NEED(4); r->req = rd_u32(p);
+			r->blob_len = (uint32_t)(left - 4);
+			r->blob = g_memdup2(p + 4, r->blob_len);
+			break;
 		case PI_REQ_MARK:
 			NEED(6); r->node = p[0]; r->offset = p[1]; r->frame = rd_u32(p + 2);
 			NEED(6 + 8 * (size_t)r->frame);
@@ -437,6 +447,7 @@ static int hf_color[G_N_ELEMENTS(COLOR_FIELDS)];
 #define WANTS_ROWS (UINT32_MAX - 1)
 #define WANTS_TREE (UINT32_MAX - 2)
 #define WANTS_INDEX (UINT32_MAX - 3)
+#define WANTS_CELLS (UINT32_MAX - 4)
 
 static void want_afresh(uint32_t who)
 {
@@ -1395,6 +1406,200 @@ static void serve_rows(const request_t *r)
 	msg_send(b);
 	epan_dissect_free(edt);
 	wtap_rec_cleanup(&rec);
+}
+
+/* The text of custom columns, as tshark's %Cus: shows it. */
+static void serve_cells(const request_t *r)
+{
+	const uint8_t *p = r->blob, *end = r->blob + r->blob_len;
+#define LEFT(n) ((size_t)(end - p) >= (size_t)(n))
+	const uint32_t n = LEFT(4) ? rd_u32(p) : 0;
+	if (g_peek || !LEFT(8 + 4 * (size_t)n) || n > SLICE_FRAMES) {
+		send_error(r->req, "these packets can't have more columns");
+		return;
+	}
+	const uint8_t *frames = p + 4;
+	p = frames + 4 * (size_t)n;
+	const uint32_t m = MIN(rd_u32(p), 256);
+	p += 4;
+	GRegex *parts = g_regex_new(COL_CUSTOM_PRIME_REGEX, G_REGEX_RAW, (GRegexMatchFlags)0, NULL);
+	GSList **cols = g_new0(GSList *, m ? m : 1);
+	for (uint32_t i = 0; i < m && LEFT(4); i++) {
+		const uint32_t len = rd_u32(p);
+		p += 4;
+		if (!LEFT(len)) break;
+		char *text = g_strndup((const char *)p, len);
+		p += len;
+		/* As col_finalize does it. */
+		dfilter_t *all = NULL;
+		const bool valid = dfilter_compile(text, &all, NULL);
+		dfilter_free(all);
+		char **fields = g_regex_split(parts, valid ? text : "", (GRegexMatchFlags)0);
+		for (char **f = fields; *f; f++) {
+			dfilter_t *df = NULL;
+			if (!**f || !dfilter_compile_full(*f, &df, NULL, DF_EXPAND_MACROS | DF_OPTIMIZE | DF_RETURN_VALUES, __func__) || !df)
+				continue;
+			col_custom_t *c = g_new0(col_custom_t, 1);
+			c->dftext = g_strdup(*f);
+			c->dfilter = df;
+			const header_field_info *hf = proto_registrar_get_byname(*f);
+			if (hf) c->field_id = hf->id;
+			cols[i] = g_slist_append(cols[i], c);
+		}
+		g_strfreev(fields);
+		g_free(text);
+	}
+#undef LEFT
+	g_regex_unref(parts);
+
+	wtap_rec rec;
+	wtap_rec_init(&rec, DEFAULT_INIT_BUFFER_SIZE_2048);
+	epan_dissect_t *edt = epan_dissect_new(cf.epan, true, false);
+	buf_t *b = msg_begin(PI_MSG_CELLS);
+	put_u32(b, r->req);
+	put_u32(b, n);
+	put_u32(b, m);
+	char text[COL_MAX_LEN];
+	for (uint32_t k = 0; k < n; k++) {
+		const uint32_t fn = rd_u32(frames + 4 * (size_t)k);
+		frame_data *fd = fn == 0 || fn > cf.count || skipped_visited(fn) ? NULL
+			: frame_data_sequence_find(cf.provider.frames, fn);
+		int err = 0;
+		char *err_info = NULL;
+		if (!fd || !wtap_seek_read(cf.provider.wth, fd->file_off, &rec, &err, &err_info)) {
+			g_free(err_info);
+			for (uint32_t i = 0; i < m; i++) put_str(b, "");
+			continue;
+		}
+		breadcrumb(2, fn);
+		want_afresh(WANTS_CELLS);
+		recolor(edt, fd);
+		for (uint32_t i = 0; i < m; i++)
+			for (GSList *l = cols[i]; l; l = l->next)
+				epan_dissect_prime_with_dfilter(edt, ((col_custom_t *)l->data)->dfilter);
+		const fd_view_t keep = fd_view_enter(fd);
+		epan_dissect_run(edt, cf.cd_t, &rec, fd, columns_for_rules());
+		for (uint32_t i = 0; i < m; i++) {
+			text[0] = '\0';
+			if (cols[i]) packetide_custom_text(edt, cols[i], text, (int)sizeof text);
+			put_str(b, text);
+		}
+		fd_view_leave(fd, keep);
+		epan_dissect_reset(edt);
+	}
+	breadcrumb(0, 0);
+	msg_send(b);
+	epan_dissect_free(edt);
+	wtap_rec_cleanup(&rec);
+	for (uint32_t i = 0; i < m; i++) {
+		for (GSList *l = cols[i]; l; l = l->next) {
+			col_custom_t *c = l->data;
+			g_free(c->dftext);
+			dfilter_free(c->dfilter);
+			g_free(c);
+		}
+		g_slist_free(cols[i]);
+	}
+	g_free(cols);
+}
+
+/* ---------- Decode As ---------- */
+
+static void put_choice(const char *table _U_, void *handle, void *data)
+{
+	const int id = dissector_handle_get_protocol_index((dissector_handle_t)handle);
+	if (id == -1) return;
+	void **d = data;
+	put_str(d[0], proto_get_protocol_filter_name(id));
+	put_str(d[0], proto_get_protocol_name(id));
+	(*(uint32_t *)d[1])++;
+}
+
+/* The values of `e` in the packet, each once. */
+static uint32_t put_values(buf_t *b, const decode_as_t *e, int kind)
+{
+	packet_info *pi = &sel.edt->pi;
+	GHashTable *had = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+	const uint8_t layer = pi->curr_layer_num;
+	uint8_t at = 0;
+	uint32_t n = 0;
+	for (wmem_list_frame_t *l = wmem_list_head(pi->layers); l; l = wmem_list_frame_next(l)) {
+		at++;
+		if (g_strcmp0(proto_get_protocol_filter_name(GPOINTER_TO_INT(wmem_list_frame_data(l))), e->name) != 0) continue;
+		pi->curr_layer_num = at;
+		for (unsigned i = 0; i < e->num_items; i++) {
+			if (e->values[i].num_values != 1) continue; /* "both" */
+			const void *v = e->values[i].build_values[0](pi);
+			if (kind != 0 && v == NULL) continue;
+			dissector_handle_t now = NULL;
+			char *text;
+			if (kind == 1) {
+				text = g_strdup_printf("%u", GPOINTER_TO_UINT(v));
+				now = dissector_get_uint_handle(find_dissector_table(e->table_name), GPOINTER_TO_UINT(v));
+			} else if (kind == 2) {
+				text = g_strdup(v);
+				now = dissector_get_string_handle(find_dissector_table(e->table_name), v);
+			} else {
+				text = g_strdup("");
+				now = dissector_get_payload_handle(find_dissector_table(e->table_name));
+			}
+			if (!g_hash_table_add(had, text)) continue;
+			char label[MAX_DECODE_AS_PROMPT_LEN] = "";
+			if (e->values[i].label_func) e->values[i].label_func(pi, label);
+			const int id = now ? dissector_handle_get_protocol_index(now) : -1;
+			put_str(b, text);
+			put_str(b, label);
+			put_str(b, id == -1 ? "" : proto_get_protocol_filter_name(id));
+			n++;
+		}
+	}
+	pi->curr_layer_num = layer;
+	g_hash_table_destroy(had);
+	return n;
+}
+
+static void serve_decode_as(const request_t *r)
+{
+	char *err = sel_load(r->frame, r->file_off);
+	if (err) { send_error(r->req, err); g_free(err); return; }
+	if (sel.quarantined) { send_error(r->req, "the packet was skipped"); return; }
+	buf_t *b = msg_begin(PI_MSG_DECODE_AS);
+	put_u32(b, r->req);
+	const size_t n_pos = b->len;
+	put_u32(b, 0);
+	uint32_t n = 0;
+	for (GList *l = decode_as_list; l; l = l->next) {
+		const decode_as_t *e = l->data;
+		if (!find_dissector_table(e->table_name)) continue;
+		int kind;
+		switch (get_dissector_table_selector_type(e->table_name)) {
+		case FT_NONE: kind = 0; break;
+		case FT_UINT8: case FT_UINT16: case FT_UINT24: case FT_UINT32: kind = 1; break;
+		case FT_STRING: case FT_STRINGZ: case FT_UINT_STRING: case FT_STRINGZPAD: case FT_STRINGZTRUNC: kind = 2; break;
+		default: continue; /* -d can't name these either */
+		}
+		const size_t start = b->len;
+		put_str(b, e->table_name);
+		put_str(b, get_dissector_table_ui_name(e->table_name));
+		put_u8(b, (uint8_t)kind);
+		size_t pos = b->len;
+		put_u32(b, 0);
+		const uint32_t values = put_values(b, e, kind);
+		if (values == 0) {
+			g_byte_array_set_size(b, (guint)start);
+			continue;
+		}
+		put_u32_at(b, pos, values);
+		pos = b->len;
+		put_u32(b, 0);
+		uint32_t choices = 0;
+		void *data[] = { b, &choices };
+		dissector_table_foreach_handle(e->table_name, put_choice, data);
+		put_u32_at(b, pos, choices);
+		n++;
+	}
+	put_u32_at(b, n_pos, n);
+	msg_send(b);
 }
 
 /* ---------- filters ---------- */
@@ -2704,11 +2909,18 @@ static bool job_turn(fjob_t **pj, bool may_run)
 
 /* ---------- main ---------- */
 
+/* The first thing said since this was cleared. */
+static char *g_cmdarg_said;
+
 static void serve_cmdarg_err(const char *fmt, va_list ap)
 {
 	fprintf(stderr, "packetide-worker: ");
-	vfprintf(stderr, fmt, ap);
+	va_list again;
+	va_copy(again, ap);
+	vfprintf(stderr, fmt, again);
+	va_end(again);
 	fprintf(stderr, "\n");
+	if (!g_cmdarg_said) g_cmdarg_said = g_strdup_vprintf(fmt, ap);
 }
 
 static void serve_cmdarg_err_cont(const char *fmt, va_list ap)
@@ -2875,6 +3087,177 @@ static void send_hello(void)
 /* Requests for frames Pass 1 hasn't reached yet wait here. */
 static GQueue g_pending = G_QUEUE_INIT;
 
+/* ---------- the user's options ---------- */
+
+typedef struct { uint8_t kind; char *text; } option_t;
+
+/* Applies one of the app's options. NULL, or why it can't be. */
+static char *option_apply(const option_t *o)
+{
+	if (o->kind == PI_OPTION_DECODE_AS) {
+		g_clear_pointer(&g_cmdarg_said, g_free);
+		if (decode_as_command_option(o->text)) return NULL;
+		return g_cmdarg_said ? g_steal_pointer(&g_cmdarg_said) : g_strdup("it isn't a Decode As rule");
+	}
+	char *err = NULL, *text = g_strdup(o->text); /* it writes in it */
+	const prefs_set_pref_e r = prefs_set_pref(text, &err);
+	g_free(text);
+	if (r == PREFS_SET_OK) { g_free(err); return NULL; }
+	if (err) return err;
+	return g_strdup(r == PREFS_SET_NO_SUCH_PREF ? "there is no such preference" :
+			r == PREFS_SET_OBSOLETE ? "this preference no longer exists" : "it can't have this value");
+}
+
+/* What OPTIONS says; false if it isn't there. */
+static bool options_read(GArray *out)
+{
+	uint8_t hdr[4];
+	if (!read_exact(hdr, 4)) return false;
+	const uint32_t len = rd_u32(hdr);
+	if (len < 5 || len > (64u << 20)) return false;
+	uint8_t *body = g_malloc(len);
+	bool ok = read_exact(body, len) && body[0] == PI_REQ_OPTIONS;
+	size_t at = 5;
+	const uint32_t n = ok ? rd_u32(body + 1) : 0;
+	for (uint32_t i = 0; ok && i < n; i++) {
+		ok = len - at >= 5;
+		if (!ok) break;
+		option_t o = { body[at], NULL };
+		const uint32_t l = rd_u32(body + at + 1);
+		at += 5;
+		ok = len - at >= l;
+		if (!ok) break;
+		o.text = g_strndup((const char *)body + at, l);
+		at += l;
+		g_array_append_val(out, o);
+	}
+	g_free(body);
+	return ok;
+}
+
+static void put_enum(buf_t *b, const enum_val_t *v)
+{
+	const size_t pos = b->len;
+	uint32_t n = 0;
+	put_u32(b, 0);
+	for (; v && v->name; v++, n++) {
+		put_str(b, v->name);
+		put_str(b, v->description);
+	}
+	put_u32_at(b, pos, n);
+}
+
+static void put_table(buf_t *b, uat_t *u)
+{
+	put_u32(b, u->ncols);
+	for (unsigned i = 0; i < u->ncols; i++) {
+		const uat_field_t *f = &u->fields[i];
+		put_str(b, f->title);
+		put_str(b, f->desc);
+		put_u8(b, (uint8_t)f->mode);
+		const size_t pos = b->len;
+		uint32_t n = 0;
+		put_u32(b, 0);
+		/* A row says the string, not the number. */
+		for (const value_string *v = f->mode == PT_TXTMOD_ENUM ? f->fld_data : NULL; v && v->strptr; v++, n++) {
+			put_str(b, v->strptr);
+			put_str(b, v->strptr);
+		}
+		put_u32_at(b, pos, n);
+	}
+	put_u32(b, u->raw_data->len);
+	for (unsigned k = 0; k < u->raw_data->len; k++)
+		for (unsigned i = 0; i < u->ncols; i++) {
+			char *s = uat_fld_tostr(UAT_INDEX_PTR(u, k), &u->fields[i]);
+			put_str(b, s);
+			g_free(s);
+		}
+}
+
+typedef struct { buf_t *b; const module_t *module; uint32_t n; } describe_t;
+
+static unsigned describe_pref(pref_t *pref, void *data)
+{
+	describe_t *d = data;
+	const int type = prefs_get_type(pref);
+	uat_t *u = NULL;
+	switch (type) {
+	case PREF_STATIC_TEXT: case PREF_COLOR: case PREF_CUSTOM: return 0;
+	case PREF_UAT:
+		u = prefs_get_uat_value(pref);
+		if (!u || !u->fields) return 0;
+		break;
+	default: break;
+	}
+	char *name = u ? g_strdup_printf("uat:%s", u->filename)
+		       : g_strdup_printf("%s.%s", d->module->name, prefs_get_name(pref));
+	put_str(d->b, name);
+	g_free(name);
+	put_str(d->b, prefs_get_title(pref));
+	put_str(d->b, prefs_get_description(pref));
+	put_u8(d->b, (uint8_t)type);
+	const pref_source_t of[] = { pref_current, pref_default };
+	for (int i = 0; i < 2; i++) {
+		char *s = u || type == PREF_PASSWORD ? NULL : prefs_pref_to_str(pref, of[i]);
+		put_str(d->b, s);
+		g_free(s);
+	}
+	put_enum(d->b, type == PREF_ENUM || type == PREF_PROTO_TCP_SNDAMB_ENUM ? prefs_get_enumvals(pref) : NULL);
+	if (u) put_table(d->b, u);
+	d->n++;
+	return 0;
+}
+
+static unsigned describe_module(module_t *m, void *data)
+{
+	describe_t *all = data;
+	/* These are of Wireshark's own windows. */
+	static const char *const OWN[] = { "gui", "capture", "console", "extcap" };
+	for (size_t i = 0; i < G_N_ELEMENTS(OWN); i++)
+		if (m == prefs_find_module(OWN[i])) return 0;
+	buf_t *b = all->b;
+	const size_t start = b->len;
+	put_str(b, m->name);
+	put_str(b, m->title);
+	put_str(b, m->parent ? m->parent->title : "");
+	const size_t pos = b->len;
+	put_u32(b, 0);
+	describe_t d = { b, m, 0 };
+	prefs_pref_foreach(m, describe_pref, &d);
+	if (d.n == 0) {
+		g_byte_array_set_size(b, (guint)start);
+		return 0;
+	}
+	put_u32_at(b, pos, d.n);
+	all->n++;
+	return 0;
+}
+
+/* --describe: which of the options can't be, and every preference there is. */
+static void describe(const GArray *options)
+{
+	buf_t *b = msg_begin(PI_MSG_PREFS);
+	size_t pos = b->len;
+	uint32_t n = 0;
+	put_u32(b, 0);
+	for (unsigned i = 0; i < options->len; i++) {
+		char *why = option_apply(&g_array_index(options, option_t, i));
+		if (!why) continue;
+		put_u32(b, i);
+		put_str(b, why);
+		g_free(why);
+		n++;
+	}
+	put_u32_at(b, pos, n);
+	prefs_apply_all();
+	pos = b->len;
+	put_u32(b, 0);
+	describe_t d = { b, NULL, 0 };
+	prefs_modules_foreach(prefs_get_module_tree(), describe_module, &d);
+	put_u32_at(b, pos, d.n);
+	msg_send(b);
+}
+
 static bool handle(request_t *r, uint32_t *available)
 {
 	switch (r->type) {
@@ -2885,6 +3268,7 @@ static bool handle(request_t *r, uint32_t *available)
 	case PI_REQ_BYTES:
 	case PI_REQ_VALUE:
 	case PI_REQ_ABOUT:
+	case PI_REQ_DECODE_AS:
 	case PI_REQ_FIELD_AT:
 	case PI_REQ_FIND_FIELD:
 		if (!g_peek && (r->frame == 0 || r->frame > cf.count)) {
@@ -2900,6 +3284,8 @@ static bool handle(request_t *r, uint32_t *available)
 			serve_value(r);
 		} else if (r->type == PI_REQ_ABOUT) {
 			serve_about(r);
+		} else if (r->type == PI_REQ_DECODE_AS) {
+			serve_decode_as(r);
 		} else if (r->type == PI_REQ_FIELD_AT) {
 			serve_field_at(r);
 		} else if (r->type == PI_REQ_FIND_FIELD) {
@@ -2915,6 +3301,7 @@ static bool handle(request_t *r, uint32_t *available)
 	case PI_REQ_FOLLOW: serve_follow(r); break;
 	case PI_REQ_MARK: serve_mark(r); break;
 	case PI_REQ_ROWS: serve_rows(r); break;
+	case PI_REQ_CELLS: serve_cells(r); break;
 	case PI_REQ_PROTOS: index_load(r); break;
 	case PI_REQ_CANCEL: break; /* handled by the reader thread */
 	case PI_REQ_QUIT: return false;
@@ -3022,6 +3409,7 @@ packetide_serve_main(int argc, char *argv[])
 	const char *pcap_path = NULL;
 	const char *crumb_path = NULL;
 	GSList *prefs_o = NULL;
+	bool with_options = false, describing = false;
 	g_skip = g_hash_table_new(g_direct_hash, g_direct_equal);
 	g_skip_visited = g_hash_table_new(g_direct_hash, g_direct_equal);
 	/* The breadcrumb first, so even an early failure leaves a deliberate-exit mark. */
@@ -3040,6 +3428,10 @@ packetide_serve_main(int argc, char *argv[])
 			if (ws_strtou32(argv[++i], NULL, &f)) g_hash_table_add(g_skip_visited, GUINT_TO_POINTER(f));
 		} else if (strcmp(argv[i], "--live") == 0) {
 			g_live = true;
+		} else if (strcmp(argv[i], "--options") == 0) {
+			with_options = true;
+		} else if (strcmp(argv[i], "--describe") == 0) {
+			describing = true;
 		} else if (strcmp(argv[i], "--peek") == 0) {
 			g_peek = true;
 		} else if (strcmp(argv[i], "--no-shortcuts") == 0) {
@@ -3061,8 +3453,9 @@ packetide_serve_main(int argc, char *argv[])
 			return deliberate_exit(WS_EXIT_INVALID_OPTION);
 		}
 	}
-	if (pcap_path == NULL) {
-		fprintf(stderr, "usage: packetide-worker --serve <capture> [--breadcrumb <file>] [--skip N]... [--emit-from N] [-o pref:value]...\n");
+	if (pcap_path == NULL && !describing) {
+		fprintf(stderr, "usage: packetide-worker --serve <capture> [--breadcrumb <file>] [--skip N]... [--emit-from N] [-o pref:value]... [--options]\n"
+				"       packetide-worker --serve --describe [--options]\n");
 		return deliberate_exit(WS_EXIT_INVALID_OPTION);
 	}
 #ifdef _WIN32
@@ -3117,6 +3510,13 @@ packetide_serve_main(int argc, char *argv[])
 	char *sock_err = ws_init_sockets();
 	if (sock_err) { fprintf(stderr, "ws_init_sockets: %s\n", sock_err); g_free(sock_err); return deliberate_exit(WS_EXIT_INIT_FAILED); }
 
+	/* Not on the command line, where every program could read the user's keys. */
+	GArray *options = g_array_new(FALSE, FALSE, sizeof(option_t));
+	if (with_options && !options_read(options)) {
+		fprintf(stderr, "packetide-worker: the options didn't come\n");
+		return deliberate_exit(WS_EXIT_INVALID_OPTION);
+	}
+
 	timestamp_set_type(TS_RELATIVE);
 	timestamp_set_seconds_type(TS_SECONDS_DEFAULT);
 
@@ -3145,6 +3545,22 @@ packetide_serve_main(int argc, char *argv[])
 			g_free(errmsg);
 			return deliberate_exit(WS_EXIT_INVALID_OPTION);
 		}
+	}
+	if (describing) {
+		describe(options);
+		return deliberate_exit(0);
+	}
+	/* One that can't be is said, and the rest are used. */
+	for (unsigned i = 0; i < options->len; i++) {
+		const option_t *o = &g_array_index(options, option_t, i);
+		char *why = option_apply(o);
+		if (!why) continue;
+		/* Its value may be a secret. */
+		const char *colon = o->kind == PI_OPTION_PREF ? strchr(o->text, ':') : NULL;
+		if (colon && g_str_has_prefix(o->text, "uat:")) colon = strchr(colon + 1, ':');
+		notice(g_strdup_printf("%s %.*s isn't used: %s", o->kind == PI_OPTION_PREF ? "The preference" : "The Decode As rule",
+				       colon ? (int)(colon - o->text) : (int)strlen(o->text), o->text, why));
+		g_free(why);
 	}
 	prefs_apply_all();
 

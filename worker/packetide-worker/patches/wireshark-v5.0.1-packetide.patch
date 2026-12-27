@@ -2,7 +2,7 @@ diff --git a/CMakeLists.txt b/CMakeLists.txt
 index aff609e..191c4d1 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -3687,6 +3687,39 @@ if(BUILD_dftest)
+@@ -3687,6 +3687,41 @@ if(BUILD_dftest)
  	)
  endif()
  
@@ -10,6 +10,7 @@ index aff609e..191c4d1 100644
 +	app/wireshark_flavor.c
 +	${CMAKE_SOURCE_DIR}/../src/worker_main.c
 +	${CMAKE_SOURCE_DIR}/../src/serve.c
++	ui/decode_as_utils.c
 +)
 +set_extra_executable_properties(packetide-worker "Executables")
 +target_include_directories(packetide-worker PRIVATE
@@ -27,6 +28,7 @@ index aff609e..191c4d1 100644
 +	app/wireshark_flavor.c
 +	${CMAKE_SOURCE_DIR}/../src/worker_main.c
 +	${CMAKE_SOURCE_DIR}/../src/serve.c
++	ui/decode_as_utils.c
 +)
 +set_extra_executable_properties(packetide-worker-test "Executables")
 +target_include_directories(packetide-worker-test PRIVATE

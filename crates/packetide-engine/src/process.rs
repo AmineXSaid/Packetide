@@ -82,16 +82,15 @@ pub fn is_deliberate_exit(status: &std::process::ExitStatus) -> bool {
 pub fn spawn(
     worker: &Path,
     args: &[OsString],
-    log: &Path,
+    log: Option<&Path>,
 ) -> io::Result<(WorkerProc, BufReader<ChildStdout>)> {
     let mut cmd = Command::new(worker);
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(
-            File::create(log)
-                .map(Stdio::from)
-                .unwrap_or_else(|_| Stdio::null()),
+            log.and_then(|l| File::create(l).ok())
+                .map_or_else(Stdio::null, Stdio::from),
         );
     if let Some(dir) = worker.parent() {
         cmd.current_dir(dir);
