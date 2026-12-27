@@ -6,6 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::model::{BLOCK_ROWS, Capture};
+use crate::options;
+use crate::panes::packet_table::{OWN, title};
 use crate::settings::{self, TimeFormat};
 
 pub const NO: usize = 0;
@@ -46,7 +48,7 @@ impl Sort {
     }
 
     pub fn needs_text(self) -> bool {
-        matches!(self.col, SRC | DST | PROTOCOL | INFO)
+        matches!(self.col, SRC | DST | PROTOCOL | INFO) || self.col >= OWN
     }
 
     pub fn max_rows(self) -> u64 {
@@ -135,6 +137,15 @@ pub fn sort(
     if by.col == NO {
         return Ok(Some(Order::Reversed(count)));
     }
+    if by.col >= OWN {
+        let Some(keys) = own_texts(c, shown, count, by.col - OWN, progress)? else {
+            return Ok(None);
+        };
+        return Ok(Some(match numbers(&keys) {
+            Some(n) => Order::by(&n, by.desc),
+            None => Order::by(&keys, by.desc),
+        }));
+    }
     if by.needs_text() {
         let keys = texts(c, shown, count, by.col, progress)?;
         return Ok(keys.map(|k| Order::by(&k, by.desc)));
@@ -182,6 +193,74 @@ pub fn sort(
         return Err(format!("only {end} packets could be read"));
     }
     Ok(Some(Order::by(&keys, by.desc)))
+}
+
+/// What the user's own column `own` says for each packet shown.
+fn own_texts(
+    c: &Capture,
+    shown: Option<&[u64]>,
+    count: u64,
+    own: usize,
+    progress: &Progress,
+) -> Result<Option<Vec<String>>, String> {
+    let (Some(d), Some(column)) = (c.dissection(), options::get().columns.get(own).cloned()) else {
+        return Ok(Some(vec![String::new(); count as usize]));
+    };
+    let field = [column.field];
+    let mut keys = Vec::with_capacity(count as usize);
+    while (keys.len() as u64) < count {
+        let at = keys.len() as u64;
+        if !progress.at(at, count) {
+            return Ok(None);
+        }
+        let frames: Vec<u64> = (at..count.min(at + TEXT_ROWS))
+            .map(|row| shown.map_or(row, |s| s[row as usize]))
+            .collect();
+        let rows = d
+            .engine
+            .cells(&frames, &field, Duration::from_secs(60))
+            .map_err(|e| e.to_string())?
+            .ok_or("the dissection isn't complete")?;
+        if rows.len() != frames.len() {
+            return Err("some packets are missing".into());
+        }
+        keys.extend(rows.into_iter().map(|mut r| r.pop().unwrap_or_default()));
+    }
+    Ok(Some(keys))
+}
+
+/// A number, to be sorted as one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Num(f64);
+impl Eq for Num {}
+impl PartialOrd for Num {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Num {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+/// `texts` as numbers (the first of several in one), if that is what they all are. Those
+/// without come first.
+fn numbers(texts: &[String]) -> Option<Vec<Option<Num>>> {
+    let one = |t: &String| {
+        let t = t.split(',').next().unwrap_or("").trim();
+        if t.is_empty() {
+            return Some(None);
+        }
+        let n = match t.strip_prefix("0x") {
+            Some(hex) => u64::from_str_radix(hex, 16).ok()? as f64,
+            // Not "inf", nor "nan".
+            None if t.ends_with(|c: char| c.is_ascii_digit()) => t.parse().ok()?,
+            None => return None,
+        };
+        Some(Some(Num(n)))
+    };
+    texts.iter().map(one).collect()
 }
 
 /// The text of `col` for each packet shown, as the list shows it with the whole file known.
@@ -251,7 +330,7 @@ pub fn never(c: &Arc<Capture>, by: Sort) -> Option<String> {
     (failed && !d.is_busy() && !d.engine.session_done()).then(|| {
         format!(
             "The list can't be sorted by {}: the dissection stopped.",
-            crate::panes::packet_table::COLS[by.col].0
+            title(by.col)
         )
     })
 }
@@ -277,6 +356,21 @@ mod tests {
         assert!(len.clicked(LENGTH).desc);
         assert!(!len.clicked(LENGTH).clicked(LENGTH).desc);
         assert!(s.clicked(NO).desc && s.clicked(NO).clicked(NO).is_natural());
+    }
+
+    #[test]
+    fn numbers_are_sorted_as_numbers() {
+        let n = |t: &[&str]| {
+            let t: Vec<String> = t.iter().map(|t| t.to_string()).collect();
+            numbers(&t).map(|n| n.iter().map(|n| n.map(|n| n.0)).collect::<Vec<_>>())
+        };
+        assert_eq!(
+            n(&["10", "", "9,80", "0x0b", "-1.5"]),
+            Some(vec![Some(10.0), None, Some(9.0), Some(11.0), Some(-1.5)])
+        );
+        assert_eq!(n(&["10", "10.0.0.1"]), None);
+        assert_eq!(n(&["inf"]), None);
+        assert!(Some(Num(9.0)) < Some(Num(10.0)) && None < Some(Num(-1.0)));
     }
 
     #[test]

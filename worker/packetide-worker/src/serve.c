@@ -263,9 +263,9 @@ static gpointer reader_thread(gpointer data _U_)
 			break;
 		}
 		case PI_REQ_CELLS:
-			NEED(4); r->req = rd_u32(p);
-			r->blob_len = (uint32_t)(left - 4);
-			r->blob = g_memdup2(p + 4, r->blob_len);
+			NEED(5); r->req = rd_u32(p); r->node = p[4];
+			r->blob_len = (uint32_t)(left - 5);
+			r->blob = g_memdup2(p + 5, r->blob_len);
 			break;
 		case PI_REQ_MARK:
 			NEED(6); r->node = p[0]; r->offset = p[1]; r->frame = rd_u32(p + 2);
@@ -1481,6 +1481,12 @@ static void serve_cells(const request_t *r)
 		epan_dissect_run(edt, cf.cd_t, &rec, fd, columns_for_rules());
 		for (uint32_t i = 0; i < m; i++) {
 			text[0] = '\0';
+			if (cols[i] && r->node) {
+				char *filter = packetide_custom_filter(edt, cols[i]);
+				put_str(b, filter);
+				g_free(filter);
+				continue;
+			}
 			if (cols[i]) packetide_custom_text(edt, cols[i], text, (int)sizeof text);
 			put_str(b, text);
 		}

@@ -44,7 +44,8 @@ enum {
 	                               FILTER_DONE */
 	PI_REQ_MARK = 0x11,         /* u8 what (0 marks, 1 time references), u8 on, u32 n, n x (u32 first,
 	                               u32 last frame); references are set one at a time (first == last) */
-	PI_REQ_CELLS = 0x12,        /* u32 req, u32 n, n x u32 frame (that SLICEs have covered), u32 n,
+	PI_REQ_CELLS = 0x12,        /* u32 req, u8 1 for filters that find the packet by what the
+	                               columns show, instead of that; u32 n, n x u32 frame (that SLICEs have covered), u32 n,
 	                               n x str field or expression: what custom columns show */
 	PI_REQ_DECODE_AS = 0x13,    /* u32 req, u32 frame, u64 file_off: what Decode As can change about it */
 	PI_REQ_OPTIONS = 0x14,      /* u32 n, n x (u8 kind (PI_OPTION_*), str): the first message, and only

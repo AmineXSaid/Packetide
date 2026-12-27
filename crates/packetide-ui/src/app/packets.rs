@@ -4,8 +4,10 @@
 use packetide_engine::{About, FindIn, MarkKind, Search};
 
 use super::*;
+use crate::options;
 use crate::panes::hex_view::{self, CopyAs};
 use crate::panes::order;
+use crate::panes::packet_table::OWN;
 use crate::settings::TimeFormat;
 use crate::timefmt;
 
@@ -240,7 +242,7 @@ impl Shell {
             What::Focused | What::Text | What::Csv => {
                 let texts = {
                     let s = self.table.read(cx).state.borrow();
-                    s.selected.map(|f| s.texts(f))
+                    s.selected.map(|f| s.row_texts(f))
                 };
                 if let Some(t) = texts {
                     let csv_ = what == What::Csv;
@@ -291,12 +293,13 @@ impl Shell {
         let d = c.dissection();
         cx.spawn(async move |this, cx| {
             let about = cx
-                .background_spawn(
-                    async move { d?.engine.about(f, peek, Duration::from_secs(60)).ok() },
-                )
+                .background_spawn(async move {
+                    Some(about_cell(&*d?, f, peek, col, Duration::from_secs(60)))
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                let filter = this.cell_filter(f, col, &about.unwrap_or_default(), cx);
+                let (about, own) = about.unwrap_or_default();
+                let filter = this.cell_filter(f, col, &about, own, cx);
                 if !filter.is_empty() {
                     cx.write_to_clipboard(ClipboardItem::new_string(filter));
                 }
@@ -305,8 +308,19 @@ impl Shell {
         .detach();
     }
 
-    /// The filter for what column `col` says of packet `f`; empty for none.
-    pub(super) fn cell_filter(&self, f: u64, col: usize, about: &About, cx: &App) -> String {
+    /// The filter for what column `col` says of packet `f`; empty for none. `own` is the one
+    /// for a column of the user's.
+    pub(super) fn cell_filter(
+        &self,
+        f: u64,
+        col: usize,
+        about: &About,
+        own: String,
+        cx: &App,
+    ) -> String {
+        if col >= OWN {
+            return own;
+        }
         let value = self.table.read(cx).state.borrow().texts(f)[col].clone();
         let own = |field: &str| match value.as_str() {
             "" | "-" => String::new(),
@@ -339,6 +353,25 @@ impl Shell {
             _ => about.columns[3].clone(),
         }
     }
+}
+
+/// What the worker has to say about packet `f`, and the filter for what the user's own column
+/// `col` says of it.
+pub(super) fn about_cell(
+    d: &Dissection,
+    f: u64,
+    peek: Option<u64>,
+    col: usize,
+    wait: Duration,
+) -> (About, String) {
+    let Ok(about) = d.engine.about(f, peek, wait) else {
+        return Default::default();
+    };
+    let own = (col.checked_sub(OWN))
+        .and_then(|i| options::get().columns.get(i).cloned())
+        .and_then(|c| d.engine.cell_filters(f, &[c.field], wait).ok()?)
+        .and_then(|mut all| all.pop());
+    (about, own.unwrap_or_default())
 }
 
 /// The next packet after `f` that `filter` matches and `shown` has, or the one before it,

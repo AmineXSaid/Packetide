@@ -130,6 +130,12 @@ WS_DLL_PUBLIC bool packetide_dense_is_postdissector(int32_t dense);
  */
 WS_DLL_PUBLIC void packetide_custom_text(struct epan_dissect *edt, GSList *fields, char *text, int size);
 
+/**
+ * A filter that finds the packet by what such a column shows for it. NULL if there is none,
+ * else to be freed with g_free().
+ */
+WS_DLL_PUBLIC char *packetide_custom_filter(struct epan_dissect *edt, GSList *fields);
+
 #ifdef __cplusplus
 }
 #endif

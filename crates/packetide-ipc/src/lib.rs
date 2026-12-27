@@ -164,9 +164,10 @@ pub enum Request {
         runs: Vec<(u32, u32)>,
     },
     /// What custom columns show for `frames`: each of `columns` is a field, several with `||`
-    /// between them, or an expression.
+    /// between them, or an expression. With `filters`, a filter for each of these texts.
     Cells {
         req: u32,
+        filters: bool,
         frames: Vec<u32>,
         columns: Vec<String>,
     },
@@ -898,11 +899,12 @@ impl Request {
             }
             Request::Cells {
                 req,
+                filters,
                 frames,
                 columns,
             } => {
                 let mut w = W::new(tag::CELLS);
-                w.u32(*req).u32(frames.len() as u32);
+                w.u32(*req).u8(*filters as u8).u32(frames.len() as u32);
                 for f in frames {
                     w.u32(*f);
                 }
@@ -1029,6 +1031,7 @@ impl Request {
             tag::CANCEL => Request::Cancel { req: c.u32()? },
             tag::CELLS => Request::Cells {
                 req: c.u32()?,
+                filters: c.u8()? != 0,
                 frames: c.list(4, |c| c.u32())?,
                 columns: c.list(4, |c| c.str())?,
             },

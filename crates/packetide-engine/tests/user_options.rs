@@ -239,6 +239,12 @@ fn custom_columns_say_what_tsharks_do() {
         let frames: Vec<u64> = (0..e.rows()).collect();
         let columns = columns.map(String::from);
         let rows = e.cells(&frames, &columns, T).unwrap().unwrap();
+        // Every filter finds its packet.
+        let filters = e.cell_filters(0, &columns, T).unwrap().unwrap();
+        for (f, text) in filters.iter().zip(&rows[0]) {
+            assert!(!f.is_empty() || text.is_empty(), "{name}: {filters:?}");
+            assert!(f.is_empty() || run_filter(&e, f).0.contains(&0), "{f}");
+        }
         // Any packets, in any order.
         let some = e
             .cells(&[e.rows() - 1, 0], &columns[..2], T)

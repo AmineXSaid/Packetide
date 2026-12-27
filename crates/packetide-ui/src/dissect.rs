@@ -25,6 +25,10 @@ const MAX_FINAL_CHUNKS: usize = 1024;
 /// Chunks waiting at most; after a fast scroll only the newest matter.
 const MAX_FINAL_QUEUE: usize = 256;
 
+/// Packets whose own columns are made together, and kept at most.
+const CELLS: usize = 64;
+const MAX_CELL_ROWS: usize = 16 * 1024;
+
 /// How often the overview looks for more packets with their color, while they get it.
 const OVERVIEW_EVERY: Duration = Duration::from_millis(500);
 
@@ -71,6 +75,20 @@ struct OverviewSlot {
     done: Option<Arc<Overview>>,
 }
 
+/// What the user's own columns say, by packet.
+#[derive(Default)]
+struct CellTable {
+    columns: Arc<Vec<String>>,
+    rows: HashMap<u64, Arc<Vec<String>>>,
+    /// Those of `rows` made before the whole file was read. Shown until they are replaced.
+    early: HashSet<u64>,
+    /// Asked for, the newest last.
+    wanted: Vec<u64>,
+    /// Being made now.
+    pending: HashSet<u64>,
+    epoch: u64,
+}
+
 struct ColTable {
     blocks: BlockCache<ColBlock>,
     pending: HashSet<u64>,
@@ -85,6 +103,8 @@ pub struct Dissection {
     tx: mpsc::Sender<u64>,
     finals: Mutex<FinalTable>,
     final_tx: mpsc::Sender<u64>,
+    cells: Mutex<CellTable>,
+    cell_tx: mpsc::Sender<()>,
     overview: Mutex<OverviewSlot>,
     wake: Arc<dyn Fn() + Send + Sync>,
 }
@@ -112,6 +132,7 @@ impl Dissection {
         cfg.live = live;
         cfg.start_paused = live;
         cfg.memory = crate::settings::get().memory.into();
+        cfg.options = crate::options::get().for_engine();
         // To see what happens on a computer with less memory (in MB).
         cfg.memory_limit = std::env::var("PACKETIDE_MEMORY_LIMIT")
             .ok()
@@ -127,12 +148,20 @@ impl Dissection {
         }));
         let (tx, rx) = mpsc::channel::<u64>();
         let (final_tx, final_rx) = mpsc::channel::<u64>();
+        let (cell_tx, cell_rx) = mpsc::channel::<()>();
+        let own = crate::options::get();
+        let own = own.columns.iter().map(|c| c.field.clone());
         let me = Arc::new(Self {
             engine,
             table,
             tx,
             finals: Mutex::default(),
             final_tx,
+            cells: Mutex::new(CellTable {
+                columns: Arc::new(own.collect()),
+                ..Default::default()
+            }),
+            cell_tx,
             overview: Mutex::default(),
             wake: Arc::clone(&wake),
         });
@@ -141,6 +170,11 @@ impl Dissection {
         std::thread::Builder::new()
             .name("final-rows".into())
             .spawn(move || final_loop(weak, final_rx, final_wake))?;
+        let weak = Arc::downgrade(&me);
+        let cell_wake = Arc::clone(&wake);
+        std::thread::Builder::new()
+            .name("own-columns".into())
+            .spawn(move || cell_loop(weak, cell_rx, cell_wake))?;
         let weak = Arc::downgrade(&me);
         std::thread::Builder::new()
             .name("col-blocks".into())
@@ -262,6 +296,105 @@ impl Dissection {
             let _ = self.final_tx.send(chunk);
         }
         have.map(|chunk| Final { chunk, at })
+    }
+
+    /// The user's own columns are these now.
+    pub fn set_columns(&self, columns: Vec<String>) {
+        let mut t = self.cells.lock().unwrap();
+        if *t.columns != columns {
+            *t = CellTable {
+                columns: Arc::new(columns),
+                epoch: t.epoch,
+                ..Default::default()
+            };
+        }
+    }
+
+    /// What the user's own columns say for `frame`, if known; otherwise asks for it. Made again
+    /// once the whole file is read.
+    pub fn cells(&self, frame: u64) -> Option<Arc<Vec<String>>> {
+        let done = self.engine.session_done();
+        let reached = done && frame < self.engine.rows() || frame < self.engine.dissected();
+        let mut t = self.cells.lock().unwrap();
+        if t.columns.is_empty() {
+            return None;
+        }
+        let epoch = self.engine.epoch();
+        if t.epoch != epoch {
+            t.rows.clear();
+            t.early.clear();
+            t.epoch = epoch;
+        }
+        let have = t.rows.get(&frame).cloned();
+        let good = have.is_some() && !(done && t.early.contains(&frame));
+        if !good && reached && t.pending.insert(frame) {
+            t.wanted.push(frame);
+            let _ = self.cell_tx.send(());
+        }
+        have
+    }
+}
+
+/// Makes the rows [`Dissection::cells`] asked for, newest first.
+fn cell_loop(weak: Weak<Dissection>, rx: mpsc::Receiver<()>, wake: Arc<dyn Fn() + Send + Sync>) {
+    while rx.recv().is_ok() {
+        // One for each row asked for: a request takes many of them.
+        while rx.try_recv().is_ok() {}
+        loop {
+            let Some(d) = weak.upgrade() else { return };
+            let (columns, frames, epoch) = {
+                let mut t = d.cells.lock().unwrap();
+                if t.wanted.len() > MAX_FINAL_QUEUE {
+                    // Scrolled past: asked for again if they come back into view.
+                    let old = t.wanted.len() - MAX_FINAL_QUEUE;
+                    let old: Vec<u64> = t.wanted.drain(..old).collect();
+                    old.iter().for_each(|f| {
+                        t.pending.remove(f);
+                    });
+                }
+                let from = t.wanted.len().saturating_sub(CELLS);
+                (t.columns.clone(), t.wanted.split_off(from), t.epoch)
+            };
+            if frames.is_empty() {
+                break;
+            }
+            let early = !d.engine.session_done();
+            let r = d.engine.cells(&frames, &columns, Duration::from_secs(30));
+            let mut t = d.cells.lock().unwrap();
+            if !Arc::ptr_eq(&t.columns, &columns) {
+                // Other columns now: `pending` is already theirs.
+                continue;
+            }
+            frames.iter().for_each(|f| {
+                t.pending.remove(f);
+            });
+            let failed = r.is_err();
+            if let Ok(Some(rows)) = r
+                && t.epoch == epoch
+                && d.engine.epoch() == epoch
+            {
+                if t.rows.len() > MAX_CELL_ROWS {
+                    t.rows.clear();
+                    t.early.clear();
+                }
+                for (f, row) in frames.into_iter().zip(rows) {
+                    t.rows.insert(f, Arc::new(row));
+                    if early {
+                        t.early.insert(f);
+                    } else {
+                        t.early.remove(&f);
+                    }
+                }
+            }
+            drop(t);
+            drop(d);
+            if failed {
+                // As in `final_loop`.
+                std::thread::sleep(Duration::from_millis(200));
+            } else {
+                wake();
+            }
+        }
     }
 }
 

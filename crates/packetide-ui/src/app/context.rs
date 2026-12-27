@@ -5,6 +5,7 @@
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use packetide_engine::About;
 
+use super::packets::about_cell;
 use super::stream::follow_menu;
 use super::*;
 use crate::panes::hex_view::{self, CopyAs};
@@ -182,7 +183,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn open_context(
+    pub(super) fn open_context(
         &mut self,
         at: Point<Pixels>,
         window: &mut Window,
@@ -238,7 +239,7 @@ impl Shell {
         let (d, peek) = (c.dissection(), c.peek_offset(&e));
         cx.spawn_in(window, async move |this, cx| {
             let about = cx
-                .background_spawn(async move { d?.engine.about(f, peek, ANSWER).ok() })
+                .background_spawn(async move { Some(about_cell(&*d?, f, peek, col, ANSWER)) })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 // The list may show another file by now, or another packet be selected.
@@ -256,14 +257,16 @@ impl Shell {
         &mut self,
         f: u64,
         col: usize,
-        about: About,
+        (about, own): (About, String),
         at: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let texts = self.table.read(cx).state.borrow().texts(f);
-        let value = texts[col].clone();
-        let filter = self.cell_filter(f, col, &about, cx);
+        let (texts, value) = {
+            let s = self.table.read(cx).state.borrow();
+            (s.row_texts(f), s.texts(f)[col].clone())
+        };
+        let filter = self.cell_filter(f, col, &about, own, cx);
         let (marked, reference) = {
             let s = self.table.read(cx).state.borrow();
             (s.marked.has(f), s.marked.is_ref(f))
@@ -306,7 +309,9 @@ impl Shell {
                     .item(copy("As Filter", Some(filter.clone())))
             })
             .separator()
-            .item(item("Decode As…", false, |_, _| {}))
+            .item(item("Decode As…", true, |window, cx| {
+                window.dispatch_action(Box::new(DecodePacketAs), cx)
+            }))
         });
     }
 
@@ -371,6 +376,15 @@ impl Shell {
                         .item(all("Expand All", true))
                         .item(all("Collapse All", false))
                         .separator();
+                    let (to, name, field) = (shell.clone(), label.clone(), abbrev.clone());
+                    let m = m.item(item(
+                        "Apply as Column",
+                        // A line of text alone is no field.
+                        !matches!(field.as_str(), "" | "text"),
+                        move |window, cx| {
+                            let _ = to.update(cx, |s, cx| s.add_column(&name, &field, window, cx));
+                        },
+                    ));
                     let m = filter_menus(m, &shell, &filter, &current, window, cx);
                     let m = conversation_menu(m, &shell, conversations, window, cx).separator();
                     // Without the whole value it is asked for again, with more patience.

@@ -86,6 +86,7 @@ fn every_request_and_message_round_trips() {
         },
         Request::Cells {
             req: 7,
+            filters: true,
             frames: vec![1, 900],
             columns: vec!["tcp.port".into(), "udp.port || frame.len + 1".into()],
         },

@@ -16,6 +16,7 @@ use packetide_core::reltime::RelTime;
 
 use crate::dissect::Overview;
 use crate::model::{BLOCK_ROWS, Capture, link_type_name};
+use crate::options;
 use crate::panes::marked::{self, Marked};
 use crate::panes::order::{self, Order, Sort};
 use crate::panes::related::{self, Related};
@@ -51,6 +52,32 @@ pub const COLS: [(&str, bool, f32); 8] = [
     ("Length", true, 64.0),
     ("Info", false, 0.0),
 ];
+/// The fixed columns' number. The user's own ones count on from there, and are shown before Info.
+pub const OWN: usize = COLS.len();
+
+/// The title of column `i`.
+pub fn title(i: usize) -> String {
+    match i.checked_sub(OWN) {
+        None => COLS[i].0.into(),
+        Some(own) => options::get()
+            .columns
+            .get(own)
+            .map_or_else(String::new, |c| c.title.clone()),
+    }
+}
+
+/// The columns from left to right, `own` of them the user's.
+fn in_order(own: usize) -> impl DoubleEndedIterator<Item = usize> + Clone {
+    (0..order::INFO).chain(OWN..OWN + own).chain([order::INFO])
+}
+
+/// One of the user's own columns.
+struct Own {
+    title: String,
+    /// Its width was found from what it says.
+    fitted: bool,
+}
+
 /// Left of a column's title when the list is sorted by it.
 const ARROW_W: f32 = 12.0;
 /// The No. column also holds the row's markers.
@@ -168,10 +195,11 @@ pub struct TableState {
     over_scrollbar: bool,
     /// Row under the pointer.
     hovered: Option<u64>,
+    own: Vec<Own>,
     /// Column widths at the current text size; Info takes the rest.
-    widths: [f32; 7],
+    widths: Vec<f32>,
     /// The user chose the width: it is no longer changed for them.
-    sized: [bool; 7],
+    sized: Vec<bool>,
     /// How far the columns are scrolled to the left, and how far they can be.
     scroll_x: f32,
     max_x: f32,
@@ -180,7 +208,7 @@ pub struct TableState {
     /// The pointer is over an edge that can be dragged.
     over_edge: bool,
     /// Each column's left edge and width, as last painted.
-    cells: [(f32, f32); 8],
+    cells: Vec<(f32, f32)>,
     /// Column title under the pointer.
     over_title: Option<usize>,
     /// Text size the widths are for.
@@ -225,13 +253,14 @@ impl TableState {
             dragging_scrollbar: false,
             over_scrollbar: false,
             hovered: None,
-            widths: std::array::from_fn(|i| COLS[i].2),
-            sized: [false; 7],
+            own: Vec::new(),
+            widths: COLS.iter().map(|c| c.2).collect(),
+            sized: vec![false; OWN],
             scroll_x: 0.0,
             max_x: 0.0,
             resizing: None,
             over_edge: false,
-            cells: [(0.0, 0.0); 8],
+            cells: vec![(0.0, 0.0); OWN],
             over_title: None,
             widths_px: theme::tide::font::DATA_DEFAULT,
             fit: Fit::No,
@@ -276,7 +305,7 @@ impl TableState {
         (self.row_count() > by.max_rows()).then(|| {
             format!(
                 "{} can be sorted with up to {} packets shown. Filter the list first.",
-                COLS[by.col].0,
+                title(by.col),
                 crate::recents::thousands(by.max_rows()),
             )
         })
@@ -364,9 +393,64 @@ impl TableState {
         }
     }
 
-    /// What `frame`'s row says, column by column.
-    pub fn texts(&self, frame: u64) -> [String; 8] {
-        let mut out: [String; 8] = Default::default();
+    /// The user's own columns are these now.
+    pub fn columns_changed(&mut self) {
+        let now = options::get();
+        let mut old: Vec<_> = std::mem::take(&mut self.own)
+            .into_iter()
+            .zip(self.widths.split_off(OWN))
+            .zip(self.sized.split_off(OWN))
+            .map(Some)
+            .collect();
+        let k = settings::get().data_px / theme::tide::font::DATA_DEFAULT;
+        for c in &now.columns {
+            // One that was there keeps its width.
+            let had = old
+                .iter_mut()
+                .find(|o| o.as_ref().is_some_and(|((o, _), _)| o.title == c.title));
+            let ((own, w), sized) = had.and_then(Option::take).unwrap_or_else(|| {
+                let own = Own {
+                    title: c.title.clone(),
+                    fitted: false,
+                };
+                ((own, 92.0 * k), false)
+            });
+            self.own.push(own);
+            self.widths.push(w);
+            self.sized.push(sized);
+        }
+        if self.sort.col >= OWN {
+            self.unsort();
+            self.sort = Sort::default();
+        }
+        if self.col >= OWN + self.own.len() {
+            self.col = order::INFO;
+        }
+        (self.resizing, self.over_title) = (None, None);
+        // Until they are painted.
+        self.cells.resize(OWN + self.own.len(), (0.0, 0.0));
+        self.tell_columns();
+    }
+
+    /// Tells the dissection what the user's own columns are.
+    pub fn tell_columns(&self) {
+        if let Some(d) = self.capture.as_ref().and_then(|c| c.dissection()) {
+            let all = &options::get().columns;
+            d.set_columns(all.iter().map(|c| c.field.clone()).collect());
+        }
+    }
+
+    /// `texts` as the columns are, from left to right.
+    pub fn row_texts(&self, frame: u64) -> Vec<String> {
+        let mut t = self.texts(frame);
+        in_order(self.own.len())
+            .map(|i| std::mem::take(&mut t[i]))
+            .collect()
+    }
+
+    /// What `frame`'s row says, by the number of the column.
+    pub fn texts(&self, frame: u64) -> Vec<String> {
+        let mut out = vec![String::new(); OWN + self.own.len()];
         let Some((c, e)) = self
             .capture
             .as_ref()
@@ -392,6 +476,11 @@ impl TableState {
         let cols = [order::SRC, order::DST, order::PROTOCOL, order::INFO];
         for (col, text) in cols.into_iter().zip(texts) {
             out[col] = text;
+        }
+        if let Some(cells) = d.cells(frame) {
+            for (o, text) in out[OWN..].iter_mut().zip(cells.iter()) {
+                o.clone_from(text);
+            }
         }
         out
     }
@@ -421,16 +510,22 @@ impl TableState {
         self.sort = Sort::default();
         self.settled = true;
         let k = settings::get().data_px / theme::tide::font::DATA_DEFAULT;
-        self.widths = std::array::from_fn(|i| COLS[i].2 * k);
+        self.widths.truncate(OWN);
+        for (w, c) in self.widths.iter_mut().zip(COLS) {
+            *w = c.2 * k;
+        }
         self.widths_px = settings::get().data_px;
-        self.sized = [false; 7];
+        self.sized = vec![false; OWN];
+        self.own.clear();
+        self.columns_changed();
         self.scroll_x = 0.0;
         self.fit = Fit::Grow;
     }
 
     /// Sizes the columns to the rows on screen.
     pub fn fit_columns(&mut self) {
-        self.sized = [false; 7];
+        self.sized.fill(false);
+        self.own.iter_mut().for_each(|o| o.fitted = false);
         self.fit = Fit::Exact;
     }
 
@@ -445,11 +540,10 @@ impl TableState {
         if !(0.0..HEADER_H).contains(&y) {
             return None;
         }
-        let ends = self.cells[..7].iter().map(|(at, w)| at + w);
-        ends.enumerate()
-            .filter(|(_, end)| (x - end).abs() <= EDGE)
-            .map(|(i, _)| i)
-            .next_back()
+        in_order(self.own.len())
+            .rev()
+            .filter(|i| *i != order::INFO)
+            .find(|i| (x - self.cells[*i].0 - self.cells[*i].1).abs() <= EDGE)
     }
 
     fn resize(&mut self, x: Pixels) {
@@ -730,6 +824,11 @@ pub enum TableEvent {
         col: usize,
         at: Point<Pixels>,
     },
+    /// The context menu of a column's title.
+    TitleMenu {
+        col: usize,
+        at: Point<Pixels>,
+    },
     /// Why the list can't be sorted by a column.
     CantSort(String),
 }
@@ -955,6 +1054,11 @@ impl Render for PacketTable {
                     window.focus(&this.focus, cx);
                     let (row, col) = {
                         let s = this.state.borrow();
+                        if let Some(col) = s.title_at(ev.position) {
+                            cx.stop_propagation();
+                            let at = ev.position;
+                            return cx.emit(TableEvent::TitleMenu { col, at });
+                        }
                         if s.on_scrollbar(ev.position) {
                             return;
                         }
@@ -1005,7 +1109,10 @@ impl Render for PacketTable {
                             // To the text on screen, as in any list.
                             s.sized[col] = false;
                             s.widths[col] = MIN_COL;
-                            s.fit = Fit::Grow;
+                            match col.checked_sub(OWN) {
+                                Some(i) => s.own[i].fitted = false,
+                                None => s.fit = Fit::Grow,
+                            }
                         } else if let Some(b) = s.bounds {
                             let end = s.cells[col].0 + s.cells[col].1;
                             s.resizing = Some((col, f32::from(ev.position.x - b.origin.x) - end));
@@ -1199,19 +1306,22 @@ impl Element for TableElement {
         if !s.sized[0] {
             s.widths[0] = s.widths[0].max(fit_width(0, digits, advance));
         }
+        // Info has none of its own.
+        s.widths[order::INFO] = 0.0;
         let fixed: f32 = s.widths.iter().sum();
         let info = (content_w - fixed).max(MIN_INFO);
         s.max_x = (fixed + info - content_w).max(0.0);
         s.scroll_x = s.scroll_x.clamp(0.0, s.max_x);
         let mut x = -s.scroll_x;
         // Each column's left edge and width.
-        let cells: [(f32, f32); 8] = std::array::from_fn(|i| {
-            let w = s.widths.get(i).copied().unwrap_or(info);
-            let at = x;
+        let own = s.own.len();
+        let mut cells = vec![(0.0, 0.0); OWN + own];
+        for i in in_order(own) {
+            let w = if i == order::INFO { info } else { s.widths[i] };
+            cells[i] = (x, w);
             x += w;
-            (at, w)
-        });
-        s.cells = cells;
+        }
+        s.cells.clone_from(&cells);
 
         // Header
         let header = Bounds::new(bounds.origin, size(bounds.size.width, header_h));
@@ -1233,7 +1343,8 @@ impl Element for TableElement {
         }
         if s.over_edge || s.resizing.is_some() {
             // Where the columns end, while one can be dragged.
-            for (x, w) in &cells[..7] {
+            for i in in_order(own).filter(|i| *i != order::INFO) {
+                let (x, w) = cells[i];
                 let at = point(
                     bounds.origin.x + px(x + w) - phys,
                     bounds.origin.y + px(5.0),
@@ -1249,8 +1360,12 @@ impl Element for TableElement {
         } else {
             p.disabled
         };
-        let mut titles = [0.0f32; 8];
-        for (i, ((title, right, _), (x, w))) in COLS.iter().zip(cells).enumerate() {
+        let mut titles = vec![0.0f32; cells.len()];
+        for (i, (x, w)) in cells.iter().copied().enumerate() {
+            let (title, right) = match i.checked_sub(OWN) {
+                None => (COLS[i].0, COLS[i].1),
+                Some(i) => (s.own[i].title.as_str(), false),
+            };
             let cell = Bounds::new(
                 point(bounds.origin.x + px(x + CELL_PAD), bounds.origin.y),
                 size(px((w - 2.0 * CELL_PAD).max(0.0)), header_h),
@@ -1268,7 +1383,7 @@ impl Element for TableElement {
                     p.secondary,
                     window,
                 );
-                let dx = if *right {
+                let dx = if right {
                     (cell.size.width - line.width).max(px(0.0))
                 } else {
                     px(0.0)
@@ -1279,7 +1394,7 @@ impl Element for TableElement {
                     titles[i] += ARROW_W;
                     // After the title, or at the edge where the title ends at it.
                     let mut x = dx + line.width + px(4.0);
-                    if *right {
+                    if right {
                         dx -= px(ARROW_W);
                         x -= px(ARROW_W);
                     }
@@ -1306,8 +1421,9 @@ impl Element for TableElement {
             });
         }
         // The title is as wide at any zoom.
-        for ((w, title), sized) in s.widths.iter_mut().zip(titles).zip(s.sized) {
-            if *w < title && !sized {
+        for (i, title) in titles.into_iter().enumerate() {
+            let w = &mut s.widths[i];
+            if i != order::INFO && *w < title && !s.sized[i] {
                 *w = title;
                 window.request_animation_frame();
             }
@@ -1362,8 +1478,10 @@ impl Element for TableElement {
         let hovered = s.hovered.filter(|_| !s.dragging_scrollbar);
         let has_iface_names = capture.interface(0).is_some();
         // Longest text on screen per column, and whether every row had its columns.
-        let mut longest = [0usize; 7];
+        let mut longest = vec![0usize; OWN + own];
         let mut complete = true;
+        // The same for the user's own ones.
+        let mut own_complete = true;
         let mut scratch = std::mem::take(&mut s.s);
         let [s_no, s_time, s_delta, s_len, s_info] = &mut scratch;
 
@@ -1574,7 +1692,14 @@ impl Element for TableElement {
                     } else {
                         TextStyleId::RowDarkText
                     };
-                    for (ci, (txt, color)) in texts.iter().enumerate() {
+                    let mine = match &dissect {
+                        Some(d) if own > 0 => d.cells(frame),
+                        _ => None,
+                    };
+                    own_complete &= mine.is_some();
+                    let mine = mine.iter().flat_map(|m| m.iter()).take(own);
+                    let mine = mine.map(|t| (t.as_str(), early));
+                    for (ci, (txt, color)) in texts.into_iter().chain(mine).enumerate() {
                         if txt.is_empty() {
                             continue;
                         }
@@ -1589,7 +1714,7 @@ impl Element for TableElement {
                         } else {
                             let l = s
                                 .text_cache
-                                .get_or_shape(style, txt, &data, data_px, *color, window);
+                                .get_or_shape(style, txt, &data, data_px, color, window);
                             if f32::from(l.width) > inner + 0.5 {
                                 let end = px((inner - advance).max(0.0));
                                 let mut i = l.index_for_x(end).unwrap_or(0).min(txt.len());
@@ -1612,10 +1737,11 @@ impl Element for TableElement {
                             None if txt.is_ascii() && chars > room => {
                                 (&txt[..room - 1], Some(px((room - 1) as f32 * advance)))
                             }
-                            None => (*txt, None),
+                            None => (txt, None),
                         };
                         let left = body.origin.x + px(x + CELL_PAD);
-                        let at = if COLS[ci].1 && cut.is_none() {
+                        let right = COLS.get(ci).is_some_and(|c| c.1);
+                        let at = if right && cut.is_none() {
                             left + px(inner - chars as f32 * advance)
                         } else {
                             left
@@ -1636,7 +1762,7 @@ impl Element for TableElement {
                                     line_h,
                                     &data,
                                     data_px,
-                                    *color,
+                                    color,
                                     window,
                                     cx,
                                 );
@@ -1661,7 +1787,7 @@ impl Element for TableElement {
         {
             longest[order::TIME] = longest[order::TIME].max(t.len());
         }
-        for (i, chars) in longest.iter().enumerate() {
+        for (i, chars) in longest.iter().take(order::INFO).enumerate() {
             let want = fit_width(i, *chars, advance);
             if COLS[i].1 && !s.sized[i] && s.widths[i] < want {
                 s.widths[i] = want;
@@ -1669,7 +1795,7 @@ impl Element for TableElement {
             }
         }
         if s.fit != Fit::No && complete {
-            for (i, chars) in longest.into_iter().enumerate() {
+            for (i, chars) in longest.iter().take(order::INFO).copied().enumerate() {
                 if s.sized[i] {
                     continue;
                 }
@@ -1681,6 +1807,15 @@ impl Element for TableElement {
             }
             s.fit = Fit::No;
             window.request_animation_frame();
+        }
+        if own_complete {
+            for i in OWN..OWN + own {
+                let o = &mut s.own[i - OWN];
+                if !std::mem::replace(&mut o.fitted, true) && !s.sized[i] {
+                    s.widths[i] = fit_width(i, longest[i].max(o.title.chars().count()), advance);
+                    window.request_animation_frame();
+                }
+            }
         }
         s.s = scratch;
         s.related = kept;
@@ -1796,7 +1931,13 @@ impl Element for TableElement {
 
 #[cfg(test)]
 mod tests {
-    use super::{MARK_STEPS, MIN_THUMB, Order, fit_width, mark_steps, thumb_h};
+    use super::{COLS, MARK_STEPS, MIN_THUMB, Order, fit_width, in_order, mark_steps, thumb_h};
+
+    #[test]
+    fn the_users_columns_are_before_info() {
+        assert!(in_order(0).eq(0..COLS.len()));
+        assert!(in_order(2).eq([0, 1, 2, 3, 4, 5, 6, 8, 9, 7]));
+    }
 
     #[test]
     fn columns_fit_their_text() {

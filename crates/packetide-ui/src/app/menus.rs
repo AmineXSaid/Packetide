@@ -33,6 +33,10 @@ actions!(
         GoLast,
         AutoScroll,
         FocusFilter,
+        /// Makes a column of the field selected in the details.
+        ApplyColumn,
+        DecodePacketAs,
+        EditPreferences,
         FindPacket,
         FindNext,
         FindPrevious,
@@ -115,6 +119,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new("ctrl-/", FocusFilter, None),
         KeyBinding::new("ctrl-f", FindPacket, None),
+        KeyBinding::new("ctrl-shift-i", ApplyColumn, None),
+        KeyBinding::new("ctrl-shift-p", EditPreferences, None),
+        KeyBinding::new("ctrl-shift-u", DecodePacketAs, None),
         KeyBinding::new("f3", FindNext, None),
         KeyBinding::new("ctrl-n", FindNext, None),
         KeyBinding::new("shift-f3", FindPrevious, None),
@@ -336,7 +343,7 @@ fn build(
             .item("Next time reference", NextReference, can.references)
             .item("Previous time reference", PreviousReference, can.references)
             .sep()
-            .later(&["Preferences…"]),
+            .item("Preferences…", EditPreferences, true),
         "View" => m
             .sub("Theme", window, cx, move |m| {
                 let on = |t| settings::get().theme == t;
@@ -425,6 +432,8 @@ fn build(
             .later(&["Capture filters…", "Refresh interfaces"]),
         "Analyze" => m
             .item("Display filter", FocusFilter, can.file)
+            .item("Apply as column", ApplyColumn, can.field)
+            .item("Decode as…", DecodePacketAs, can.packet)
             .follow(streams, window, cx)
             .sub("Memory use", window, cx, move |m| {
                 let on = |v| settings::get().memory == v;
@@ -433,12 +442,7 @@ fn build(
                     .check("Bounded-RAM mode", on(Memory::Bounded), MemoryBounded)
             })
             .sep()
-            .needs_m4(&[
-                "Apply as column",
-                "Enabled protocols…",
-                "Decode as…",
-                "Expert information",
-            ]),
+            .needs_m4(&["Enabled protocols…", "Expert information"]),
         "Statistics" => m.needs_m4(&[
             "Capture file properties",
             "Protocol hierarchy",

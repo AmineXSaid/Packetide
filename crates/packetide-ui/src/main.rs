@@ -5,6 +5,7 @@ mod elevate;
 mod filter;
 mod model;
 mod motion;
+mod options;
 mod panes;
 mod recents;
 mod render;
@@ -52,6 +53,7 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             settings::load();
+            options::load();
             theme::install(cx);
             app::bind_keys(cx);
             let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);

@@ -1043,12 +1043,34 @@ impl Engine {
         columns: &[String],
         timeout: Duration,
     ) -> io::Result<Option<Vec<Vec<String>>>> {
+        self.cells_or_filters(false, frames, columns, timeout)
+    }
+
+    /// A filter for what each custom column shows for `frame`, empty for none.
+    pub fn cell_filters(
+        &self,
+        frame: u64,
+        columns: &[String],
+        timeout: Duration,
+    ) -> io::Result<Option<Vec<String>>> {
+        let rows = self.cells_or_filters(true, &[frame], columns, timeout)?;
+        Ok(rows.and_then(|r| r.into_iter().next()))
+    }
+
+    fn cells_or_filters(
+        &self,
+        filters: bool,
+        frames: &[u64],
+        columns: &[String],
+        timeout: Duration,
+    ) -> io::Result<Option<Vec<Vec<String>>>> {
         let so_far = self.dissected();
         if !self.session_done() && frames.iter().any(|f| *f >= so_far) {
             return Ok(None);
         }
         let m = self.s.call(false, timeout, |req| Request::Cells {
             req,
+            filters,
             frames: frames.iter().map(|f| *f as u32 + 1).collect(),
             columns: columns.to_vec(),
         })?;

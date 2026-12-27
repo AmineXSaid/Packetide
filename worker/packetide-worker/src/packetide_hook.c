@@ -586,3 +586,9 @@ packetide_custom_text(struct epan_dissect *edt, GSList *fields, char *text, int 
 	text[0] = expr[0] = '\0';
 	proto_custom_set(edt->tree, fields, 0, false, text, expr, size);
 }
+
+char *
+packetide_custom_filter(struct epan_dissect *edt, GSList *fields)
+{
+	return proto_custom_get_filter(edt, fields, 0);
+}

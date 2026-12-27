@@ -2,10 +2,13 @@
 //! page, the analyzer and the menus are drawn by the submodules.
 
 mod analyzer;
+mod columns;
 mod context;
+mod decode;
 mod find;
 mod menus;
 mod packets;
+mod preferences;
 #[cfg(test)]
 mod smoke;
 mod stream;
@@ -329,6 +332,8 @@ pub struct Shell {
     /// Every protocol and field the worker knows, sorted, for autocomplete.
     wfields: Option<Arc<Vec<packetide_engine::Field>>>,
     _wfields_task: Option<Task<()>>,
+    /// The options changed during a live capture.
+    redissect_due: bool,
 
     recents: Vec<Recent>,
     dumpcap: Option<PathBuf>,
@@ -471,6 +476,9 @@ impl Shell {
                 |this, _, ev: &TableEvent, window, cx| match ev {
                     TableEvent::Selected(f) => this.on_select(*f, cx),
                     TableEvent::Menu { col, at } => this.open_cell_menu(*col, *at, window, cx),
+                    TableEvent::TitleMenu { col, at } => {
+                        this.open_title_menu(*col, *at, window, cx)
+                    }
                     TableEvent::CantSort(why) => {
                         window.push_notification(Notification::warning(why.clone()), cx)
                     }
@@ -540,6 +548,7 @@ impl Shell {
             _wcheck_task: None,
             wfields: None,
             _wfields_task: None,
+            redissect_due: false,
             recents: recents::load(),
             ifaces: if dumpcap.is_some() {
                 Ifaces::Loading
@@ -674,6 +683,7 @@ impl Shell {
         self.applied = None;
         self.load_time = None;
         self.history = History::default();
+        self.redissect_due = false;
         self.table.update(cx, |t, _| {
             let mut s = t.state.borrow_mut();
             s.capture = None;
@@ -2478,6 +2488,13 @@ impl Shell {
         if let Some((msg, live)) = self.pending_error.take() {
             self.show_open_error(msg, live, window, cx);
         }
+        if self.redissect_due && !self.capturing() {
+            self.redissect_due = false;
+            let this = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                let _ = this.update(cx, |s, cx| s.redissect(window, cx));
+            });
+        }
         if let Some(iface) = self.pending_elevate.take() {
             window.push_notification(
                 Notification::warning(
@@ -2658,6 +2675,9 @@ impl Render for Shell {
         }
         let root = on_window!(root,
             FindPacket => Self::act_find,
+            ApplyColumn => Self::act_apply_column,
+            DecodePacketAs => Self::act_decode_as,
+            EditPreferences => Self::act_preferences,
             FindNext => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.find_go(false, w, cx),
             FindPrevious => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.find_go(true, w, cx),
             ToggleReference => Self::act_reference,
