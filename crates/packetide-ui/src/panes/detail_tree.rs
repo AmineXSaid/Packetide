@@ -22,7 +22,7 @@ use crate::panes::hex_view::Span;
 use crate::theme::{self, BODY, LABEL, palette};
 use crate::{assets, settings};
 use packetide_core::reltime::RelTime;
-use packetide_engine::Value;
+use packetide_engine::{FindHow, Value};
 
 pub struct Selected {
     pub frame: u64,
@@ -220,6 +220,14 @@ fn split_label(label: &str) -> Option<(&str, &str)> {
     Some((&label[..i + 1], &label[i + 1..]))
 }
 
+/// How a field is looked for.
+enum Seek {
+    /// The first one whose text has this.
+    Text(String, FindHow),
+    /// The one with this byte of a data source.
+    Byte(usize, usize),
+}
+
 impl EventEmitter<DetailEvent> for DetailTree {}
 
 const TREE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -261,6 +269,8 @@ pub struct DetailTree {
     expand_under: HashSet<u32>,
     /// The field to select once it has loaded, and what it is in: ids from the root down.
     reveal: Vec<u32>,
+    /// The field to reveal once the tree is there.
+    seek: Option<Seek>,
     provisional: bool,
     error: Option<String>,
     started: Instant,
@@ -288,6 +298,7 @@ impl DetailTree {
             expand_all: false,
             expand_under: HashSet::new(),
             reveal: Vec::new(),
+            seek: None,
             provisional: false,
             error: None,
             started: Instant::now(),
@@ -339,6 +350,7 @@ impl DetailTree {
         self.expand_all = false;
         self.expand_under.clear();
         self.reveal.clear();
+        self.seek = None;
         self.started = Instant::now();
         self.dissect = dissect;
         self.selected = s;
@@ -372,6 +384,11 @@ impl DetailTree {
             picked: bytes(self.picked),
             hovered: bytes(self.hovered),
         });
+    }
+
+    /// The selected field, as its context menu has it.
+    pub fn picked_menu(&self) -> Option<FieldMenu> {
+        Some(FieldMenu::new(self.find(self.picked?)?, Point::default()))
     }
 
     /// The selected field: (label, filter name, bytes covered).
@@ -456,7 +473,61 @@ impl DetailTree {
                     Err(e) => this.error = Some(e.to_string()),
                 }
                 this.keep_revealing(cx);
+                this.keep_seeking(cx);
                 cx.notify();
+            });
+        }));
+    }
+
+    /// Selects the first field whose text has `what`.
+    pub fn seek_text(&mut self, what: String, how: FindHow, cx: &mut Context<Self>) {
+        self.seek = Some(Seek::Text(what, how));
+        self.keep_seeking(cx);
+    }
+
+    /// Selects the field that byte `offset` of data source `source` belongs to, as a click on
+    /// the byte does in Wireshark.
+    pub fn pick_byte(&mut self, source: usize, offset: usize, cx: &mut Context<Self>) {
+        self.seek = Some(Seek::Byte(source, offset));
+        self.keep_seeking(cx);
+    }
+
+    fn keep_seeking(&mut self, cx: &mut Context<Self>) {
+        // The worker looks in the tree it has open.
+        if !self.kids.contains_key(&0) {
+            return;
+        }
+        let (Some(seek), Some(d), Some(sel)) =
+            (self.seek.take(), self.dissect.clone(), &self.selected)
+        else {
+            return;
+        };
+        let (frame, off) = (sel.frame, sel.peek);
+        self.reveal_from(
+            move || match seek {
+                Seek::Text(what, how) => d.engine.find_field(frame, off, &what, how, TREE_TIMEOUT),
+                Seek::Byte(source, at) => d.engine.field_at(frame, off, source, at, TREE_TIMEOUT),
+            },
+            cx,
+        );
+    }
+
+    /// Reveals the field that `ask`, run in the background, gives the way to.
+    fn reveal_from(
+        &mut self,
+        ask: impl FnOnce() -> std::io::Result<Vec<u32>> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let g = self.sel_gen;
+        self.tasks.push(cx.spawn(async move |this, cx| {
+            let r = cx.background_spawn(async move { ask() }).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.sel_gen == g
+                    && let Ok(path) = r
+                {
+                    this.reveal = path;
+                    this.keep_revealing(cx);
+                }
             });
         }));
     }
@@ -492,30 +563,6 @@ impl DetailTree {
             }
         })
         .detach();
-    }
-
-    /// Selects the field that byte `offset` of data source `source` belongs to, as a click on
-    /// the byte does in Wireshark.
-    pub fn pick_byte(&mut self, source: usize, offset: usize, cx: &mut Context<Self>) {
-        let (Some(d), Some(sel)) = (self.dissect.clone(), self.selected.as_ref()) else {
-            return;
-        };
-        let (frame, off, g) = (sel.frame, sel.peek, self.sel_gen);
-        self.tasks.push(cx.spawn(async move |this, cx| {
-            let r = cx
-                .background_spawn(async move {
-                    d.engine.field_at(frame, off, source, offset, TREE_TIMEOUT)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.sel_gen == g
-                    && let Ok(path) = r
-                {
-                    this.reveal = path;
-                    this.keep_revealing(cx);
-                }
-            });
-        }));
     }
 
     /// Opens what the field to reveal is in, level by level as it loads, then selects it.

@@ -8,7 +8,7 @@ use gpui_kit::component::{Sizable as _, h_flex};
 use gpui_kit::*;
 
 use super::*;
-use crate::settings::{Density, Layout, Memory, ThemeChoice};
+use crate::settings::{Density, Layout, Memory, ThemeChoice, TimeFormat};
 use crate::theme::BODY;
 
 actions!(
@@ -31,6 +31,36 @@ actions!(
         GoLast,
         AutoScroll,
         FocusFilter,
+        FindPacket,
+        FindNext,
+        FindPrevious,
+        ToggleMark,
+        MarkShown,
+        UnmarkShown,
+        NextMark,
+        PreviousMark,
+        ToggleReference,
+        ClearReferences,
+        NextReference,
+        PreviousReference,
+        NextInConversation,
+        PreviousInConversation,
+        /// Copies from the pane that has the focus.
+        CopyFocused,
+        CopyText,
+        CopyCsv,
+        CopyDescription,
+        CopyName,
+        CopyValue,
+        CopyFilter,
+        TimeDate,
+        TimeDay,
+        TimeUtcDate,
+        TimeUtcDay,
+        TimeEpoch,
+        TimeStart,
+        TimeCaptured,
+        TimeDisplayed,
         /// Takes the marked suggestion of the filter bar.
         AcceptSuggestion,
         MenuBar,
@@ -76,6 +106,27 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-down", GoNext, None),
         KeyBinding::new("alt-right", GoForward, None),
         KeyBinding::new("ctrl-/", FocusFilter, None),
+        KeyBinding::new("ctrl-f", FindPacket, None),
+        KeyBinding::new("f3", FindNext, None),
+        KeyBinding::new("ctrl-n", FindNext, None),
+        KeyBinding::new("shift-f3", FindPrevious, None),
+        KeyBinding::new("ctrl-b", FindPrevious, None),
+        KeyBinding::new("ctrl-m", ToggleMark, None),
+        KeyBinding::new("ctrl-shift-m", MarkShown, None),
+        KeyBinding::new("ctrl-alt-m", UnmarkShown, None),
+        KeyBinding::new("ctrl-shift-n", NextMark, None),
+        KeyBinding::new("ctrl-shift-b", PreviousMark, None),
+        KeyBinding::new("ctrl-t", ToggleReference, None),
+        KeyBinding::new("ctrl-alt-t", ClearReferences, None),
+        KeyBinding::new("ctrl-alt-n", NextReference, None),
+        KeyBinding::new("ctrl-alt-b", PreviousReference, None),
+        KeyBinding::new("ctrl-.", NextInConversation, None),
+        KeyBinding::new("ctrl-,", PreviousInConversation, None),
+        KeyBinding::new("ctrl-c", CopyFocused, Some("Packetide && !Input")),
+        KeyBinding::new("ctrl-shift-d", CopyDescription, None),
+        KeyBinding::new("ctrl-shift-f", CopyName, None),
+        KeyBinding::new("ctrl-shift-v", CopyValue, Some("Packetide && !Input")),
+        KeyBinding::new("ctrl-shift-c", CopyFilter, Some("Packetide && !Input")),
         // Bound rather than handled as keys: the kit's own Tab and Enter actions run first.
         KeyBinding::new("tab", AcceptSuggestion, Some("FilterMenu > Input")),
         KeyBinding::new("enter", AcceptSuggestion, Some("FilterPick > Input")),
@@ -189,6 +240,11 @@ pub(super) struct Can {
     pub back: bool,
     pub forward: bool,
     pub follow: bool,
+    /// A packet is selected, and a field of it.
+    pub packet: bool,
+    pub field: bool,
+    pub marks: bool,
+    pub references: bool,
 }
 
 const TITLES: [(&str, &str); 11] = [
@@ -227,7 +283,30 @@ fn build(
             .sep()
             .item("Quit", Quit, true),
         "Edit" => m
-            .later(&["Copy", "Find packet…", "Mark packet", "Time reference"])
+            .sub("Copy", window, cx, move |m| {
+                m.item("Summary as text", CopyText, can.packet)
+                    .item("Summary as CSV", CopyCsv, can.packet)
+                    .sep()
+                    .item("Description", CopyDescription, can.field)
+                    .item("Field name", CopyName, can.field)
+                    .item("Value", CopyValue, can.field)
+                    .item("As filter", CopyFilter, can.packet)
+            })
+            .sep()
+            .item("Find packet…", FindPacket, can.file)
+            .item("Find next", FindNext, can.file)
+            .item("Find previous", FindPrevious, can.file)
+            .sep()
+            .item("Mark or unmark packet", ToggleMark, can.packet)
+            .item("Mark all displayed", MarkShown, can.file)
+            .item("Unmark all displayed", UnmarkShown, can.marks)
+            .item("Next mark", NextMark, can.marks)
+            .item("Previous mark", PreviousMark, can.marks)
+            .sep()
+            .item("Set or unset time reference", ToggleReference, can.packet)
+            .item("Unset all time references", ClearReferences, can.references)
+            .item("Next time reference", NextReference, can.references)
+            .item("Previous time reference", PreviousReference, can.references)
             .sep()
             .later(&["Preferences…"]),
         "View" => m
@@ -248,6 +327,34 @@ fn build(
                 m.check("Stacked", on(Layout::Stacked), LayoutStacked)
                     .check("Side by side", on(Layout::Side), LayoutSide)
             })
+            .sub("Time display format", window, cx, move |m| {
+                let on = |t| settings::get().time == t;
+                m.check("Date and time of day", on(TimeFormat::DateTime), TimeDate)
+                    .check("Time of day", on(TimeFormat::TimeOfDay), TimeDay)
+                    .check(
+                        "UTC date and time of day",
+                        on(TimeFormat::UtcDateTime),
+                        TimeUtcDate,
+                    )
+                    .check("UTC time of day", on(TimeFormat::UtcTimeOfDay), TimeUtcDay)
+                    .check("Seconds since 1970-01-01", on(TimeFormat::Epoch), TimeEpoch)
+                    .sep()
+                    .check(
+                        "Seconds since beginning of capture",
+                        on(TimeFormat::SinceStart),
+                        TimeStart,
+                    )
+                    .check(
+                        "Seconds since previous captured packet",
+                        on(TimeFormat::SinceCaptured),
+                        TimeCaptured,
+                    )
+                    .check(
+                        "Seconds since previous displayed packet",
+                        on(TimeFormat::SinceDisplayed),
+                        TimeDisplayed,
+                    )
+            })
             .sep()
             .check("Colorize packet list", s.colorize, ToggleColorize)
             .map_live(can)
@@ -261,7 +368,7 @@ fn build(
             .item("Collapse all", CollapseAll, can.file)
             .item("Next pane", FocusNextPane, can.file)
             .sep()
-            .later(&["Time display format", "Coloring rules…"])
+            .later(&["Coloring rules…"])
             .item("Reload", Reload, can.file && !can.live),
         "Go" => m
             .item("Back", GoBack, can.back)
@@ -272,10 +379,16 @@ fn build(
             .item("First packet", GoFirst, can.file)
             .item("Last packet", GoLast, can.file)
             .sep()
-            .later(&[
+            .item(
                 "Next packet in conversation",
+                NextInConversation,
+                can.packet,
+            )
+            .item(
                 "Previous packet in conversation",
-            ]),
+                PreviousInConversation,
+                can.packet,
+            ),
         "Capture" => m
             .item("Options…", CaptureOptions, true)
             .item(if can.live { "Stop" } else { "Start" }, ToggleCapture, true)
@@ -319,12 +432,17 @@ impl Shell {
             .capture
             .as_ref()
             .filter(|_| self.screen == Screen::Analyzer);
+        let s = self.table.read(cx).state.borrow();
         Can {
             file: c.is_some(),
             live: c.is_some_and(|c| c.live.is_some() && c.is_indexing()),
             back: c.is_some() && self.history.can_go(-1),
             forward: c.is_some() && self.history.can_go(1),
-            follow: self.table.read(cx).state.borrow().follow_tail,
+            follow: s.follow_tail,
+            packet: c.is_some() && s.selected.is_some(),
+            field: c.is_some() && self.details.read(cx).picked_field().is_some(),
+            marks: !s.marked.is_empty(),
+            references: s.marked.refs().next().is_some(),
         }
     }
 

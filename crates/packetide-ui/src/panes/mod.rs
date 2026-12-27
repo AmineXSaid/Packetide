@@ -1,5 +1,6 @@
 pub mod detail_tree;
 pub mod hex_view;
+pub mod marked;
 pub mod order;
 pub mod packet_table;
 pub mod related;

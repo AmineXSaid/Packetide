@@ -90,5 +90,33 @@ fn open_click_and_filter(cx: &mut TestAppContext) {
     cx.simulate_input("frame.len > 149");
     cx.simulate_keystrokes("enter");
     until(cx, "the filter", |cx| shown(cx) == 10);
+
+    // Marks, a time reference and copies, from the list.
+    let time = |cx: &mut VisualTestContext, f: u64| {
+        table.read_with(cx, |t, _| t.state.borrow().texts(f)[1].clone())
+    };
+    cx.simulate_click(third, Modifiers::none());
+    until(cx, "the third match", |cx| selected(cx) == Some(92));
+    assert_eq!(time(cx, 92), "92.000000");
+    cx.simulate_keystrokes("ctrl-t ctrl-m down");
+    until(cx, "the row below", |cx| selected(cx) == Some(93));
+    assert_eq!(
+        (time(cx, 91), time(cx, 92), time(cx, 93)),
+        ("91.000000".into(), "*REF*".into(), "1.000000".into())
+    );
+    cx.simulate_keystrokes("ctrl-m down ctrl-shift-n");
+    until(cx, "the first mark", |cx| selected(cx) == Some(92));
+    cx.simulate_keystrokes("ctrl-c");
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(
+        copied.unwrap().split('\t').take(2).collect::<Vec<_>>(),
+        ["93", "*REF*"]
+    );
+    cx.simulate_keystrokes("ctrl-shift-m");
+    let marked = table.read_with(cx, |t, _| t.state.borrow().marked.runs());
+    assert_eq!(marked, [(90, 99)]);
+    cx.simulate_keystrokes("ctrl-alt-t ctrl-alt-m");
+    let left = table.read_with(cx, |t, _| t.state.borrow().marked.len());
+    assert_eq!((left, time(cx, 93)), (0, "93.000000".into()));
     let _ = std::fs::remove_dir_all(&dir);
 }

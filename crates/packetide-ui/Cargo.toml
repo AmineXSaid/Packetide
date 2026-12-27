@@ -17,6 +17,11 @@ gpui-kit = "=1.1.0"
 # The actions its menus pass on (Left and Right), which the kit does not export itself.
 gpui-base = "=1.1.0"
 serde_json = "1"
+# Dates in the local time zone, bytes found again to show them, marked packets: the versions
+# others here already bring.
+jiff = "1.1"
+regex = "1"
+roaring = "0.10"
 anyhow = "1"
 async-channel = "2"
 serde = { version = "1", features = ["derive"] }

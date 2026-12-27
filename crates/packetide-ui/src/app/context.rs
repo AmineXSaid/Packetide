@@ -7,7 +7,6 @@ use packetide_engine::About;
 
 use super::*;
 use crate::panes::hex_view::{self, CopyAs};
-use crate::panes::order;
 
 /// The menu opens without the worker's answer after this long.
 const ANSWER: Duration = Duration::from_millis(400);
@@ -257,26 +256,37 @@ impl Shell {
     ) {
         let texts = self.table.read(cx).state.borrow().texts(f);
         let value = texts[col].clone();
-        let own = |field: &str| match value.as_str() {
-            "" | "-" => String::new(),
-            v => format!("{field} == {v}"),
-        };
-        let filter = match col {
-            order::NO => own("frame.number"),
-            order::TIME => own("frame.time_relative"),
-            // Since the packet shown before: which one that is changes with the filter, and
-            // without one it is simply the one before.
-            order::DELTA if self.applied.is_some() => own("frame.time_delta_displayed"),
-            order::DELTA => own("frame.time_delta"),
-            order::LENGTH => own("frame.len"),
-            order::SRC => about.columns[0].clone(),
-            order::DST => about.columns[1].clone(),
-            order::PROTOCOL => about.columns[2].clone(),
-            _ => about.columns[3].clone(),
+        let filter = self.cell_filter(f, col, &about, cx);
+        let (marked, reference) = {
+            let s = self.table.read(cx).state.borrow();
+            (s.marked.has(f), s.marked.is_ref(f))
         };
         let current = self.filter.read(cx).value().to_string();
         let shell = cx.weak_entity();
         self.open_context(at, window, cx, move |m, window, cx| {
+            let action = |label, a: Box<dyn Action>| {
+                item(label, true, move |window, cx| {
+                    window.dispatch_action(a.boxed_clone(), cx)
+                })
+            };
+            let m = m
+                .item(action(
+                    if marked {
+                        "Unmark Packet"
+                    } else {
+                        "Mark Packet"
+                    },
+                    Box::new(ToggleMark),
+                ))
+                .item(action(
+                    if reference {
+                        "Unset Time Reference"
+                    } else {
+                        "Set Time Reference"
+                    },
+                    Box::new(ToggleReference),
+                ))
+                .separator();
             let m = filter_menus(m, &shell, &filter, &current, window, cx);
             let m = conversation_menu(m, &shell, about.conversations, window, cx);
             // These arrive with the analysis tools.
@@ -287,6 +297,7 @@ impl Shell {
             m.submenu("Copy", window, cx, move |m, _, _| {
                 m.item(copy("Value", Some(value.clone())))
                     .item(copy("Summary as Text", Some(texts.join("\t"))))
+                    .item(copy("Summary as CSV", Some(super::packets::csv(&texts))))
                     .item(copy("As Filter", Some(filter.clone())))
             })
             .separator()

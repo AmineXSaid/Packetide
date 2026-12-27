@@ -11,9 +11,12 @@ use std::time::Instant;
 use gpui_kit::component::menu::ShowContextMenu;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use packetide_core::pcapng::FrameIndexEntry;
+use packetide_core::reltime::RelTime;
 
 use crate::dissect::Overview;
 use crate::model::{BLOCK_ROWS, Capture, link_type_name};
+use crate::panes::marked::{self, Marked};
 use crate::panes::order::{self, Order, Sort};
 use crate::panes::related::{self, Related};
 use crate::render::addressing::{
@@ -22,8 +25,9 @@ use crate::render::addressing::{
 use crate::render::text_cache::{
     AsciiMonoAtlas, DEFAULT_SHAPED_CACHE_CAPACITY, ShapedLineCache, TextStyleId,
 };
-use crate::settings;
+use crate::settings::{self, TimeFormat};
 use crate::theme::{self, LABEL, palette, row_colors};
+use crate::timefmt;
 
 pub const HEADER_H: f32 = 24.0;
 const SCROLLBAR_W: f32 = 10.0;
@@ -137,6 +141,10 @@ pub struct TableState {
     pub capture: Option<Arc<Capture>>,
     /// Displayed frames (0-based) when a filter is applied.
     pub rows: Option<Arc<Vec<u64>>>,
+    /// Changes whenever other rows are shown, though not as matches are added.
+    pub view: u64,
+    /// The packets the user has marked.
+    pub marked: Marked,
     pub scroll_y: f64,
     /// The column the list is sorted by, once that is done.
     pub sort: Sort,
@@ -199,6 +207,8 @@ impl TableState {
             bench,
             capture: None,
             rows: None,
+            view: 0,
+            marked: Marked::default(),
             scroll_y: 0.0,
             sort: Sort::default(),
             order: None,
@@ -297,6 +307,63 @@ impl TableState {
         c.time_between(&b, &e).map(|t| t.to_string())
     }
 
+    /// The Time column of `frame`. None if a packet it is about isn't loaded yet.
+    fn time(&self, c: &Capture, frame: u64, e: &FrameIndexEntry) -> Option<String> {
+        let none = || Some("-".to_string());
+        if self.marked.is_ref(frame) {
+            return Some(timefmt::REFERENCE.into());
+        }
+        if !e.has_ts() {
+            return none();
+        }
+        let how = settings::get().time;
+        let digits = c.time_digits(e);
+        let before = match how {
+            TimeFormat::SinceStart => {
+                return match self.marked.since(frame) {
+                    Some(at) => Some(RelTime::between(at, e, digits).to_string()),
+                    None => c.relative_time(e).map(|t| t.to_string()),
+                };
+            }
+            TimeFormat::SinceCaptured => frame.checked_sub(1),
+            TimeFormat::SinceDisplayed => self.shown_before(frame),
+            _ => return timefmt::absolute(how, e, digits).or_else(none),
+        };
+        let Some(before) = before else {
+            return Some(RelTime::between((e.ts_secs, e.nsecs()), e, digits).to_string());
+        };
+        let b = c.entry(before)?;
+        RelTime::since(&b, e, digits).map_or_else(none, |t| Some(t.to_string()))
+    }
+
+    /// The Time column says something else now: its width is found anew.
+    pub fn time_changed(&mut self) {
+        if self.sort.col == order::TIME {
+            self.unsort();
+        }
+        if !self.sized[order::TIME] {
+            self.widths[order::TIME] = MIN_COL;
+            self.fit = Fit::Grow;
+        }
+    }
+
+    /// `frame` is in the list.
+    pub fn shows(&self, frame: u64) -> bool {
+        match &self.rows {
+            Some(r) => r.binary_search(&frame).is_ok(),
+            None => frame < self.row_count(),
+        }
+    }
+
+    /// The packets shown, as runs.
+    pub fn shown_runs(&self) -> Vec<(u64, u64)> {
+        match (&self.rows, self.row_count()) {
+            (_, 0) => Vec::new(),
+            (Some(r), _) => marked::runs(r.iter().copied()),
+            (None, n) => vec![(0, n - 1)],
+        }
+    }
+
     /// What `frame`'s row says, column by column.
     pub fn texts(&self, frame: u64) -> [String; 8] {
         let mut out: [String; 8] = Default::default();
@@ -308,9 +375,7 @@ impl TableState {
             return out;
         };
         out[order::NO] = (frame + 1).to_string();
-        out[order::TIME] = c
-            .relative_time(&e)
-            .map_or_else(|| "-".into(), |t| t.to_string());
+        out[order::TIME] = self.time(c, frame, &e).unwrap_or_default();
         out[order::DELTA] = self.delta(frame).unwrap_or_default();
         out[order::LENGTH] = e.orig_len.to_string();
         let Some(d) = c.dissection() else { return out };
@@ -477,6 +542,7 @@ impl TableState {
     /// Replaces the displayed rows (filter applied or cleared), staying on the selection when
     /// it is still displayed.
     pub fn set_rows(&mut self, rows: Option<Arc<Vec<u64>>>) {
+        self.view += 1;
         let keep = self.selected;
         self.unsort();
         self.settled = true;
@@ -524,6 +590,7 @@ impl TableState {
     /// Shows the first matches of a filter that is still running. The selection stays, though
     /// its packet may not have come up yet.
     pub fn begin_rows(&mut self, rows: Vec<u64>) {
+        self.view += 1;
         self.unsort();
         self.settled = false;
         self.rows = Some(Arc::new(rows));
@@ -565,6 +632,7 @@ impl TableState {
     /// Replaces the rows with a newer result of the same filter, keeping what is on screen
     /// where it is.
     pub fn refresh_rows(&mut self, rows: Vec<u64>) {
+        self.view += 1;
         let rh = self.row_h();
         let top = (self.scroll_y / rh).floor();
         let anchor = self.frame_at(top as u64);
@@ -1338,11 +1406,9 @@ impl Element for TableElement {
                     s_no.clear();
                     let _ = write!(s_no, "{}", frame + 1);
                     s_time.clear();
-                    match capture.relative_time(&e) {
-                        Some(t) => {
-                            let _ = write!(s_time, "{t}");
-                        }
-                        None => s_time.push('-'),
+                    match s.time(&capture, frame, &e) {
+                        Some(t) => s_time.push_str(&t),
+                        None => complete = false,
                     }
                     s_delta.clear();
                     if let Some(before) = s.shown_before(frame) {
@@ -1386,7 +1452,10 @@ impl Element for TableElement {
                         .as_ref()
                         .and_then(|r| row_colors(r.fg?, r.bg?, r.protocol));
 
-                    // Fill: the selection's, or else the colouring rule's tint.
+                    // A marked packet is the other way round: light on dark or dark on light.
+                    let marked = s.marked.has(frame);
+
+                    // Fill: the selection's, or else the mark's or the colouring rule's tint.
                     if is_sel {
                         window.paint_quad(fill(
                             rb,
@@ -1397,12 +1466,17 @@ impl Element for TableElement {
                             },
                         ));
                         let bar = if self.focused { 2.0 } else { 0.0 };
-                        if let Some(c) = &colors {
+                        if marked {
+                            window.paint_quad(fill(line(bar, 3.0), p.text));
+                        } else if let Some(c) = &colors {
                             window.paint_quad(fill(line(bar, 3.0), c.stripe));
                         }
                         if self.focused {
                             window.paint_quad(fill(line(0.0, bar), p.accent));
                         }
+                    } else if marked {
+                        let ink = if hovered == Some(row) { 0.75 } else { 0.85 };
+                        window.paint_quad(fill(rb, p.text.opacity(ink)));
                     } else {
                         if let Some(c) = &colors {
                             window.paint_quad(fill(rb, c.bg));
@@ -1457,12 +1531,14 @@ impl Element for TableElement {
                     let quarantined = row_cols.as_ref().is_some_and(|r| r.quarantined);
                     let fg = if is_sel {
                         p.text
+                    } else if marked {
+                        p.surface
                     } else if quarantined {
                         p.danger
                     } else {
                         colors.and_then(|c| c.fg).unwrap_or(p.text)
                     };
-                    let no_fg = if is_sel || colors.is_some_and(|c| c.fg.is_some()) {
+                    let no_fg = if is_sel || marked || colors.is_some_and(|c| c.fg.is_some()) {
                         fg
                     } else {
                         p.secondary
@@ -1478,7 +1554,11 @@ impl Element for TableElement {
                         s_info.clear();
                         s_info.push_str(r.info);
                     }
-                    let early = if row_cols.is_some() { fg } else { p.secondary };
+                    let early = if row_cols.is_some() || marked {
+                        fg
+                    } else {
+                        p.secondary
+                    };
                     let texts: [(&str, Hsla); 8] = [
                         (s_no, no_fg),
                         (s_time, fg),
@@ -1577,9 +1657,9 @@ impl Element for TableElement {
             && !capture.is_indexing()
             && let Some(t) = capture
                 .entry(total.saturating_sub(1))
-                .and_then(|e| capture.relative_time(&e))
+                .and_then(|e| s.time(&capture, total - 1, &e))
         {
-            longest[order::TIME] = longest[order::TIME].max(t.to_string().len());
+            longest[order::TIME] = longest[order::TIME].max(t.len());
         }
         for (i, chars) in longest.iter().enumerate() {
             let want = fit_width(i, *chars, advance);

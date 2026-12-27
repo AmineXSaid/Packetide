@@ -54,6 +54,22 @@ pub enum Layout {
     Side,
 }
 
+/// What the Time column says, as in Wireshark's View, Time display format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TimeFormat {
+    DateTime,
+    TimeOfDay,
+    UtcDateTime,
+    UtcTimeOfDay,
+    /// Seconds since 1970.
+    Epoch,
+    /// Since the first packet, or the last time reference.
+    SinceStart,
+    SinceCaptured,
+    SinceDisplayed,
+}
+
 pub const MIN_DATA: f32 = 10.0;
 pub const MAX_DATA: f32 = 20.0;
 const STEP: f32 = 0.5;
@@ -68,6 +84,7 @@ pub struct Settings {
     pub data_px: f32,
     pub colorize: bool,
     pub memory: Memory,
+    pub time: TimeFormat,
 }
 
 impl Default for Settings {
@@ -84,6 +101,7 @@ impl Settings {
         data_px: tide::font::DATA_DEFAULT,
         colorize: true,
         memory: Memory::Auto,
+        time: TimeFormat::SinceStart,
     };
 
     fn sane(mut self) -> Self {

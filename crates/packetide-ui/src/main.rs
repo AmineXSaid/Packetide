@@ -8,8 +8,10 @@ mod motion;
 mod panes;
 mod recents;
 mod render;
+mod search;
 mod settings;
 mod theme;
+mod timefmt;
 
 /// Held by the tests that move this process's folders (the environment is shared by all).
 #[cfg(test)]

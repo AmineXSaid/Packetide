@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use crate::model::{BLOCK_ROWS, Capture};
+use crate::settings::{self, TimeFormat};
 
 pub const NO: usize = 0;
 pub const TIME: usize = 1;
@@ -141,6 +142,10 @@ pub fn sort(
     let mut keys: Vec<Option<i64>> = Vec::with_capacity(count as usize);
     // The packet shown before, for the time since then.
     let mut before: Option<Option<i64>> = None;
+    // The Time column may say that too, or the time since the packet captured before.
+    let time = settings::get().time;
+    let mut captured: Option<Option<i64>> = None;
+    let since = |at: Option<i64>, b: Option<Option<i64>>| Some(at?.saturating_sub(b??));
     let last = shown.map_or(count.checked_sub(1), |s| s.last().copied());
     let end = c
         .scan_entries(0, |i, e| {
@@ -150,20 +155,20 @@ pub fn sort(
             if last.is_none_or(|l| i > l) {
                 return false;
             }
-            if shown.is_some_and(|s| s.get(keys.len()) != Some(&i)) {
-                return true;
-            }
             let at = e.has_ts().then(|| {
                 e.ts_secs
                     .saturating_mul(1_000_000_000)
                     .saturating_add(i64::from(e.nsecs()))
             });
+            let previous = captured.replace(at);
+            if shown.is_some_and(|s| s.get(keys.len()) != Some(&i)) {
+                return true;
+            }
             keys.push(match by.col {
                 LENGTH => Some(i64::from(e.orig_len)),
-                DELTA => match (at, before.flatten()) {
-                    (Some(a), Some(b)) => Some(a.saturating_sub(b)),
-                    _ => None,
-                },
+                DELTA => since(at, before),
+                TIME if time == TimeFormat::SinceDisplayed => since(at, before),
+                TIME if time == TimeFormat::SinceCaptured => since(at, previous),
                 _ => at,
             });
             before = Some(at);

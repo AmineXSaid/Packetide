@@ -140,9 +140,9 @@ impl Shell {
             .child(sep())
             .child(tool(
                 "find",
-                "Find packet: not available yet",
-                false,
-                Box::new(NotYet),
+                "Find packet (Ctrl+F)",
+                true,
+                Box::new(FindPacket),
             ))
             .child(tool("back", "Back (Alt+Left)", can.back, Box::new(GoBack)))
             .child(tool(
@@ -512,6 +512,7 @@ impl Shell {
                     .children(popover),
             )
             .children(note)
+            .children(self.render_find(window, cx))
             .child(self.render_progress(cx))
     }
 
@@ -935,6 +936,10 @@ impl Shell {
             thousands(shown),
             percent(shown, total)
         );
+        let marked = self.table.read(cx).state.borrow().marked.len();
+        if marked > 0 {
+            counts.push_str(&format!(" · Marked: {}", thousands(marked)));
+        }
         if let Some(n) = c
             .live
             .as_ref()

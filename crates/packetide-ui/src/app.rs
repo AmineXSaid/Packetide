@@ -3,7 +3,9 @@
 
 mod analyzer;
 mod context;
+mod find;
 mod menus;
+mod packets;
 #[cfg(test)]
 mod smoke;
 mod welcome;
@@ -32,12 +34,13 @@ use crate::panes::hex_view::{HexEvent, HexView, Source as HexSource};
 use crate::panes::packet_table::{PacketTable, TableEvent};
 use crate::panes::related::Related;
 use crate::recents::{self, Recent, thousands};
-use crate::settings::{self, Density, Layout, Memory, Settings, ThemeChoice};
+use crate::settings::{self, Density, Layout, Memory, Settings, ThemeChoice, TimeFormat};
 use crate::theme::{self, BODY, CAPTION, LABEL, TITLE, palette};
 use packetide_engine::{FilterCheck, FilterEvent, Pass1State};
 
 pub use menus::bind_keys;
 use menus::*;
+use packets::What;
 
 /// Wait this long before showing any loading UI.
 const LOADING_GRACE: Duration = Duration::from_millis(150);
@@ -287,6 +290,12 @@ pub struct Shell {
     _selected_task: Option<Task<()>>,
     history: History,
 
+    find: find::Find,
+    /// Marks the worker hasn't been told of.
+    marks_due: bool,
+    /// A step along a conversation under way.
+    stepping: Option<(u64, Task<()>)>,
+
     filter: Entity<InputState>,
     check: Check,
     look: Look,
@@ -371,6 +380,8 @@ impl Shell {
         let hex = cx.new(HexView::new);
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Apply a display filter…"));
+
+        let find = find::Find::new(window, cx);
 
         let (wake, wake_rx) = async_channel::bounded::<()>(1);
         let mut tasks = Vec::new();
@@ -461,6 +472,15 @@ impl Shell {
                 },
             ),
             cx.subscribe_in(
+                &find.input,
+                window,
+                |this, _, ev: &InputEvent, window, cx| {
+                    if let InputEvent::PressEnter { shift, .. } = ev {
+                        this.find_go(*shift, window, cx)
+                    }
+                },
+            ),
+            cx.subscribe_in(
                 &filter,
                 window,
                 |this, input, ev: &InputEvent, window, cx| match ev {
@@ -493,6 +513,9 @@ impl Shell {
             hex,
             _selected_task: None,
             history: History::default(),
+            find,
+            marks_due: false,
+            stepping: None,
             filter,
             check: Check::Empty,
             look: Look::Empty,
@@ -623,6 +646,9 @@ impl Shell {
         }
         self.job = None;
         self.follow = None;
+        self.find.reset();
+        self.marks_due = false;
+        self.stepping = None;
         self.queued = None;
         self.ac = None;
         self.reselect = None;
@@ -645,6 +671,7 @@ impl Shell {
             let mut s = t.state.borrow_mut();
             s.capture = None;
             s.rows = None;
+            s.marked = Default::default();
             s.selected = None;
             s.related = None;
             s.scroll_y = 0.0;
@@ -807,6 +834,7 @@ impl Shell {
         if self.capture.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, c)) {
             self.check_loaded(c);
             self.restore_selection(c, cx);
+            self.keep_marks(cx);
             self.keep_filter_current(c, cx);
             self.keep_related(cx);
             cx.notify();
@@ -983,6 +1011,7 @@ impl Shell {
         if provisional || retry {
             self.on_select(sel, cx);
         }
+        self.keep_marks(cx);
         self.keep_filter_current(&c, cx);
         self.keep_related(cx);
         cx.notify();
@@ -1004,12 +1033,16 @@ impl Shell {
     fn change_settings(&mut self, s: Settings, cx: &mut Context<Self>) {
         let theme = settings::get().theme != s.theme;
         let memory = settings::get().memory != s.memory;
+        let time = settings::get().time != s.time;
         settings::set(s);
         if memory && let Some(d) = self.dissection() {
             d.engine.set_memory(s.memory.into());
         }
         if theme {
             theme::apply(cx);
+        }
+        if time {
+            self.table.read(cx).state.borrow_mut().time_changed();
         }
         self.repaint_panes(cx);
     }
@@ -2604,7 +2637,46 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &FocusPrevPane, window, cx| this.focus_pane(-1, window, cx)),
             );
+        macro_rules! on_window {
+            ($d:expr, $($action:ident => $f:expr),* $(,)?) => {
+                $d$(.on_action(cx.listener({
+                    let f = $f;
+                    move |this, _: &$action, window, cx| f(this, window, cx)
+                })))*
+            };
+        }
+        let root = on_window!(root,
+            FindPacket => Self::act_find,
+            FindNext => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.find_go(false, w, cx),
+            FindPrevious => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.find_go(true, w, cx),
+            ToggleReference => Self::act_reference,
+            NextInConversation => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_conversation(false, w, cx),
+            PreviousInConversation => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_conversation(true, w, cx),
+            CopyFocused => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_copy(What::Focused, w, cx),
+            CopyText => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_copy(What::Text, w, cx),
+            CopyCsv => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_copy(What::Csv, w, cx),
+            CopyDescription => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_copy(What::Description, w, cx),
+            CopyName => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_copy(What::Name, w, cx),
+            CopyValue => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_copy(What::Value, w, cx),
+            CopyFilter => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_copy(What::Filter, w, cx),
+        );
         let root = on!(root,
+            ToggleMark => Self::act_mark,
+            MarkShown => |this: &mut Self, cx: &mut Context<Self>| this.act_mark_shown(true, cx),
+            UnmarkShown => |this: &mut Self, cx: &mut Context<Self>| this.act_mark_shown(false, cx),
+            NextMark => |this: &mut Self, cx: &mut Context<Self>| this.act_step_mark(false, cx),
+            PreviousMark => |this: &mut Self, cx: &mut Context<Self>| this.act_step_mark(true, cx),
+            ClearReferences => Self::act_clear_references,
+            NextReference => |this: &mut Self, cx: &mut Context<Self>| this.act_step_reference(false, cx),
+            PreviousReference => |this: &mut Self, cx: &mut Context<Self>| this.act_step_reference(true, cx),
+            TimeDate => look(|s| s.time = TimeFormat::DateTime),
+            TimeDay => look(|s| s.time = TimeFormat::TimeOfDay),
+            TimeUtcDate => look(|s| s.time = TimeFormat::UtcDateTime),
+            TimeUtcDay => look(|s| s.time = TimeFormat::UtcTimeOfDay),
+            TimeEpoch => look(|s| s.time = TimeFormat::Epoch),
+            TimeStart => look(|s| s.time = TimeFormat::SinceStart),
+            TimeCaptured => look(|s| s.time = TimeFormat::SinceCaptured),
+            TimeDisplayed => look(|s| s.time = TimeFormat::SinceDisplayed),
             GoBack => |this: &mut Self, cx: &mut Context<Self>| this.act_history(-1, cx),
             GoForward => |this: &mut Self, cx: &mut Context<Self>| this.act_history(1, cx),
             GoNext => |this: &mut Self, cx: &mut Context<Self>| this.table.update(cx, |t, cx| t.step(1, cx)),
@@ -2870,6 +2942,21 @@ impl Shell {
                                 eprintln!("packetide script: {e}");
                             }
                         }
+                        // find:bytes hex=02 fd
+                        "find" => {
+                            let (how, text) = arg.split_once('=').unwrap_or(("", &arg));
+                            this.set_find(how);
+                            let text = text.to_string();
+                            this.find
+                                .input
+                                .update(cx, |i, cx| i.set_value(text, window, cx));
+                            this.act_find(window, cx);
+                        }
+                        // Any action by its name, such as act:FindNext.
+                        "act" => match cx.build_action(&format!("packetide::{arg}"), None) {
+                            Ok(a) => window.dispatch_action(a, cx),
+                            Err(e) => eprintln!("packetide script: {e}"),
+                        },
                         "gotodialog" => this.act_go_to(&GoToPacket, window, cx),
                         "options" => this.act_capture_options(&CaptureOptions, window, cx),
                         "live" => this.start_capture(arg.parse().unwrap_or(0), window, cx),

@@ -849,7 +849,7 @@ impl Capture {
     }
 
     /// Digits after the point in `e`'s time: as many as its clock had, as in Wireshark.
-    fn time_digits(&self, e: &FrameIndexEntry) -> usize {
+    pub fn time_digits(&self, e: &FrameIndexEntry) -> usize {
         // While Pass 0 runs its interfaces aren't here yet; most clocks count microseconds.
         e.time_digits(&self.sections.lock().unwrap()).unwrap_or(6)
     }
