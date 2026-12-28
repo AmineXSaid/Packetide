@@ -162,6 +162,15 @@ Remove-Item Env:PACKETIDE_WORKER
 - [ ] Decode as on a packet of an unusual port shows it as the protocol chosen
 - [ ] Right-click a field in the details, Apply as Column adds it to the list; right-click its title moves, edits and removes it
 
+**Statistics**
+
+- [ ] Statistics, Conversations lists the capture's conversations; a double-click on one shows only its packets
+- [ ] Statistics, Protocol hierarchy, Endpoints, Capture file properties and Expert information show the same numbers as Wireshark's windows
+- [ ] Statistics, I/O graph: drag zooms, a double-click shows all of it, a click goes to the packet; a filter typed in a line draws it
+- [ ] Under By protocol there are only the capture's own, such as SOME/IP; Displayed only counts what the filter lets through
+- [ ] Copy puts a table in the clipboard that Excel pastes in columns
+- [ ] Statistics opened during a capture count again with the reload button
+
 **Live capture**
 
 - [ ] The interface list shows your adapters

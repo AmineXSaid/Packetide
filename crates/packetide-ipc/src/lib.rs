@@ -6,7 +6,11 @@
 
 use std::io::{self, Read, Write};
 
-pub const IPC_VERSION: u32 = 14;
+mod stats;
+
+pub use stats::*;
+
+pub const IPC_VERSION: u32 = 15;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -33,6 +37,7 @@ mod tag {
     pub const FOLLOW: u8 = 0x10;
     pub const MARK: u8 = 0x11;
     pub const CELLS: u8 = 0x12;
+    pub const STATS: u8 = 0x15;
     pub const DECODE_AS: u8 = 0x13;
     pub const OPTIONS: u8 = 0x14;
 
@@ -56,6 +61,9 @@ mod tag {
     pub const STREAM: u8 = 0x92;
     pub const STREAM_DATA: u8 = 0x93;
     pub const CELLS_REPLY: u8 = 0x94;
+    pub const STATS_TABLE: u8 = 0x97;
+    pub const STATS_SERIES: u8 = 0x98;
+    pub const PROPERTIES: u8 = 0x99;
     pub const DECODE_AS_REPLY: u8 = 0x95;
     pub const PREFS: u8 = 0x96;
 }
@@ -176,6 +184,13 @@ pub enum Request {
         req: u32,
         frame: u32,
         file_off: u64,
+    },
+    /// Counts something over the capture, or over what is `displayed`: tables, points or
+    /// properties, then [`Message::FilterDone`]. They run one after the other.
+    Stats {
+        req: u32,
+        displayed: bool,
+        what: Stats,
     },
     /// The first message to a worker started with `--options`, and only to such a one.
     Options(Vec<Opt>),
@@ -583,7 +598,7 @@ pub struct Field {
     pub type_name: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Message {
     Hello {
         ipc_version: u32,
@@ -664,6 +679,19 @@ pub enum Message {
         tables: Vec<DecodeTable>,
     },
     Prefs(Prefs),
+    /// A table, or more rows of the one with the same id.
+    StatsTable {
+        req: u32,
+        table: Table,
+    },
+    StatsSeries {
+        req: u32,
+        points: Points,
+    },
+    Properties {
+        req: u32,
+        about: Box<Properties>,
+    },
     Value {
         req: u32,
         value: String,
@@ -944,6 +972,23 @@ impl Request {
                 }
                 w
             }
+            Request::Stats {
+                req,
+                displayed,
+                what,
+            } => {
+                let mut w = W::new(tag::STATS);
+                w.u32(*req).u8(what.number()).u8(*displayed as u8);
+                match what {
+                    Stats::Series(s) => {
+                        w.u8(s.unit as u8).u32(s.interval_us);
+                        w.str(&s.filter).str(&s.field)
+                    }
+                    Stats::Tree(name) => w.u8(0).u32(0).str("").str(name),
+                    _ => w.u8(0).u32(0).str("").str(""),
+                };
+                w
+            }
             Request::Quit => W::new(tag::QUIT),
         };
         w.finish()
@@ -1035,6 +1080,34 @@ impl Request {
                 frames: c.list(4, |c| c.u32())?,
                 columns: c.list(4, |c| c.str())?,
             },
+            tag::STATS => {
+                let (req, what, displayed) = (c.u32()?, c.u8()?, c.u8()? != 0);
+                let (unit, interval_us) = (c.u8()?, c.u32()?);
+                let (filter, name) = (c.str()?, c.str()?);
+                let what = match what {
+                    0 => Stats::Properties,
+                    1 => Stats::Hierarchy,
+                    2 => Stats::Talkers,
+                    3 => Stats::Series(Series {
+                        unit: Unit::ALL
+                            .into_iter()
+                            .find(|u| *u as u8 == unit)
+                            .ok_or_else(|| bad(format!("unknown unit {unit}")))?,
+                        interval_us,
+                        filter,
+                        field: name,
+                    }),
+                    4 => Stats::Expert,
+                    5 => Stats::Tree(name),
+                    6 => Stats::Kinds,
+                    k => return Err(bad(format!("unknown statistics {k}"))),
+                };
+                Request::Stats {
+                    req,
+                    displayed,
+                    what,
+                }
+            }
             tag::DECODE_AS => Request::DecodeAs {
                 req: c.u32()?,
                 frame: c.u32()?,
@@ -1212,6 +1285,21 @@ impl Message {
                     .u32(*matched)
                     .u8(*cancelled as u8 | (*one_pass as u8) << 1)
                     .str(error);
+                w
+            }
+            Message::StatsTable { req, table } => {
+                let mut w = W::new(tag::STATS_TABLE);
+                table.encode(w.u32(*req));
+                w
+            }
+            Message::StatsSeries { req, points } => {
+                let mut w = W::new(tag::STATS_SERIES);
+                points.encode(w.u32(*req));
+                w
+            }
+            Message::Properties { req, about } => {
+                let mut w = W::new(tag::PROPERTIES);
+                about.encode(w.u32(*req));
                 w
             }
             Message::Cells { req, rows } => {
@@ -1562,6 +1650,18 @@ impl Message {
                     rows: c.table(rows, columns)?,
                 }
             }
+            tag::STATS_TABLE => Message::StatsTable {
+                req: c.u32()?,
+                table: Table::decode(&mut c)?,
+            },
+            tag::STATS_SERIES => Message::StatsSeries {
+                req: c.u32()?,
+                points: Points::decode(&mut c)?,
+            },
+            tag::PROPERTIES => Message::Properties {
+                req: c.u32()?,
+                about: Box::new(Properties::decode(&mut c)?),
+            },
             tag::DECODE_AS_REPLY => Message::DecodeAs {
                 req: c.u32()?,
                 tables: c.list(17, |c| {

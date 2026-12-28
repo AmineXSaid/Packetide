@@ -10,6 +10,7 @@ T = {
   "success":"#86B092","danger":"#DE8573","info":"#8EAACB",
   "filter.valid":"#0E1C12","filter.invalid":"#2A120F","filter.warn":"#271E0C",
   "hex.highlight":"#3E3013","hex.hover":"#1B2129",
+  "series.1":"#5B93DC","series.2":"#C9743A","series.3":"#2FAF87","series.4":"#B07CC6",
  },
  "light": {
   "bg.app":"#E7EAEE","bg.surface":"#FFFFFF","bg.raised":"#F6F7F9","bg.row-alt":"#F7F8FA",
@@ -20,6 +21,7 @@ T = {
   "success":"#2F6E44","danger":"#A8402E","info":"#3A6390",
   "filter.valid":"#E3F3E7","filter.invalid":"#FBE3DE","filter.warn":"#FCF0D2",
   "hex.highlight":"#F8DE9E","hex.hover":"#E4EAF2",
+  "series.1":"#2F6FB7","series.2":"#B8621B","series.3":"#14907A","series.4":"#8A4FA8",
  },
 }
 # Packet colouring-rule tints: (dark bg, light bg). Text stays text.primary except "error".
@@ -103,15 +105,18 @@ pub mod font {
 def rid(k): return k.replace(".","_").replace("-","_")
 
 def write_rust():
-    keys=list(T["dark"].keys())
+    keys=[k for k in T["dark"] if not k.startswith("series.")]
+    series=[k for k in T["dark"] if k.startswith("series.")]
     o=[RUST_HEAD,"#[derive(Clone, Copy, Debug)]\npub struct Colors {\n"]
     o+= [f"    pub {rid(k)}: u32,\n" for k in keys]
+    o.append(f"    /// Lines of a graph, in this order.\n    pub series: [u32; {len(series)}],\n")
     o.append("}\n\n#[derive(Clone, Copy, Debug)]\npub struct PacketTints {\n")
     o+= [f"    pub {rid(k)}: u32,\n" for k in TINTS]
     o.append("    pub error_bg: u32,\n    pub error_fg: u32,\n}\n\n#[derive(Clone, Copy, Debug)]\npub struct Theme {\n    pub name: &'static str,\n    pub c: Colors,\n    pub tint: PacketTints,\n}\n")
     for i,(mode,const) in enumerate((("dark","DARK"),("light","LIGHT"))):
         o.append(f"\npub const {const}: Theme = Theme {{\n    name: \"{mode}\",\n    c: Colors {{\n")
         o+= [f"        {rid(k)}: 0x{T[mode][k][1:].upper()},\n" for k in keys]
+        o.append(f"        series: [{', '.join('0x'+T[mode][k][1:].upper() for k in series)}],\n")
         o.append("    },\n    tint: PacketTints {\n")
         o+= [f"        {rid(k)}: 0x{v[i][1:].upper()},\n" for k,v in TINTS.items()]
         o.append(f"        error_bg: 0x{ERROR[mode][0][1:].upper()},\n        error_fg: 0x{ERROR[mode][1][1:].upper()},\n    }},\n}};\n")

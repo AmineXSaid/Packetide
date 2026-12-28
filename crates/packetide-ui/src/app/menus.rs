@@ -57,6 +57,12 @@ actions!(
         FollowUdp,
         FollowTls,
         FollowHttp,
+        ShowProperties,
+        ShowHierarchy,
+        ShowConversations,
+        ShowEndpoints,
+        ShowGraph,
+        ShowExperts,
         /// Copies from the pane that has the focus.
         CopyFocused,
         CopyText,
@@ -122,6 +128,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-shift-i", ApplyColumn, None),
         KeyBinding::new("ctrl-shift-p", EditPreferences, None),
         KeyBinding::new("ctrl-shift-u", DecodePacketAs, None),
+        KeyBinding::new("ctrl-alt-shift-c", ShowProperties, None),
         KeyBinding::new("f3", FindNext, None),
         KeyBinding::new("ctrl-n", FindNext, None),
         KeyBinding::new("shift-f3", FindPrevious, None),
@@ -442,14 +449,16 @@ fn build(
                     .check("Bounded-RAM mode", on(Memory::Bounded), MemoryBounded)
             })
             .sep()
-            .needs_m4(&["Enabled protocols…", "Expert information"]),
-        "Statistics" => m.needs_m4(&[
-            "Capture file properties",
-            "Protocol hierarchy",
-            "Conversations",
-            "Endpoints",
-            "I/O graphs",
-        ]),
+            .item("Expert information", ShowExperts, can.file)
+            .sep()
+            .needs_m4(&["Enabled protocols…"]),
+        "Statistics" => m
+            .item("Capture file properties", ShowProperties, can.file)
+            .item("Protocol hierarchy", ShowHierarchy, can.file)
+            .item("Conversations", ShowConversations, can.file)
+            .item("Endpoints", ShowEndpoints, can.file)
+            .item("I/O graph", ShowGraph, can.file)
+            .item("Expert information", ShowExperts, can.file),
         "Telephony" => m.needs_m4(&["VoIP calls", "RTP streams", "SIP flows"]),
         "Wireless" => m.needs_m4(&["Bluetooth ATT server attributes", "WLAN traffic"]),
         "Tools" => m.needs_m4(&["Firewall ACL rules", "Lua console"]),

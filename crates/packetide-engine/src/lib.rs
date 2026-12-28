@@ -24,9 +24,10 @@ mod process;
 
 pub use packetide_core::cols::{BLOCK_ROWS, ColBlock, ColRow, RowRef};
 pub use packetide_ipc::{
-    About, Choice, Color, ConfigInput, ConfigKind, DataSource, DecodeTable, DecodeValue, Field,
-    FieldKind, FinalRow, FindHow, FindIn, MarkKind, Node, Opt, Pref, PrefColumn, PrefKind,
-    PrefModule, Prefs, Relation, Stream, StreamOf, StreamPart,
+    About, Cell, CellKind, Choice, Color, ConfigInput, ConfigKind, DataSource, DecodeTable,
+    DecodeValue, Field, FieldKind, FinalRow, FindHow, FindIn, Interface, MarkKind, Node, Opt,
+    Points, Pref, PrefColumn, PrefKind, PrefModule, Prefs, Properties, Relation, Section, Series,
+    Stats, StatsRow, Stream, StreamOf, StreamPart, Table, Tally, Unit,
 };
 pub use process::find_worker;
 
@@ -281,6 +282,35 @@ pub enum FollowEvent {
     },
 }
 
+/// What [`Engine::stats`] answers with, over time.
+#[derive(Clone, Debug)]
+pub enum StatsEvent {
+    /// A table, or more rows of the one with the same id.
+    Table(Table),
+    Points(Points),
+    Properties(Box<Properties>),
+    /// Frames up to `scanned_to` (exclusive) were looked at.
+    Progress {
+        scanned_to: u64,
+    },
+    /// `one_pass`: counted before the whole file was read (a live capture).
+    Done {
+        cancelled: bool,
+        one_pass: bool,
+        error: Option<String>,
+    },
+}
+
+type StatsSink = Box<dyn FnMut(StatsEvent) + Send>;
+
+fn never_counted(why: &str) -> StatsEvent {
+    StatsEvent::Done {
+        cancelled: false,
+        one_pass: false,
+        error: Some(why.to_string()),
+    }
+}
+
 type FollowSink = Box<dyn FnMut(FollowEvent) + Send>;
 
 /// The end of a run that never got to do anything.
@@ -306,6 +336,7 @@ enum Pending {
     Reply(mpsc::Sender<Message>),
     Filter(FilterSink),
     Follow(FollowSink),
+    Stats(StatsSink),
 }
 
 impl Pending {
@@ -319,6 +350,7 @@ impl Pending {
             }
             Pending::Filter(mut sink) => sink(never_ran(why)),
             Pending::Follow(mut sink) => sink(never_followed(why)),
+            Pending::Stats(mut sink) => sink(never_counted(why)),
         }
     }
 }
@@ -1252,6 +1284,23 @@ impl Engine {
             })
     }
 
+    /// Counts something over the capture, or over the packets the applied filter displays.
+    /// Events arrive on a background thread; [`Engine::cancel_filter`] stops it. Several run
+    /// one after the other.
+    pub fn stats(
+        &self,
+        what: Stats,
+        displayed: bool,
+        sink: impl FnMut(StatsEvent) + Send + 'static,
+    ) -> u32 {
+        self.s
+            .run(Pending::Stats(Box::new(sink)), |req| Request::Stats {
+                req,
+                displayed,
+                what,
+            })
+    }
+
     /// Marks packets (0-based, first and last of each run) or makes them time references, or
     /// takes that back. Filters applied and trees opened afterwards know.
     pub fn mark(&self, what: MarkKind, on: bool, runs: &[(u64, u64)]) {
@@ -1648,6 +1697,38 @@ impl Shared {
                 sink(more);
                 let mut g = self.pending.lock().unwrap();
                 g.insert(req, Pending::Follow(sink));
+                drop(g);
+                if self.shutting_down.load(Ordering::Acquire) {
+                    self.fail_pending("the capture was closed");
+                }
+            }
+            (Some(Pending::Stats(mut sink)), m) => {
+                drop(g);
+                let more = match m {
+                    Message::StatsTable { table, .. } => StatsEvent::Table(table),
+                    Message::StatsSeries { points, .. } => StatsEvent::Points(points),
+                    Message::Properties { about, .. } => StatsEvent::Properties(about),
+                    Message::FilterMatches { scanned_to, .. } => StatsEvent::Progress {
+                        scanned_to: scanned_to as u64,
+                    },
+                    Message::FilterDone {
+                        cancelled,
+                        one_pass,
+                        error,
+                        ..
+                    } => {
+                        return sink(StatsEvent::Done {
+                            cancelled,
+                            one_pass,
+                            error: (!error.is_empty()).then_some(error),
+                        });
+                    }
+                    Message::Error { message, .. } => return sink(never_counted(&message)),
+                    _ => return,
+                };
+                sink(more);
+                let mut g = self.pending.lock().unwrap();
+                g.insert(req, Pending::Stats(sink));
                 drop(g);
                 if self.shutting_down.load(Ordering::Acquire) {
                     self.fail_pending("the capture was closed");
@@ -2051,6 +2132,9 @@ impl Shared {
                 | Message::Rows { req, .. }
                 | Message::Cells { req, .. }
                 | Message::DecodeAs { req, .. }
+                | Message::StatsTable { req, .. }
+                | Message::StatsSeries { req, .. }
+                | Message::Properties { req, .. }
                 | Message::Value { req, .. }
                 | Message::About { req, .. }
                 | Message::FieldAt { req, .. }

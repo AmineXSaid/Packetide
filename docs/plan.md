@@ -267,3 +267,12 @@ Packetide/
 - **Decode as** offers what the selected packet has, and takes ranges of ports.
 - **Columns** of the user's own: a field, the first of several (`a || b`) or an expression, with the texts tshark shows for them. They are made for the rows on screen as they are shown, not kept in the sidecars, so they cost nothing when the file is loaded. Sorting by one dissects every packet shown once more, with the limits of the other text columns.
 - IPC version 14.
+
+*As built (M4, second part: statistics):*
+
+- **One pane** in place of the details and the bytes (Larger: of the packet list too), opened from Statistics or Analyze: capture file properties, protocol hierarchy, conversations, endpoints, I/O graph, expert information, and what protocols count themselves (`stats_tree`: SOME/IP messages, HTTP requests and so on), of which only the capture's own are listed.
+- **In the worker** (`serve_stats.c`), each is a run of its own over the packets, as a filter is: between two pieces of other work, cancelled when it isn't wanted any more, and over what is displayed if asked. A tap listener only hears of its own run's packets. The I/O graph uses Wireshark's own `io_graph_item`; intervals without packets aren't sent.
+- **Tables** sort by any column (what is under a row stays there), are searched, copied for a spreadsheet, and filter the packets with a double-click or the filter menu.
+- **I/O graph:** up to four lines, each with its display filter, all in one unit so that there is one axis; intervals from 100 µs to 1 h, chosen by the capture's length unless set; zoom, a readout of every line, and a click goes to the packet. No peak is lost when there are more intervals than pixels.
+- **Checked against tshark** for every capture of the comparison: `conv`, `endpoints`, `io,phs`, `expert`, `io,stat` and every `,tree`. tshark is run three times for it, since some of its numbers depend on what else was asked in the same run.
+- IPC version 15.

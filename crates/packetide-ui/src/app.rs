@@ -11,6 +11,7 @@ mod packets;
 mod preferences;
 #[cfg(test)]
 mod smoke;
+mod statistics;
 mod stream;
 mod welcome;
 
@@ -37,6 +38,7 @@ use crate::panes::detail_tree::{DetailEvent, DetailTree, FieldMenu, Selected};
 use crate::panes::hex_view::{HexEvent, HexView, Source as HexSource};
 use crate::panes::packet_table::{PacketTable, TableEvent};
 use crate::panes::related::Related;
+use crate::panes::stats_view::Page;
 use crate::recents::{self, Recent, thousands};
 use crate::settings::{self, Density, Layout, Memory, Settings, ThemeChoice, TimeFormat};
 use crate::theme::{self, BODY, CAPTION, LABEL, TITLE, palette};
@@ -301,6 +303,7 @@ pub struct Shell {
     marks_due: bool,
     /// The stream being followed.
     streaming: Option<stream::Following>,
+    statistics: Option<statistics::Statistics>,
     /// A step along a conversation under way.
     stepping: Option<(u64, Task<()>)>,
 
@@ -529,6 +532,7 @@ impl Shell {
             find,
             marks_due: false,
             streaming: None,
+            statistics: None,
             stepping: None,
             filter,
             check: Check::Empty,
@@ -664,6 +668,7 @@ impl Shell {
         self.find.reset();
         self.marks_due = false;
         self.streaming = None;
+        self.statistics = None;
         self.stepping = None;
         self.queued = None;
         self.ac = None;
@@ -1084,8 +1089,13 @@ impl Shell {
             return;
         }
         let table = self.table.read(cx).focus.clone();
-        let panes = match &self.streaming {
-            Some(s) => vec![table, s.view.read(cx).focus.clone()],
+        let other = match (&self.statistics, &self.streaming) {
+            (Some(s), _) => Some(s.view.read(cx).focus.clone()),
+            (_, Some(s)) => Some(s.view.read(cx).focus.clone()),
+            _ => None,
+        };
+        let panes = match other {
+            Some(other) => vec![table, other],
             None => vec![
                 table,
                 self.details.read(cx).focus.clone(),
@@ -2686,6 +2696,12 @@ impl Render for Shell {
             FollowUdp => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_follow(Some("udp"), w, cx),
             FollowTls => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_follow(Some("tls"), w, cx),
             FollowHttp => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_follow(Some("http"), w, cx),
+            ShowProperties => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Properties, w, cx),
+            ShowHierarchy => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Hierarchy, w, cx),
+            ShowConversations => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Conversations, w, cx),
+            ShowEndpoints => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Endpoints, w, cx),
+            ShowGraph => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Graph, w, cx),
+            ShowExperts => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Expert, w, cx),
             NextInConversation => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_conversation(false, w, cx),
             PreviousInConversation => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_conversation(true, w, cx),
             CopyFocused => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_copy(What::Focused, w, cx),

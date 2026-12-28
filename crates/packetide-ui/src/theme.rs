@@ -299,6 +299,7 @@ pub struct Palette {
     pub filter_warn: Hsla,
     pub hex_highlight: Hsla,
     pub hex_hover: Hsla,
+    pub series: [Hsla; 4],
 }
 
 pub fn palette() -> Palette {
@@ -328,6 +329,7 @@ pub fn palette() -> Palette {
         filter_warn: h(c.filter_warn),
         hex_highlight: h(c.hex_highlight),
         hex_hover: h(c.hex_hover),
+        series: c.series.map(h),
     }
 }
 
@@ -483,6 +485,12 @@ mod high_contrast {
             filter_warn: win,
             hex_highlight: face,
             hex_hover: face,
+            // Lines have to be told apart, on whatever the window's colour is.
+            series: if (win >> 8 & 0xff) < 0x80 {
+                super::tide::DARK.c.series
+            } else {
+                super::tide::LIGHT.c.series
+            },
         })
     }
 }

@@ -1,9 +1,12 @@
 pub mod detail_tree;
 pub mod hex_view;
+pub mod io_graph;
 pub mod marked;
 pub mod order;
 pub mod packet_table;
 pub mod related;
+pub mod stats_table;
+pub mod stats_view;
 pub mod stream_view;
 
 use gpui_kit::*;

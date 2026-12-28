@@ -49,6 +49,7 @@ Always use semantic tokens in code. Never use raw hex values.
 | `filter.warn` | `#271E0C` | `#FCF0D2` | Filter bar background: deprecated or slow |
 | `hex.highlight` | `#3E3013` | `#F8DE9E` | Bytes of the selected tree field |
 | `hex.hover` | `#1B2129` | `#E4EAF2` | Bytes of the hovered tree field |
+| `series.1` to `series.4` | `#5B93DC` `#C9743A` `#2FAF87` `#B07CC6` | `#2F6FB7` `#B8621B` `#14907A` `#8A4FA8` | Lines of a graph, always in this order. Told apart with every kind of colour vision; never more than four |
 
 Every text token passes WCAG AA (4.5:1) on `bg.surface`, `bg.raised`, `bg.hover` and `bg.selected` in both themes. See `contrast.txt`.
 

@@ -69,7 +69,7 @@ fn short(text: &str) -> String {
     }
 }
 
-fn item(
+pub(super) fn item(
     label: impl Into<SharedString>,
     enabled: bool,
     f: impl Fn(&mut Window, &mut App) + 'static,
@@ -123,7 +123,7 @@ fn conversation_menu(
     })
 }
 
-fn copy(label: &'static str, text: Option<String>) -> PopupMenuItem {
+pub(super) fn copy(label: &'static str, text: Option<String>) -> PopupMenuItem {
     let enabled = text.as_ref().is_some_and(|t| !t.is_empty());
     item(label, enabled, move |_, cx| {
         let text = text.clone().unwrap_or_default();
@@ -132,7 +132,7 @@ fn copy(label: &'static str, text: Option<String>) -> PopupMenuItem {
 }
 
 /// Apply as Filter and Prepare as Filter for `filter`.
-fn filter_menus(
+pub(super) fn filter_menus(
     mut m: PopupMenu,
     shell: &WeakEntity<Shell>,
     filter: &str,

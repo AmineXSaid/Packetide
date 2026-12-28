@@ -116,6 +116,7 @@ impl Shell {
     }
 
     fn follow_packet(&mut self, s: &StreamOf, f: u64, window: &mut Window, cx: &mut Context<Self>) {
+        self.statistics = None;
         let before = match self.streaming.take() {
             Some(mut old) => {
                 old.stop();
@@ -146,7 +147,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn filter_shown(&self) -> String {
+    pub(super) fn filter_shown(&self) -> String {
         let a = self.applied.as_ref();
         a.map(|a| a.filter.text.clone()).unwrap_or_default()
     }

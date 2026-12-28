@@ -29,6 +29,8 @@ pub struct Colors {
     pub filter_warn: u32,
     pub hex_highlight: u32,
     pub hex_hover: u32,
+    /// Lines of a graph, in this order.
+    pub series: [u32; 4],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +84,7 @@ pub const DARK: Theme = Theme {
         filter_warn: 0x271E0C,
         hex_highlight: 0x3E3013,
         hex_hover: 0x1B2129,
+        series: [0x5B93DC, 0xC9743A, 0x2FAF87, 0xB07CC6],
     },
     tint: PacketTints {
         tcp: 0x111823,
@@ -127,6 +130,7 @@ pub const LIGHT: Theme = Theme {
         filter_warn: 0xFCF0D2,
         hex_highlight: 0xF8DE9E,
         hex_hover: 0xE4EAF2,
+        series: [0x2F6FB7, 0xB8621B, 0x14907A, 0x8A4FA8],
     },
     tint: PacketTints {
         tcp: 0xE8EEF7,

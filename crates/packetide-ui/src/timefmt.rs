@@ -36,6 +36,15 @@ fn write(zone: Option<&TimeZone>, date: bool, at: (i64, u32), digits: usize) -> 
     Some(out)
 }
 
+/// A time in ns since 1970, in the user's time zone, down to the ns.
+pub fn local_ns(ns: i64) -> String {
+    let at = (
+        ns.div_euclid(1_000_000_000),
+        ns.rem_euclid(1_000_000_000) as u32,
+    );
+    write(Some(local()), true, at, 9).unwrap_or_default()
+}
+
 /// `e`'s own time in `how`; None if it has none, or `how` says when it was after another one.
 pub fn absolute(how: TimeFormat, e: &FrameIndexEntry, digits: usize) -> Option<String> {
     let at = e.has_ts().then(|| (e.ts_secs, e.nsecs()))?;

@@ -4,6 +4,7 @@
 mod automotive;
 mod bench;
 mod oracle;
+mod stats;
 
 use std::path::PathBuf;
 use std::process::ExitCode;

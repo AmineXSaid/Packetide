@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 14u
+#define PACKETIDE_IPC_VERSION 15u
 
 /* app -> worker */
 enum {
@@ -50,6 +50,34 @@ enum {
 	PI_REQ_DECODE_AS = 0x13,    /* u32 req, u32 frame, u64 file_off: what Decode As can change about it */
 	PI_REQ_OPTIONS = 0x14,      /* u32 n, n x (u8 kind (PI_OPTION_*), str): the first message, and only
 	                               if the worker was started with --options */
+	PI_REQ_STATS = 0x15,        /* u32 req, u8 what (PI_STATS_*), u8 1 for only what is displayed, u8 unit
+	                               (SERIES: io_graph_item_unit_t), u32 interval (SERIES: us), str filter
+	                               (SERIES: of the packets counted), str the field (SERIES) or the name
+	                               (TREE). STATS_TABLE..., STATS_SERIES or PROPERTIES, then FILTER_DONE.
+	                               They run one after the other, beside filters and searches */
+};
+
+enum {
+	PI_STATS_PROPERTIES = 0,
+	PI_STATS_HIERARCHY = 1,
+	PI_STATS_TALKERS = 2, /* conversations and endpoints of every protocol that has them */
+	PI_STATS_SERIES = 3,  /* an I/O graph */
+	PI_STATS_EXPERT = 4,
+	PI_STATS_TREE = 5,    /* what a protocol counts itself, by the name KINDS gives */
+	PI_STATS_KINDS = 6,   /* those there are; answered at once */
+};
+
+/* What a table's cells are: str for TEXT and NUMERAL (a number as text), u64 for COUNT, BYTES and
+ * NUMBER (UINT64_MAX: none), f64 for the rest (NaN: none). */
+enum {
+	PI_CELL_TEXT = 0,
+	PI_CELL_NUMERAL = 1,
+	PI_CELL_COUNT = 2,
+	PI_CELL_BYTES = 3,
+	PI_CELL_NUMBER = 4,
+	PI_CELL_SECONDS = 5,
+	PI_CELL_PERCENT = 6,
+	PI_CELL_BITRATE = 7,
 };
 
 enum { PI_OPTION_PREF = 0 /* as tshark's -o */, PI_OPTION_DECODE_AS = 1 /* as its -d */ };
@@ -117,6 +145,19 @@ enum {
 	                               u32 n columns, n x (str title, str description, u8 mode
 	                               (uat_text_mode_t), u32 n choices, n x (str value, str label)),
 	                               u32 n rows, n x n columns x str)) */
+	PI_MSG_STATS_TABLE = 0x97,  /* u32 req, str id, str title, u32 how many rows there are (not all are
+	                               sent if they are too many), u32 n columns, n x (str title, u8 PI_CELL_*),
+	                               u32 n rows, n x (u16 depth, str filter ("": none), u32 frame (0: none),
+	                               n columns x cell). The same id again: more of its rows */
+	PI_MSG_STATS_SERIES = 0x98, /* u32 req, u32 interval, u32 n intervals, u32 n, n x (u32 interval no.,
+	                               f64 value, u32 its first frame): those with packets */
+	PI_MSG_PROPERTIES = 0x99,   /* u32 req, str file type, str link type, str compression ("": none), u64
+	                               size, u32 snapshot length, 3 x (all, displayed, marked: u32 packets,
+	                               u64 bytes, u8 has times, u64 first, u64 last (ns since 1970, signed)),
+	                               u32 n sections, n x (str hardware, str system, str program, u32 n, n x
+	                               str comment), u32 n interfaces, n x (str name, str description, str
+	                               capture filter, str link type, u32 snapshot length, u64 packets lost
+	                               (UINT64_MAX: unknown)) */
 };
 
 /*

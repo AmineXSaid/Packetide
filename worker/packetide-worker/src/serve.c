@@ -262,6 +262,16 @@ static gpointer reader_thread(gpointer data _U_)
 			r->expr = g_strndup((const char *)p + 20, n);
 			break;
 		}
+		case PI_REQ_STATS: {
+			NEED(15); r->req = rd_u32(p); r->node = p[4]; r->offset = (uint32_t)p[5] | (uint32_t)p[6] << 8;
+			r->frame = rd_u32(p + 7);
+			uint32_t n = rd_u32(p + 11); NEED(19 + (size_t)n);
+			r->expr = g_strndup((const char *)p + 15, n);
+			uint32_t m = rd_u32(p + 15 + n); NEED(19 + (size_t)n + m);
+			r->blob = (uint8_t *)g_strndup((const char *)p + 19 + n, m); /* a name */
+			r->blob_len = m;
+			break;
+		}
 		case PI_REQ_CELLS:
 			NEED(5); r->req = rd_u32(p); r->node = p[4];
 			r->blob_len = (uint32_t)(left - 5);
@@ -289,6 +299,7 @@ static gpointer reader_thread(gpointer data _U_)
 bad:
 		g_free(body);
 		g_free(r->expr);
+		g_free(r->blob);
 		g_free(r);
 		break;
 	}
@@ -2168,6 +2179,8 @@ static void ahead_drop(void)
 	if (g_ahead.state > 0) g_atomic_int_set(&g_ahead.head, g_atomic_int_get(&g_ahead.tail));
 }
 
+#include "serve_stats.c"
+
 /* ---------- filter runs ----------
  *
  * A display filter run. Mirrors tshark -2 -Y: frames are visited in order; only frames
@@ -2217,10 +2230,14 @@ typedef struct {
 	needle_t needle;
 	register_follow_t *follower;
 	follow_info_t *follow;
+	listen_t *listener;
+	stats_t *stats;
 } fjob_t;
 
 static fjob_t *g_job; /* the display filter's run */
 static fjob_t *g_side; /* a search or a followed stream, which don't wait for it */
+static fjob_t *g_stat; /* statistics, nor do they */
+static GQueue g_stats = G_QUEUE_INIT; /* requests for more of them */
 
 /* What is displayed from now on (NULL: everything). */
 static void view_set(GArray *frames, GArray *cums)
@@ -2250,10 +2267,9 @@ static void names_changed(void)
 static void job_free(fjob_t *j)
 {
 	needle_clear(&j->needle);
-	if (j->follow) {
-		remove_tap_listener(j->follow);
-		follow_info_free(j->follow);
-	}
+	listen_stop(j->listener);
+	if (j->follow) follow_info_free(j->follow);
+	if (j->stats) stats_free(j->stats);
 	if (j->ahead) ahead_drop();
 	if (j->edt) epan_dissect_free(j->edt);
 	wtap_rec_cleanup(&j->rec);
@@ -2372,6 +2388,9 @@ static void job_finish(fjob_t *j, bool cancelled, const char *error)
 	if (j->follow) {
 		follow_flush(j);
 		if (!cancelled && !error) follow_about(j);
+	} else if (j->stats) {
+		if (j->stats->overflow && !error) error = "The interval is too short for so long a capture.";
+		if (!cancelled && !error) stats_send(j->req, j->stats);
 	} else if (!cancelled && !error && !j->aside) {
 		job_commit(j);
 		if (j->next > cf.count) job_keep(j);
@@ -2516,6 +2535,22 @@ static void side_stop(void)
 	g_side = NULL;
 }
 
+/* Only what is displayed: a list of matches, so the rest needn't be looked at. */
+static void job_only_displayed(fjob_t *j)
+{
+	if (!g_view.frames || !g_pass1_done || !cf.count) return;
+	const size_t words = ((size_t)cf.count + 63) / 64;
+	uint64_t *bm = g_new0(uint64_t, words);
+	for (unsigned k = 0; k < g_view.len; k++) {
+		const uint32_t idx = g_array_index(g_view.frames, uint32_t, k) - 1;
+		if (idx < cf.count) bm[idx >> 6] |= UINT64_C(1) << (idx & 63);
+	}
+	for (size_t w = 0; j->upper && w < words; w++) bm[w] &= j->upper[w];
+	g_free(j->upper);
+	j->upper = bm;
+	job_spread(j);
+}
+
 /* A search: which packets from `r->frame` to `r->file_off` have it. What is displayed stays. */
 static void serve_find(const request_t *r)
 {
@@ -2552,19 +2587,7 @@ static void serve_find(const request_t *r)
 		/* As the rows and the details are dissected. */
 		j->edt = epan_dissect_new(cf.epan, true, in == PI_FIND_IN_DETAILS);
 	}
-	/* Only what is displayed: a list of matches, so the rest needn't be looked at. */
-	if ((how & PI_FIND_DISPLAYED) && g_view.frames && g_pass1_done && cf.count) {
-		const size_t words = ((size_t)cf.count + 63) / 64;
-		uint64_t *bm = g_new0(uint64_t, words);
-		for (unsigned k = 0; k < g_view.len; k++) {
-			const uint32_t idx = g_array_index(g_view.frames, uint32_t, k) - 1;
-			if (idx < cf.count) bm[idx >> 6] |= UINT64_C(1) << (idx & 63);
-		}
-		for (size_t w = 0; j->upper && w < words; w++) bm[w] &= j->upper[w];
-		g_free(j->upper);
-		j->upper = bm;
-		job_spread(j);
-	}
+	if (how & PI_FIND_DISPLAYED) job_only_displayed(j);
 	g_side = j;
 }
 
@@ -2596,14 +2619,12 @@ static void serve_follow(const request_t *r)
 		follow_info_t *info = g_new0(follow_info_t, 1);
 		info->stream_id = stream;
 		info->substream_id = get_follow_sub_stream_id_func(f) ? sub_stream : SUBSTREAM_UNUSED;
-		GString *e = register_tap_listener(get_follow_tap_string(f), info, filter, 0, NULL,
-						   get_follow_tap_handler(f), NULL, NULL);
-		if (e) {
-			error = g_string_free(e, FALSE);
+		fjob_t *j = job_new(r->req, filter, df, 1, 0);
+		j->listener = listen_to(get_follow_tap_string(f), j, get_follow_tap_handler(f), info, df, 0, &error);
+		if (!j->listener) {
 			g_free(info);
-			dfilter_free(df);
+			job_free(j);
 		} else {
-			fjob_t *j = job_new(r->req, filter, df, 1, 0);
 			j->aside = true;
 			j->follower = f;
 			j->follow = info;
@@ -2615,6 +2636,125 @@ static void serve_follow(const request_t *r)
 	if (error) {
 		filter_done(r->req, 0, 0, false, false, error);
 		g_free(error);
+	}
+}
+
+/* Starts one kind of statistics, or answers at once if no packet has to be dissected. */
+static void stats_start(const request_t *r)
+{
+	const uint8_t what = (uint8_t)r->node;
+	const bool displayed = (r->offset & 0xff) != 0;
+	if (what == PI_STATS_PROPERTIES || what == PI_STATS_KINDS) {
+		if (what == PI_STATS_KINDS) send_kinds(r->req);
+		else send_properties(r->req);
+		filter_done(r->req, cf.count, 0, false, false, "");
+		return;
+	}
+	char *error = NULL;
+	dfilter_t *df = NULL;
+	stats_t *s = g_new0(stats_t, 1);
+	s->what = what;
+	s->listeners = g_ptr_array_new();
+	s->hf_index = -1;
+	s->last_item = -1;
+	fjob_t *j = NULL;
+	const char *name = (const char *)r->blob;
+	if (what == PI_STATS_SERIES) {
+		s->unit = (io_graph_item_unit_t)(r->offset >> 8);
+		s->interval = r->frame;
+		if (s->interval == 0 || s->interval > INT_MAX || s->unit >= NUM_IOG_ITEM_UNITS) {
+			error = g_strdup("There is no such graph.");
+		} else {
+			GString *e = check_field_unit(name, &s->hf_index, s->unit, "Packets");
+			if (e) error = g_string_free(e, FALSE);
+		}
+		const bool field = s->hf_index >= 0;
+		const bool any = r->expr[strspn(r->expr, " \t\r\n")] == '\0';
+		if (!error && !field && any) {
+			series_quick(s, displayed);
+			if (!s->overflow) send_series(r->req, s);
+			filter_done(r->req, cf.count, 0, false, false,
+				    s->overflow ? "The interval is too short for so long a capture." : "");
+			stats_free(s);
+			return;
+		}
+		/* As Wireshark's graphs: only packets with the field count. */
+		char *expr = !field ? g_strdup(r->expr) : any ? g_strdup(name) : g_strdup_printf("(%s) && (%s)", r->expr, name);
+		df_error_t *derr = NULL;
+		if (!error && !dfilter_compile(expr, &df, &derr)) {
+			error = g_strdup(derr && derr->msg ? derr->msg : "invalid filter");
+			df_error_free(&derr);
+		}
+		if (!error) j = job_new(r->req, expr, df, 1, 0);
+		g_free(expr);
+	}
+	if (!error && !j) {
+		j = job_new(r->req, "", NULL, 1, 0);
+		wtap_rec_init(&j->rec, DEFAULT_INIT_BUFFER_SIZE_2048);
+	}
+	switch (error ? PI_STATS_SERIES : what) {
+	case PI_STATS_SERIES: break;
+	case PI_STATS_HIERARCHY:
+		s->layers = g_node_new(NULL);
+		s->tree = true;
+		break;
+	case PI_STATS_TALKERS: {
+		s->talkers = g_ptr_array_new_with_free_func(talkers_free);
+		talkers_new_t n = { s, j };
+		conversation_table_iterate_tables(talkers_new, &n);
+		break;
+	}
+	case PI_STATS_EXPERT: {
+		s->experts = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+		s->expert_list = g_ptr_array_new_with_free_func(expert_free);
+		s->tree = s->cols = true; /* as the packets are colored; some say more when it is made */
+		listen_t *l = listen_to("expert", j, expert_packet, s, NULL, 0, &error);
+		if (l) g_ptr_array_add(s->listeners, l);
+		break;
+	}
+	case PI_STATS_TREE: {
+		stats_tree_cfg *c = stats_tree_get_cfg_by_abbr(name);
+		if (!c) {
+			error = g_strdup("There are no such statistics.");
+			break;
+		}
+		s->st = stats_tree_new(c, NULL, NULL);
+		listen_t *l = listen_to(c->tapname, j, stats_tree_packet, s->st, NULL, c->flags, &error);
+		if (!l) break;
+		g_ptr_array_add(s->listeners, l);
+		if (c->init) c->init(s->st);
+		s->tree = (c->flags & TL_REQUIRES_PROTO_TREE) != 0;
+		s->cols = (c->flags & TL_REQUIRES_COLUMNS) != 0;
+		break;
+	}
+	default: error = g_strdup("There are no such statistics.");
+	}
+	if (error) {
+		filter_done(r->req, 0, 0, false, false, error);
+		g_free(error);
+		if (j) job_free(j);
+		stats_free(s);
+		return;
+	}
+	j->aside = true;
+	j->stats = s;
+	if (!j->edt) {
+		j->need_cols = s->cols;
+		j->edt = epan_dissect_new(cf.epan, s->tree, false);
+	}
+	if (displayed) job_only_displayed(j);
+	g_stat = j;
+}
+
+static void job_drop_cancelled_stats(void)
+{
+	for (GList *l = g_stats.head, *next; l; l = next) {
+		request_t *r = l->data;
+		next = l->next;
+		if (!cancelled(r->req)) continue;
+		filter_done(r->req, 0, 0, true, false, "");
+		request_free(r);
+		g_queue_delete_link(&g_stats, l);
 	}
 }
 
@@ -2767,6 +2907,7 @@ static bool job_read_in_order(fjob_t *j, uint32_t fn, int *err, char **err_info)
 static bool job_found(fjob_t *j)
 {
 	if (j->df) return dfilter_apply_edt(j->df, j->edt);
+	if (j->stats) return true;
 	if (j->in == PI_FIND_IN_DETAILS)
 		return j->edt->tree && needle_in_tree(&j->needle, (const proto_node *)j->edt->tree);
 	epan_dissect_fill_in_columns(j->edt, false, true);
@@ -2847,10 +2988,19 @@ static bool job_step(fjob_t *j)
 		if (j->aside) {
 			/* A search sees the packets as they are shown. */
 			const fd_view_t keep = fd_view_enter(fd);
-			if (j->follow) epan_dissect_run_with_taps(j->edt, cf.cd_t, &j->rec, fd, j->need_cols ? &cf.cinfo : NULL);
-			else epan_dissect_run(j->edt, cf.cd_t, &j->rec, fd, j->need_cols ? &cf.cinfo : NULL);
+			if (j->stats && j->stats->hf_index >= 0) epan_dissect_prime_with_hfid(j->edt, j->stats->hf_index);
+			/* Its protocols must be there, and not only be said to be. */
+			if (j->stats && j->stats->layers) epan_dissect_fake_protocols(j->edt, false);
+			if (j->listener || (j->stats && j->stats->listeners->len)) {
+				g_tapping = j;
+				epan_dissect_run_with_taps(j->edt, cf.cd_t, &j->rec, fd, j->need_cols ? &cf.cinfo : NULL);
+				g_tapping = NULL;
+			} else {
+				epan_dissect_run(j->edt, cf.cd_t, &j->rec, fd, j->need_cols ? &cf.cinfo : NULL);
+			}
 			if (job_found(j)) {
-				g_array_append_val(j->matches, fn);
+				if (j->stats) stats_packet(j->stats, j->edt, fd);
+				else g_array_append_val(j->matches, fn);
 				j->matched++;
 			}
 			fd_view_leave(fd, keep);
@@ -3305,6 +3455,13 @@ static bool handle(request_t *r, uint32_t *available)
 	case PI_REQ_APPLY_FILTER: serve_apply(r); break;
 	case PI_REQ_FIND: serve_find(r); break;
 	case PI_REQ_FOLLOW: serve_follow(r); break;
+	case PI_REQ_STATS:
+		if (r->node == PI_STATS_KINDS) {
+			stats_start(r);
+			break;
+		}
+		g_queue_push_tail(&g_stats, r);
+		return true; /* keep */
 	case PI_REQ_MARK: serve_mark(r); break;
 	case PI_REQ_ROWS: serve_rows(r); break;
 	case PI_REQ_CELLS: serve_cells(r); break;
@@ -3665,7 +3822,14 @@ packetide_serve_main(int argc, char *argv[])
 		 * then it filters what there is and says it was one pass. */
 		const bool job_may_run = g_pass1_done || (g_live && !pass1_can_run);
 		const bool side_waits = job_turn(&g_side, job_may_run);
-		if (job_turn(&g_job, job_may_run) || side_waits) continue; /* more to filter now */
+		job_drop_cancelled_stats();
+		if (!g_stat && job_may_run && !g_queue_is_empty(&g_stats)) {
+			request_t *next = g_queue_pop_head(&g_stats);
+			stats_start(next);
+			request_free(next);
+		}
+		const bool stat_waits = job_turn(&g_stat, job_may_run) || (job_may_run && !g_queue_is_empty(&g_stats));
+		if (job_turn(&g_job, job_may_run) || side_waits || stat_waits) continue; /* more to filter now */
 
 		if (pass1_can_run) {
 			uint32_t want = available - cf.count;
@@ -3695,7 +3859,7 @@ packetide_serve_main(int argc, char *argv[])
 			continue;
 		}
 		/* Nobody waits for the index: on battery it may take longer. */
-		if (g_pass1_done && !g_job && !g_side) {
+		if (g_pass1_done && !g_job && !g_side && !g_stat) {
 			full_speed(!on_battery());
 			if (index_step()) continue;
 		}
@@ -3706,6 +3870,8 @@ packetide_serve_main(int argc, char *argv[])
 
 	if (g_job) job_free(g_job);
 	if (g_side) job_free(g_side);
+	if (g_stat) job_free(g_stat);
+	g_queue_clear_full(&g_stats, (GDestroyNotify)request_free);
 	cache_clear();
 	view_set(NULL, NULL);
 	if (g_p1_edt) epan_dissect_free(g_p1_edt);

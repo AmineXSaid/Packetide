@@ -283,6 +283,8 @@ struct Outcome {
     offered: usize,
     /// Streams followed, and those of them with data.
     followed: (usize, usize),
+    /// Rows and points of statistics compared.
+    counted: usize,
 }
 
 pub fn run(o: Options) -> io::Result<bool> {
@@ -520,6 +522,7 @@ pub fn run(o: Options) -> io::Result<bool> {
     let previews: usize = checked.iter().map(|(_, o)| o.previews).sum();
     let no_preview: usize = checked.iter().map(|(_, o)| o.no_preview).sum();
     let offered: usize = checked.iter().map(|(_, o)| o.offered).sum();
+    let counted: usize = checked.iter().map(|(_, o)| o.counted).sum();
     let (followed, with_data) = checked
         .iter()
         .fold((0, 0), |a, (_, o)| (a.0 + o.followed.0, a.1 + o.followed.1));
@@ -556,7 +559,7 @@ pub fn run(o: Options) -> io::Result<bool> {
         "Coverage: {nonempty} of {filters} filter runs matched at least one frame in tshark \
          ({derived_hit} of the {derived_runs} made from each file's own field values); \
          bytes compared for {bytes} frames; final rows (columns and color) for {final_rows} frames; {previews} previews \
-         ({no_preview} more could not be); {offered} field values and offered filters; {followed} followed streams ({with_data} with data); No./Time/Length for {timing} files (the formats \
+         ({no_preview} more could not be); {offered} field values and offered filters; {followed} followed streams ({with_data} with data); {counted} rows and points of statistics; No./Time/Length for {timing} files (the formats \
          Pass 0 reads); {keyed} files dissected with keys.\n"
     );
     if !failed.is_empty() {
@@ -1080,6 +1083,21 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
     if ctx.filters {
         for d in check_follow(ctx, &engine, &prefs, &path, &mut out.followed)? {
             out.failures.push(("followed stream".into(), d));
+        }
+    }
+    if ctx.filters {
+        let times: Vec<Option<i128>> = timing
+            .iter()
+            .map(|t| t[1].replace('.', "").parse().ok())
+            .collect();
+        let in_order = times.windows(2).all(|t| t[0].is_some() && t[0] <= t[1]);
+        let run = |args: &[String]| {
+            let mut all = vec!["-r", &path];
+            all.extend(args.iter().map(String::as_str));
+            Ok(tshark(ctx, &prefs, &all)?.1)
+        };
+        for d in crate::stats::check(&engine, in_order, &mut out.counted, run)? {
+            out.failures.push(("statistics".into(), d));
         }
     }
     for d in check_final_rows(ctx, &engine, &prefs, &path, &mut out.final_rows)? {

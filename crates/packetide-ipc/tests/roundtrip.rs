@@ -36,6 +36,21 @@ fn every_request_and_message_round_trips() {
             expr: "dns".into(),
         },
         Request::Cancel { req: 5 },
+        Request::Stats {
+            req: 20,
+            displayed: true,
+            what: Stats::Tree("someip_messages".into()),
+        },
+        Request::Stats {
+            req: 21,
+            displayed: false,
+            what: Stats::Series(Series {
+                unit: Unit::Load,
+                interval_us: 1_000_000,
+                filter: "ip".into(),
+                field: "smb.time".into(),
+            }),
+        },
         Request::Rows {
             req: 6,
             first: 9,
@@ -252,6 +267,68 @@ fn every_request_and_message_round_trips() {
             req: 8,
             value: "GET".into(),
             filter: "http.request.method == \"GET\"".into(),
+        },
+        Message::StatsTable {
+            req: 20,
+            table: Table {
+                id: "conversations.tcp".into(),
+                title: "TCP".into(),
+                all: 300_000,
+                columns: vec![
+                    ("Address A".into(), CellKind::Text),
+                    ("Stream".into(), CellKind::Number),
+                    ("Duration".into(), CellKind::Seconds),
+                ],
+                rows: vec![
+                    StatsRow {
+                        depth: 1,
+                        filter: "tcp.stream eq 0".into(),
+                        frame: Some(3),
+                        cells: vec![
+                            Cell::Text("10.0.0.1".into()),
+                            Cell::Whole(0),
+                            Cell::Real(0.25),
+                        ],
+                    },
+                    StatsRow {
+                        cells: vec![Cell::Text("".into()), Cell::None, Cell::None],
+                        ..Default::default()
+                    },
+                ],
+            },
+        },
+        Message::StatsSeries {
+            req: 21,
+            points: Points {
+                interval_us: 1000,
+                intervals: 9,
+                points: vec![(0, 1.5, 1), (8, -3.0, 40)],
+            },
+        },
+        Message::Properties {
+            req: 22,
+            about: Box::new(Properties {
+                format: "pcapng".into(),
+                size: 1 << 40,
+                all: Tally {
+                    packets: 3,
+                    bytes: 900,
+                    times: Some((-5, 7)),
+                },
+                sections: vec![Section {
+                    comments: vec!["from the bench".into()],
+                    ..Default::default()
+                }],
+                interfaces: vec![
+                    Interface {
+                        name: "eth0".into(),
+                        lost: Some(4),
+                        ..Default::default()
+                    },
+                    Interface::default(),
+                ],
+                ..Default::default()
+            }),
         },
         Message::Notice("a coloring rule was turned off".into()),
         Message::About {
