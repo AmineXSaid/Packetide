@@ -113,12 +113,16 @@ const DATED_NOW: &str = "canlogger-cl2000.txt";
 
 /// Writes every kind of file. `run` runs tshark with these arguments more; `dir` is empty.
 /// Not `same_again`: a packet's details change with every look at it, in Wireshark too.
+/// `wine`: the worker is the Windows one, tshark isn't. Wine writes UTC as `-0000`, and a
+/// transferred file called `/` is `\` there.
+#[allow(clippy::too_many_arguments)]
 pub fn check(
     engine: &Engine,
     dir: &Path,
     packets: u64,
     file: &str,
     same_again: bool,
+    wine: bool,
     checked: &mut usize,
     run: impl Fn(&[String]) -> io::Result<String>,
 ) -> io::Result<Vec<String>> {
@@ -244,7 +248,7 @@ pub fn check(
             bad.push(format!("{name}: {e}"));
             continue;
         }
-        let ours = String::from_utf8_lossy(&std::fs::read(at("text"))?).into_owned();
+        let mut ours = String::from_utf8_lossy(&std::fs::read(at("text"))?).into_owned();
         // `--color`: the coloring rule is a field, as in the app.
         let mut more = args(&["-2", "-Y", &until]);
         if name != "psml" {
@@ -259,6 +263,10 @@ pub fn check(
                 false => l,
             });
             theirs = lines.collect::<Vec<_>>().join("\n");
+        }
+        if wine {
+            ours = ours.replace("-0000", "+0000");
+            theirs = theirs.replace("-0000", "+0000");
         }
         bad.extend(difference(name, &ours, &theirs));
         *checked += 1;
@@ -294,6 +302,13 @@ pub fn check(
     let mut theirs = Vec::new();
     for k in kinds {
         theirs.extend(files(&at(k))?);
+    }
+    if wine {
+        for (n, _) in &mut theirs {
+            if n == "%2f" || n.starts_with("%2f(") {
+                n.replace_range(..3, "%5c");
+            }
+        }
     }
     *checked += theirs.len();
     // By what is in them: a name that two have gets a number.

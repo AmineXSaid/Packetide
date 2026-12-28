@@ -212,6 +212,8 @@ pub struct Options {
     pub tree: bool,
     pub filters: bool,
     pub exports: bool,
+    /// The worker is the Windows one, in Wine; tshark is this system's.
+    pub wine: bool,
 }
 
 impl Default for Options {
@@ -227,6 +229,7 @@ impl Default for Options {
             tree: true,
             filters: true,
             exports: true,
+            wine: false,
         }
     }
 }
@@ -242,6 +245,7 @@ struct Ctx {
     tree: bool,
     filters: bool,
     exports: bool,
+    wine: bool,
     rules: Rules,
     /// The type of each field.
     types: BTreeMap<String, String>,
@@ -431,6 +435,7 @@ pub fn run(o: Options) -> io::Result<bool> {
         tree: o.tree,
         filters: o.filters,
         exports: o.exports,
+        wine: o.wine,
     });
     let mut failed_first = Vec::new();
     if let Some(d) = check_fields(&ctx)? {
@@ -1115,6 +1120,7 @@ fn check_file(ctx: &Ctx, file: &Path, idx: usize) -> io::Result<Outcome> {
             frames,
             &name(file),
             ctx.indexed(file),
+            ctx.wine,
             &mut out.exported,
             run,
         )? {

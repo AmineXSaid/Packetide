@@ -27,6 +27,7 @@ options:
   --no-tree       skip tree comparison
   --no-filters    skip filter comparison
   --no-exports    skip the comparison of exported files
+  --wine          the worker is the Windows one, run by Wine: exports may differ as that makes them
 
 usage: cargo xtask bench [options]
 
@@ -74,6 +75,10 @@ fn main() -> ExitCode {
                     }
                     "--no-exports" => {
                         o.exports = false;
+                        Some(())
+                    }
+                    "--wine" => {
+                        o.wine = true;
                         Some(())
                     }
                     _ => None,

@@ -121,6 +121,7 @@ With `PACKETIDE_REQUIRE_DUMPCAP` set, a test that can't use dumpcap fails. Witho
 - The Wireshark installer's tshark is built with MSVC and with libraries our worker doesn't have (GeoIP, SMI, Kerberos decryption, Lua). A difference in those is not a bug in Packetide.
 - `dtn_udpcl_bpv7_eid_schemes.pcap` may differ in "Protocols in frame". Wireshark sorts BPv7 blocks with a comparison that leaves ties to the C library.
 - Under Wine, times in UTC ended in `-0000` instead of `+0000`. Real Windows should not do this; if it does, note it.
+- A transferred file called `/` is exported as `%5c` on Windows and `%2f` elsewhere, by Wireshark too.
 - The comparison has only been run with a tshark from a build folder, never with an installed one. If it stops at once with an error about folders or coloring rules, the comparison tool needs a fix, not the worker.
 
 ## 3. The app, by hand
