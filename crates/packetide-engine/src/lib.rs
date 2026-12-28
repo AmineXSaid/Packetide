@@ -21,12 +21,14 @@
 
 mod memory;
 mod process;
+pub mod sessions;
+pub mod uds;
 
 pub use packetide_core::cols::{BLOCK_ROWS, ColBlock, ColRow, RowRef};
 pub use packetide_ipc::{
     About, Cell, CellKind, Choice, Clock, Color, ConfigInput, ConfigKind, DataSource, DecodeTable,
     DecodeValue, Export, ExportKind, Field, FieldKind, FinalRow, FindHow, FindIn, Interface,
-    MarkKind, Node, Opt, Points, Pref, PrefColumn, PrefKind, PrefModule, Prefs, Properties,
+    MarkKind, Node, Opt, Part, Points, Pref, PrefColumn, PrefKind, PrefModule, Prefs, Properties,
     Relation, Section, Series, Stats, StatsRow, Stream, StreamOf, StreamPart, Table, Tally,
     TextFormat, Unit, Which as Packets,
 };
@@ -311,6 +313,8 @@ pub enum StatsEvent {
     Table(Table),
     Points(Points),
     Properties(Box<Properties>),
+    /// What [`Engine::sessions`] is made of.
+    Parts(Vec<Part>),
     /// Frames up to `scanned_to` (exclusive) were looked at.
     Progress {
         scanned_to: u64,
@@ -320,6 +324,20 @@ pub enum StatsEvent {
     Done {
         matched: u64,
         cancelled: bool,
+        one_pass: bool,
+        error: Option<String>,
+    },
+}
+
+/// What [`Engine::sessions`] answers with, over time.
+#[derive(Clone, Debug)]
+pub enum SessionsEvent {
+    Progress {
+        scanned_to: u64,
+    },
+    /// `one_pass`: made before the whole file was read (a live capture).
+    Done {
+        sessions: Option<Box<sessions::Sessions>>,
         one_pass: bool,
         error: Option<String>,
     },
@@ -1326,6 +1344,33 @@ impl Engine {
             })
     }
 
+    /// Finds the DoIP and SOME/IP sessions. Runs as [`Engine::stats`] does.
+    pub fn sessions(&self, mut sink: impl FnMut(SessionsEvent) + Send + 'static) -> u32 {
+        let mut reader = Some(sessions::Reader::default());
+        self.stats(Stats::Sessions, false, move |ev| match ev {
+            StatsEvent::Parts(parts) => {
+                if let Some(r) = &mut reader {
+                    r.read(parts);
+                }
+            }
+            StatsEvent::Progress { scanned_to } => sink(SessionsEvent::Progress { scanned_to }),
+            StatsEvent::Done {
+                cancelled,
+                one_pass,
+                error,
+                ..
+            } => {
+                let whole = reader.take().filter(|_| !cancelled && error.is_none());
+                sink(SessionsEvent::Done {
+                    sessions: whole.map(|r| Box::new(r.finish())),
+                    one_pass,
+                    error,
+                });
+            }
+            _ => {}
+        })
+    }
+
     /// Writes a file. Events and [`Engine::cancel_filter`] are as for [`Engine::stats`], with
     /// which it takes turns: progress, and how much was written. Nothing is left of a file that
     /// isn't finished, and one that was there stays as it was.
@@ -1744,6 +1789,7 @@ impl Shared {
                     Message::StatsTable { table, .. } => StatsEvent::Table(table),
                     Message::StatsSeries { points, .. } => StatsEvent::Points(points),
                     Message::Properties { about, .. } => StatsEvent::Properties(about),
+                    Message::Sessions { parts, .. } => StatsEvent::Parts(parts),
                     Message::FilterMatches { scanned_to, .. } => StatsEvent::Progress {
                         scanned_to: scanned_to as u64,
                     },
@@ -2173,6 +2219,7 @@ impl Shared {
                 | Message::StatsTable { req, .. }
                 | Message::StatsSeries { req, .. }
                 | Message::Properties { req, .. }
+                | Message::Sessions { req, .. }
                 | Message::Value { req, .. }
                 | Message::About { req, .. }
                 | Message::FieldAt { req, .. }

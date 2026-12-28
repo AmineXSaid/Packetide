@@ -286,3 +286,13 @@ Packetide/
 - **In the worker** (`serve_export.c`) an export is a run over the packets, as a statistic is, so the app stays usable. It is written next to its name and gets the name once it is complete; a cancelled or failed one leaves nothing. Merging is done by a process of its own.
 - **Checked against tshark** for every capture of the comparison: the pcapng file block by block, the text formats for the first 1,500 packets, transferred files and TLS keys. Left out: the look of one capture whose details change with every look, and the day in one format that has none and gets today's. Where tshark makes up an interface, because the file describes its own later, ours has the file's own.
 - IPC version 16.
+
+### As built, fourth part: DoIP and SOME/IP sessions
+
+Chosen from three mockups (`design/mockups/sessions`): the table first, then the timeline on the same data. The ladder was not chosen.
+
+- **In the worker** (`serve_sessions.c`) this is one more statistic: a run over the packets with DoIP, SOME/IP or its service discovery, which sends the first bytes of every message as the dissectors found it (put together, decrypted), and the names the profile has for addresses, services and methods.
+- **In the engine** (`sessions.rs`, `uds.rs`) those are read and paired. A request belongs to the answer of the same ECU and service; "still working" (0x78) is counted; an answer can come from any ECU if all were asked; a request that asks for silence gets none and isn't a problem; the blocks of a transfer are one row.
+- **Lost messages** are jumps in an event's session numbers. Some senders count everything they send with one number; then nothing is said about losses, instead of something wrong.
+- **What is kept is bounded:** 16,384 points for each event and client (neighbours are folded, the longest gap stays), 200,000 requests (after that only those with problems).
+- IPC version 17.

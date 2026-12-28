@@ -7,12 +7,14 @@
 use std::io::{self, Read, Write};
 
 mod export;
+mod sessions;
 mod stats;
 
 pub use export::*;
+pub use sessions::*;
 pub use stats::*;
 
-pub const IPC_VERSION: u32 = 16;
+pub const IPC_VERSION: u32 = 17;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -67,6 +69,7 @@ mod tag {
     pub const STATS_TABLE: u8 = 0x97;
     pub const STATS_SERIES: u8 = 0x98;
     pub const PROPERTIES: u8 = 0x99;
+    pub const SESSIONS: u8 = 0x9A;
     pub const DECODE_AS_REPLY: u8 = 0x95;
     pub const PREFS: u8 = 0x96;
 }
@@ -701,6 +704,11 @@ pub enum Message {
         req: u32,
         about: Box<Properties>,
     },
+    /// Messages of [`Stats::Sessions`]; more may follow.
+    Sessions {
+        req: u32,
+        parts: Vec<Part>,
+    },
     Value {
         req: u32,
         value: String,
@@ -1112,6 +1120,7 @@ impl Request {
                     6 => Stats::Kinds,
                     7 => Stats::Objects,
                     8 => Stats::Formats,
+                    9 => Stats::Sessions,
                     k => return Err(bad(format!("unknown statistics {k}"))),
                 };
                 Request::Stats {
@@ -1316,6 +1325,12 @@ impl Message {
             Message::Properties { req, about } => {
                 let mut w = W::new(tag::PROPERTIES);
                 about.encode(w.u32(*req));
+                w
+            }
+            Message::Sessions { req, parts } => {
+                let mut w = W::new(tag::SESSIONS);
+                w.u32(*req).u32(parts.len() as u32);
+                parts.iter().for_each(|p| p.encode(&mut w));
                 w
             }
             Message::Cells { req, rows } => {
@@ -1677,6 +1692,10 @@ impl Message {
             tag::PROPERTIES => Message::Properties {
                 req: c.u32()?,
                 about: Box::new(Properties::decode(&mut c)?),
+            },
+            tag::SESSIONS => Message::Sessions {
+                req: c.u32()?,
+                parts: c.list(6, Part::decode)?,
             },
             tag::DECODE_AS_REPLY => Message::DecodeAs {
                 req: c.u32()?,

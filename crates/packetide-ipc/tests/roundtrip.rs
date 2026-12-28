@@ -350,6 +350,33 @@ fn every_request_and_message_round_trips() {
                 ],
             },
         },
+        Message::Sessions {
+            req: 23,
+            parts: vec![
+                Part::Name {
+                    what: Named::Method,
+                    key: 0x1234_8001,
+                    name: "Speed changed".into(),
+                },
+                Part::End {
+                    id: 1,
+                    address: "fd53::a".into(),
+                    port: 30_501,
+                },
+                Part::Packet {
+                    frame: 7,
+                    at: -5,
+                    from: 1,
+                    to: 2,
+                },
+                Part::Message {
+                    protocol: Protocol::Discovery,
+                    length: 5000,
+                    start: vec![0xC0, 0, 0, 0],
+                },
+                Part::Times { first: -5, last: 9 },
+            ],
+        },
         Message::StatsSeries {
             req: 21,
             points: Points {

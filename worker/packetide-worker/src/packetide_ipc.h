@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 16u
+#define PACKETIDE_IPC_VERSION 17u
 
 /* app -> worker */
 enum {
@@ -112,6 +112,7 @@ enum {
 	PI_STATS_KINDS = 6,   /* those there are; answered at once */
 	PI_STATS_OBJECTS = 7, /* files that were transferred, of ONLY_DISPLAYED packets if so; EXPORT writes them */
 	PI_STATS_FORMATS = 8, /* what EXPORT can write packets as: the name for it is the row's filter */
+	PI_STATS_SESSIONS = 9, /* messages of DoIP, UDS, SOME/IP and its service discovery: SESSIONS */
 };
 
 /* What a table's cells are: str for TEXT and NUMERAL (a number as text), u64 for COUNT, BYTES and
@@ -205,6 +206,24 @@ enum {
 	                               str comment), u32 n interfaces, n x (str name, str description, str
 	                               capture filter, str link type, u32 snapshot length, u64 packets lost
 	                               (UINT64_MAX: unknown)) */
+	PI_MSG_SESSIONS = 0x9A,     /* u32 req, u32 n, n x (u8 PI_PART_*, what it has) */
+};
+
+/* The parts of SESSIONS. Each run numbers the ends itself. */
+enum {
+	PI_PART_NAME = 0,    /* u8 PI_NAME_*, u32 of what number, str name: the first time it is seen */
+	PI_PART_END = 1,     /* u32 its number, str address, u16 port: before the first packet that has it */
+	PI_PART_PACKET = 2,  /* u32 frame, i64 time (ns since 1970), u32 from end, u32 to end; its messages follow */
+	PI_PART_MESSAGE = 3, /* u8 protocol (0 doip, 1 uds, 2 someip, 3 someipsd), u32 length, bytes: how it starts */
+	PI_PART_TIMES = 4,   /* i64 of the capture's first packet, i64 of its last; at the end */
+};
+
+enum {
+	PI_NAME_ECU = 0, /* or a tester: the logical address */
+	PI_NAME_SERVICE = 1,
+	PI_NAME_METHOD = 2, /* service << 16 | method; so are the next two */
+	PI_NAME_CLIENT = 3,
+	PI_NAME_EVENTGROUP = 4,
 };
 
 /*

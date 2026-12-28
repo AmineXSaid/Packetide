@@ -22,6 +22,8 @@ pub enum Stats {
     /// The capture file formats the packets can be written in, the best one first. The row's
     /// filter is the name [`Export`](super::Export) takes.
     Formats,
+    /// Messages of DoIP, UDS and SOME/IP: answered with [`Part`](super::Part)s.
+    Sessions,
 }
 
 impl Stats {
@@ -36,6 +38,7 @@ impl Stats {
             Stats::Kinds => 6,
             Stats::Objects => 7,
             Stats::Formats => 8,
+            Stats::Sessions => 9,
         }
     }
 }

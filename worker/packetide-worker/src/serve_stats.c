@@ -81,8 +81,11 @@ typedef struct {
 	uint32_t count, first;
 } expert_t;
 
+struct sessions;
+
 typedef struct {
 	uint8_t what; /* PI_STATS_* */
+	uint32_t req;
 	bool tree; /* it needs the protocol tree */
 	bool cols;
 	GPtrArray *listeners;
@@ -103,6 +106,7 @@ typedef struct {
 	bool overflow;
 	GPtrArray *objects; /* objects_t */
 	bool displayed; /* only of what is */
+	struct sessions *sessions;
 } stats_t;
 
 /* ---------- tables ---------- */
@@ -600,6 +604,8 @@ static void send_properties(uint32_t req)
 	msg_send(b);
 }
 
+#include "serve_sessions.c"
+
 /* ---------- runs ---------- */
 
 static void objects_free(gpointer p);
@@ -618,6 +624,7 @@ static void stats_free(stats_t *s)
 	if (s->objects) g_ptr_array_free(s->objects, TRUE);
 	if (s->experts) g_hash_table_destroy(s->experts);
 	if (s->expert_list) g_ptr_array_free(s->expert_list, TRUE);
+	sessions_free(s->sessions);
 	g_free(s->items);
 	g_free(s);
 }
@@ -700,6 +707,7 @@ static void stats_packet(stats_t *s, epan_dissect_t *edt, const frame_data *fd)
 	}
 	if (s->what == PI_STATS_HIERARCHY) layers_add(s, edt->tree);
 	else if (s->what == PI_STATS_SERIES) series_add(s, &edt->pi, edt);
+	else if (s->what == PI_STATS_SESSIONS) sessions_packet(s->sessions, s->req, edt, fd);
 }
 
 static void stats_send(uint32_t req, stats_t *s)
@@ -724,6 +732,7 @@ static void stats_send(uint32_t req, stats_t *s)
 	case PI_STATS_EXPERT: send_experts(req, s); break;
 	case PI_STATS_TREE: send_tree(req, s); break;
 	case PI_STATS_SERIES: send_series(req, s); break;
+	case PI_STATS_SESSIONS: sessions_send(s->sessions, req); break;
 	case PI_STATS_OBJECTS: objects_send(req, s->objects, s->displayed); break;
 	}
 }

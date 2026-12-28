@@ -613,3 +613,293 @@ fn now_and_then<W: Write>(o: &mut Out<W>, round: u64, session: u16) -> io::Resul
         }
     }
 }
+
+// ---------- a drive with known problems ----------
+
+/// Service discovery's part of a message: `(kind, service, eventgroup or port, time to live)`.
+type Entry = (u8, u16, u16, u32);
+
+struct Drive {
+    o: Out<Vec<u8>>,
+    /// Service discovery's numbers by sender.
+    numbers: [u16; 256],
+}
+
+impl Drive {
+    fn at(&mut self, s: f64) -> &mut Out<Vec<u8>> {
+        self.o.us = 1_700_000_000_000_000 + (s * 1e6) as u64;
+        &mut self.o
+    }
+
+    fn discover(&mut self, s: f64, from: u8, to: Option<u8>, all: &[Entry]) -> io::Result<()> {
+        self.numbers[from as usize] += 1;
+        let number = self.numbers[from as usize];
+        let (mut entries, mut options) = (Vec::new(), Vec::new());
+        for (kind, service, number, ttl) in all {
+            let offers = *kind == 1;
+            entries.extend([*kind, options.len() as u8 / 12, 0, (offers as u8) << 4]);
+            entries.extend(service.to_be_bytes());
+            entries.extend([0, 1]);
+            entries.extend((1u32 << 24 | ttl).to_be_bytes());
+            if offers {
+                entries.extend([0; 4]);
+                options.extend([0, 9, 4, 0]);
+                options.extend(v4(from));
+                options.extend([0, 17]);
+                options.extend(number.to_be_bytes());
+            } else {
+                entries.extend(u32::from(*number).to_be_bytes());
+            }
+        }
+        // It has counted since it was switched on.
+        let mut sd = vec![0xC0, 0, 0, 0];
+        for part in [entries, options] {
+            sd.extend((part.len() as u32).to_be_bytes());
+            sd.extend(part);
+        }
+        let u = udp(30_490, 30_490, &someip(0xFFFF, 0x8100, number, 2, &sd));
+        let o = self.at(s);
+        match to {
+            Some(to) => o.ip4(17, from, to, &u),
+            None => {
+                let ip = ipv4(17, v4(from), [224, 244, 224, 245], o.n as u16, &u);
+                o.frame(from, [1, 0, 0x5E, 0x74, 0xE0, 0xF5], 0x2045, 0x0800, &ip)
+            }
+        }
+    }
+
+    fn call(&mut self, s: f64, session: u16, method: u16, answer: Option<u8>) -> io::Result<()> {
+        let ask = someip(0x1301, method, session, 0, &[1]);
+        self.at(s).ip4(17, 31, 11, &udp(40_000, 30_502, &ask))?;
+        let Some(code) = answer else { return Ok(()) };
+        let mut m = someip(0x1301, method, session, 0x80, &[]);
+        m[15] = code;
+        let o = self.at(s + 0.0019);
+        o.ip4(17, 11, 31, &udp(30_502, 40_000, &m))
+    }
+
+    /// Asks `ecu` at `s` and answers after each of the times.
+    fn ask(
+        &mut self,
+        ends: &mut Pair,
+        ecu: u16,
+        s: f64,
+        request: &[u8],
+        answers: &[(f64, &[u8])],
+    ) -> io::Result<()> {
+        let tester = 0x0E80 + (ends.0.port - 50_000);
+        let (a, b) = (&mut ends.0, &mut ends.1);
+        self.at(s)
+            .send(a, b, &diagnostic(0x8001, tester, ecu, request))?;
+        self.at(s + 0.0006)
+            .send(b, a, &diagnostic(0x8002, ecu, tester, &[0]))?;
+        for (after, answer) in answers {
+            self.at(s + after)
+                .send(b, a, &diagnostic(0x8001, ecu, tester, answer))?;
+        }
+        Ok(())
+    }
+}
+
+/// Sixty seconds of a car with a tester at work on it, in which these things go wrong:
+///
+/// * the engine (0x1011) refuses a key at 13.055 s and takes 5.41 s to erase its memory
+/// * the brakes (0x1020) don't answer at 29.0 s
+/// * seven messages of event 0x8001 of service 0x1234 to 192.168.69.31 are lost at 8.11 s
+/// * the call at 38 s of method 1 of service 0x1301 isn't answered; the one at 41 s fails
+/// * service 0x1410 is stopped at 24 s; its ECU starts again at 28.7 s and offers it from 29 s
+/// * service 0x20F1 is searched for and never offered
+#[allow(dead_code)] // only the tests and the program that writes the file use it
+pub fn write_drive(mut w: impl Write) -> io::Result<u64> {
+    let mut d = Drive {
+        o: Out {
+            w: Vec::new(),
+            rng: Rng(0x2545_F491_4F6C_DD1D),
+            us: 0,
+            n: 0,
+        },
+        numbers: [0; 256],
+    };
+    // Services, renewed every two seconds.
+    for i in 0..30 {
+        let s = 0.31 + 2.0 * f64::from(i);
+        d.discover(s, 10, None, &[(1, 0x1234, 30_501, 5)])?;
+        let climate = !(24.0..29.0).contains(&s);
+        if i == 12 {
+            d.discover(24.0, 11, None, &[(1, 0x1410, 30_503, 0)])?;
+        }
+        if (28.7..30.5).contains(&s) {
+            // It begins again, and offers the other one again too.
+            d.numbers[11] = 0;
+        }
+        let both = [(1, 0x1301, 30_502, 5), (1, 0x1410, 30_503, 5)];
+        d.discover(s + 0.01, 11, None, &both[..1 + climate as usize])?;
+        if s > 6.0 {
+            d.discover(s + 0.02, 12, None, &[(1, 0x2002, 30_504, 5)])?;
+        }
+    }
+    for (s, who, server, service) in [
+        (0.35, 31, 10, 0x1234),
+        (0.36, 32, 10, 0x1234),
+        (0.40, 31, 11, 0x1410),
+        (6.40, 32, 12, 0x2002),
+    ] {
+        d.discover(s, who, Some(server), &[(6, service, 1, 5)])?;
+        d.discover(s + 0.001, server, Some(who), &[(7, service, 1, 5)])?;
+    }
+    for s in [1.0, 2.0, 4.0, 8.0, 16.0, 32.0] {
+        d.discover(s, 31, None, &[(0, 0x20F1, 0, 5)])?;
+    }
+    // Events: (service, event, sender, receiver, port, from, to, milliseconds between them)
+    for (service, id, from, to, port, begin, end, every) in [
+        (0x1234, 0x8001, 10, 31, 30_501, 0.8, 60.0, 10),
+        (0x1234, 0x8001, 10, 32, 30_501, 0.803, 60.0, 10),
+        (0x1410, 0x8001, 11, 31, 30_503, 1.0, 24.0, 100),
+        (0x1410, 0x8001, 11, 31, 30_503, 29.4, 60.0, 100),
+        (0x2002, 0x8001, 12, 32, 30_504, 6.5, 60.0, 50),
+    ] {
+        let mut session = 0u16;
+        for i in 0.. {
+            let s = begin + f64::from(i * every) / 1000.0;
+            if s >= end {
+                break;
+            }
+            session += 1;
+            if (service, to) == (0x1234, 31) && (8.115..8.185).contains(&s) {
+                continue;
+            }
+            let data = d.o.rng.bytes(8);
+            let m = someip(service, id, session, 2, &data);
+            d.at(s).ip4(17, from, to, &udp(port, 30_500, &m))?;
+        }
+    }
+    for (i, s) in [3.0, 3.4, 11.0, 30.0, 31.0, 55.0].into_iter().enumerate() {
+        let m = someip(0x1234, 0x8002, i as u16 + 1, 2, &[1]);
+        d.at(s).ip4(17, 10, 31, &udp(30_501, 30_500, &m))?;
+    }
+    for (i, s) in [3.1, 9.1, 14.1, 22.1, 23.1, 31.1, 38.0, 41.0, 47.0]
+        .into_iter()
+        .enumerate()
+    {
+        let answer = [Some(0), None, Some(4)][(s == 38.0) as usize + 2 * (s == 41.0) as usize];
+        d.call(s, i as u16 + 1, 1, answer)?;
+    }
+    // The first tester.
+    let mut one = pair(30, 50_000, 10, 13_400);
+    let (a, b) = (&mut one.0, &mut one.1);
+    d.at(12.0).open(a, b)?;
+    d.at(12.01)
+        .send(a, b, &doip(5, &[0x0E, 0x80, 0, 0, 0, 0, 0]))?;
+    d.at(12.0141)
+        .send(b, a, &doip(6, &[0x0E, 0x80, 0x10, 0x10, 0x10, 0, 0, 0, 0]))?;
+    let vin = [&[0x62, 0xF1, 0x90], &b"TESTVIN0000000001"[..]].concat();
+    d.ask(
+        &mut one,
+        0x1010,
+        12.402,
+        &[0x10, 3],
+        &[(0.0032, &[0x50, 3, 0, 50, 1, 0xF4])],
+    )?;
+    d.ask(
+        &mut one,
+        0x1010,
+        12.418,
+        &[0x22, 0xF1, 0x90],
+        &[(0.0032, &vin)],
+    )?;
+    d.ask(
+        &mut one,
+        0x1011,
+        13.002,
+        &[0x27, 1],
+        &[(0.0073, &[0x67, 1, 0x9C, 0x41, 7, 0xE2])],
+    )?;
+    d.ask(
+        &mut one,
+        0x1011,
+        13.055,
+        &[0x27, 2, 1, 2, 3, 4],
+        &[(0.0065, &[0x7F, 0x27, 0x35])],
+    )?;
+    d.ask(
+        &mut one,
+        0x1011,
+        23.072,
+        &[0x27, 1],
+        &[(0.0069, &[0x67, 1, 0x1B, 0xD0, 0x55, 0x3A])],
+    )?;
+    d.ask(
+        &mut one,
+        0x1011,
+        23.115,
+        &[0x27, 2, 5, 6, 7, 8],
+        &[(0.0068, &[0x67, 2])],
+    )?;
+    let wait: &[u8] = &[0x7F, 0x31, 0x78];
+    d.ask(
+        &mut one,
+        0x1011,
+        23.14,
+        &[0x31, 1, 0xFF, 0],
+        &[
+            (0.04, wait),
+            (2.0, wait),
+            (4.0, wait),
+            (5.41, &[0x71, 1, 0xFF, 0]),
+        ],
+    )?;
+    d.ask(
+        &mut one,
+        0x1011,
+        28.561,
+        &[0x34, 0, 0x44, 0, 1, 0, 0, 0, 8, 0, 0],
+        &[(0.008, &[0x74, 0x20, 0x10, 2])],
+    )?;
+    for block in 1..=128u8 {
+        let mut m = vec![0x36, block];
+        m.extend(d.o.rng.bytes(4096));
+        let s = 28.57 + 0.0033 * f64::from(block - 1);
+        d.ask(&mut one, 0x1011, s, &m, &[(0.0021, &[0x76, block])])?;
+    }
+    d.ask(&mut one, 0x1020, 29.002, &[0x14, 0xFF, 0xFF, 0xFF], &[])?;
+    let codes = [0x59, 2, 0xFF, 0xC1, 0, 0, 8, 0xC1, 0xFF, 0, 8];
+    d.ask(
+        &mut one,
+        0x1020,
+        34.018,
+        &[0x19, 2, 0xFF],
+        &[(0.0118, &codes)],
+    )?;
+    // To all ECUs, which are to stay silent.
+    d.ask(&mut one, 0xE400, 35.0, &[0x3E, 0x80], &[])?;
+    // Another tester, which isn't let in at first.
+    let mut two = pair(31, 50_001, 10, 13_400);
+    let (a, b) = (&mut two.0, &mut two.1);
+    d.at(17.0).open(a, b)?;
+    for (s, code) in [(17.01, 0x04), (17.2, 0x10)] {
+        d.at(s).send(a, b, &doip(5, &[0x0E, 0x81, 0, 0, 0, 0, 0]))?;
+        let answer = [0x0E, 0x81, 0x10, 0x10, code, 0, 0, 0, 0];
+        d.at(s + 0.002).send(b, a, &doip(6, &answer))?;
+    }
+    for i in 0..9 {
+        let s = 17.5 + 0.6 * f64::from(i);
+        d.ask(&mut two, 0x1010, s, &[0x3E, 0], &[(0.002, &[0x7E, 0])])?;
+    }
+    // In the order of their times.
+    let (b, mut at, mut all) = (&d.o.w, 0, Vec::new());
+    while at < b.len() {
+        let word = |i: usize| u32::from_le_bytes(b[at + i..at + i + 4].try_into().unwrap());
+        let end = at + 16 + word(8) as usize;
+        all.push((word(0), word(4), &b[at..end]));
+        at = end;
+    }
+    all.sort_by_key(|p| (p.0, p.1));
+    for v in [0xA1B2_C3D4u32, 0x0004_0002, 0, 0, 262_144, 1] {
+        w.write_all(&v.to_le_bytes())?;
+    }
+    for p in &all {
+        w.write_all(p.2)?;
+    }
+    w.flush()?;
+    Ok(all.len() as u64)
+}

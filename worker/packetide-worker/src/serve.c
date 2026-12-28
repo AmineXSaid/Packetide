@@ -2725,12 +2725,20 @@ static void stats_start(const request_t *r)
 		if (!error) j = job_new(r->req, expr, df, 1, 0);
 		g_free(expr);
 	}
+	if (what == PI_STATS_SESSIONS) {
+		static const char expr[] = "doip || someip || someipsd";
+		s->sessions = sessions_new();
+		s->req = r->req;
+		if (dfilter_compile(expr, &df, NULL)) j = job_new(r->req, expr, df, 1, 0);
+		else error = g_strdup("This Wireshark can't read DoIP and SOME/IP.");
+	}
 	if (!error && !j) {
 		j = job_new(r->req, "", NULL, 1, 0);
 		wtap_rec_init(&j->rec, DEFAULT_INIT_BUFFER_SIZE_2048);
 	}
 	switch (error ? PI_STATS_SERIES : what) {
-	case PI_STATS_SERIES: break;
+	case PI_STATS_SERIES:
+	case PI_STATS_SESSIONS: break;
 	case PI_STATS_HIERARCHY:
 		s->layers = g_node_new(NULL);
 		s->tree = true;
@@ -3218,6 +3226,7 @@ static bool job_step(fjob_t *j)
 			}
 			/* Its protocols must be there, and not only be said to be. */
 			if (j->stats && j->stats->layers) epan_dissect_fake_protocols(j->edt, false);
+			if (j->stats && j->stats->sessions) sessions_prime(j->stats->sessions, j->edt);
 			if (j->listener || (j->stats && j->stats->listeners->len)) {
 				g_tapping = j;
 				epan_dissect_run_with_taps(j->edt, cf.cd_t, &j->rec, fd, j->need_cols ? &cf.cinfo : NULL);
