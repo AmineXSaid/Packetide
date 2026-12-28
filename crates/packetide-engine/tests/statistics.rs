@@ -35,7 +35,7 @@ fn ask(e: &Engine, what: Stats, displayed: bool) -> impl FnOnce() -> Got + use<>
             },
             StatsEvent::Points(p) => g.points = Some(p),
             StatsEvent::Properties(p) => g.about = Some(*p),
-            StatsEvent::Progress { .. } => {}
+            StatsEvent::Progress { .. } | StatsEvent::Parts(_) => {}
             StatsEvent::Done {
                 cancelled, error, ..
             } => g.done = Some((cancelled, error)),

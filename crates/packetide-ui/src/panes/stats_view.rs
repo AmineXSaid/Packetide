@@ -46,6 +46,8 @@ pub enum StatsPaneEvent {
     Close,
     /// Go to this packet (from 1).
     Packet(u32),
+    /// Show this packet in the list, if it is there.
+    Look(u32),
     /// Show only these packets.
     Filter(String),
     /// The menu of a row.
@@ -505,6 +507,7 @@ impl StatsView {
             StatsEvent::Points(p) => r.points = Some(p),
             StatsEvent::Properties(p) => r.about = Some(p),
             StatsEvent::Progress { scanned_to } => r.scanned = scanned_to,
+            StatsEvent::Parts(_) => {}
             StatsEvent::Done {
                 cancelled,
                 one_pass,

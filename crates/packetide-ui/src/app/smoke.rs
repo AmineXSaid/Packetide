@@ -4,6 +4,10 @@ use crate::{app, theme};
 use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, px, size};
 use std::time::{Duration, Instant};
 
+#[path = "../../../packetide-core/examples/gen_automotive/traffic.rs"]
+#[allow(dead_code)]
+mod traffic;
+
 /// `n` Ethernet packets of 60, 61, … bytes.
 fn capture(n: u32) -> Vec<u8> {
     let mut b = Vec::new();
@@ -246,5 +250,84 @@ fn export_to_files(cx: &mut TestAppContext) {
     let saved = dir.join("test.txt");
     until(cx, "the transferred file", |_| saved.is_file());
     assert_eq!(std::fs::metadata(&saved).unwrap().len(), 66);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[gpui_kit::test]
+fn sessions_of_a_drive(cx: &mut TestAppContext) {
+    let _env = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let worker = std::env::var_os("PACKETIDE_WORKER").filter(|w| std::path::Path::new(w).is_file());
+    if worker.is_none() {
+        eprintln!("skipped: no PACKETIDE_WORKER");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("packetide-sessions-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // SAFETY: TEST_ENV is held.
+    unsafe {
+        for k in [
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "LOCALAPPDATA",
+            "APPDATA",
+        ] {
+            std::env::set_var(k, dir.join("home"));
+        }
+    }
+    let file = dir.join("a.pcap");
+    let packets = traffic::write_drive(std::fs::File::create(&file).unwrap()).unwrap();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        theme::install(cx);
+        app::bind_keys(cx);
+    });
+    let mut shell = None;
+    let (_root, cx) = cx.add_window_view(|window, cx| {
+        let s = gpui_kit::AppContext::new(cx, |cx| app::Shell::new(window, cx));
+        shell = Some(s.clone());
+        gpui_kit::component::Root::new(s, window, cx)
+    });
+    let shell = shell.unwrap();
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    shell.update_in(cx, |s, window, cx| {
+        window.focus(&s.focus_handle(), cx);
+        s.open_from_cli(file.clone(), window, cx)
+    });
+    let table = shell.read_with(cx, |s, _| s.table.clone());
+    until(cx, "the rows", |cx| {
+        table.read_with(cx, |t, _| t.state.borrow().row_count()) == packets
+            && shell.read_with(cx, |s, _| s.dissection().is_some())
+    });
+    let rows =
+        |cx: &mut VisualTestContext| table.read_with(cx, |t, _| t.state.borrow().row_count());
+    cx.dispatch_action(app::ShowSessions);
+    let pane = shell.read_with(cx, |s, _| s.sessions.as_ref().unwrap().view.clone());
+    until(cx, "the sessions", |cx| {
+        pane.read_with(cx, |p, _| p.shown().is_some())
+    });
+    // SOME/IP needs its port in the preferences; DoIP is found without.
+    assert_eq!(pane.read_with(cx, |p, _| p.shown()), Some((2, 0, None)));
+
+    // The fourth request is the refused one: the list goes to its answer.
+    cx.simulate_keystrokes("down down down down");
+    let (.., about) = pane.read_with(cx, |p, _| p.shown()).unwrap();
+    let (title, text, frame) = about.expect("a request");
+    assert!(title.starts_with("Security access, send key"), "{title}");
+    assert!(text.starts_with("Refused: invalid key"), "{text}");
+    let at = |cx: &mut VisualTestContext| {
+        cx.run_until_parked();
+        table.read_with(cx, |t, _| t.state.borrow().selected)
+    };
+    assert_eq!(at(cx), Some(u64::from(frame) - 1));
+
+    // The timeline has the same one selected, and Return shows only its packets.
+    cx.dispatch_action(app::ShowTimeline);
+    let (.., about) = pane.read_with(cx, |p, _| p.shown()).unwrap();
+    assert_eq!(about, Some((title, text, frame)));
+    cx.simulate_keystrokes("enter");
+    until(cx, "the request's packets", |cx| {
+        (2..=4).contains(&rows(cx))
+    });
     let _ = std::fs::remove_dir_all(&dir);
 }

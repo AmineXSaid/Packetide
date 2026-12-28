@@ -295,4 +295,8 @@ Chosen from three mockups (`design/mockups/sessions`): the table first, then the
 - **In the engine** (`sessions.rs`, `uds.rs`) those are read and paired. A request belongs to the answer of the same ECU and service; "still working" (0x78) is counted; an answer can come from any ECU if all were asked; a request that asks for silence gets none and isn't a problem; the blocks of a transfer are one row.
 - **Lost messages** are jumps in an event's session numbers. Some senders count everything they send with one number; then nothing is said about losses, instead of something wrong.
 - **What is kept is bounded:** 16,384 points for each event and client (neighbours are folded, the longest gap stays), 200,000 requests (after that only those with problems).
+- **In the app** both views are one pane (`panes/sessions_view.rs`, `sessions_timeline.rs`) with the same data and the same selection, under Statistics. The table takes the place Statistics has; the timeline is above the packet list.
+- **A selection leads to its packet** without moving the keyboard out of the pane: a request to its answer, lost messages to the first one after the gap. Return or Show packets filters on just those packets.
+- **Drawing is bounded by the screen, not the capture:** what falls on the same pixels is drawn once, but problems are drawn on top of the rest and always.
+- **SOME/IP is found only on the ports Wireshark is told.** If none was found the pane says which preference to set (`someip.ports.udp`, usually 30490) and opens the preferences. DoIP needs nothing.
 - IPC version 17.

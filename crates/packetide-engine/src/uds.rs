@@ -84,7 +84,13 @@ fn data_names(ids: &[u8]) -> String {
         let id = be(id) as u16;
         data_name(id).map_or_else(|| format!("0x{id:04X}"), Into::into)
     };
-    let mut all: Vec<String> = ids.chunks_exact(2).take(3).map(name).collect();
+    let mut all: Vec<String> = ids
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .take(3)
+        .map(|id| name(id))
+        .collect();
     if ids.len() / 2 > 3 {
         all.push(format!("{} more", ids.len() / 2 - 3));
     }
@@ -139,7 +145,7 @@ pub fn request(b: &[u8], length: usize) -> Said {
         0x14 => "Clear trouble codes".into(),
         0x19 => match sub {
             Some(1 | 7 | 0x11 | 0x12) => "Count trouble codes".into(),
-            Some(3 | 4 | 5) => "Read trouble code snapshot".into(),
+            Some(3..=5) => "Read trouble code snapshot".into(),
             Some(6 | 0x10) => "Read trouble code details".into(),
             Some(0x0A) => "List supported trouble codes".into(),
             _ => "Read trouble codes".into(),
@@ -287,7 +293,12 @@ pub fn answer(b: &[u8], length: usize, request: &[u8]) -> Said {
                     if n == 0 {
                         return said("None stored", "");
                     }
-                    let shown = codes.chunks_exact(4).take(3).map(trouble_code);
+                    let shown = codes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .take(3)
+                        .map(|c| trouble_code(c));
                     let mut shown: Vec<_> = shown.collect();
                     if n > shown.len() {
                         shown.push("…".into());

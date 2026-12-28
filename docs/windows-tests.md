@@ -172,6 +172,15 @@ Remove-Item Env:PACKETIDE_WORKER
 - [ ] Copy puts a table in the clipboard that Excel pastes in columns
 - [ ] Statistics opened during a capture count again with the reload button
 
+**DoIP and SOME/IP sessions** (`cargo run -p packetide-core --example gen_automotive -- drive.pcap drive` writes a capture with known problems)
+
+- [ ] Statistics, DoIP and SOME/IP sessions lists two testers in that capture; the first has 1 refused and 1 unanswered request
+- [ ] With `someip.ports.udp` set to 30490 in the preferences there are five services; 0x1234 has 7 lost messages, at 7.8 s
+- [ ] A click on a row goes to its packet, Return shows only its packets
+- [ ] Statistics, Timeline of sessions: drag zooms, Ctrl with the wheel zooms, a double-click shows all of it
+- [ ] The names match those Wireshark shows for the same addresses and services
+- [ ] A capture of your own: the counts are what you expect, and nothing is called lost that wasn't
+
 **Export**
 
 - [ ] File, Export packets with a filter on: Wireshark opens the file, and it has the displayed packets

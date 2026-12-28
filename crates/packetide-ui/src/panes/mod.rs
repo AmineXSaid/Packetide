@@ -5,6 +5,8 @@ pub mod marked;
 pub mod order;
 pub mod packet_table;
 pub mod related;
+pub mod sessions_timeline;
+pub mod sessions_view;
 pub mod stats_table;
 pub mod stats_view;
 pub mod stream_view;

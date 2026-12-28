@@ -69,6 +69,9 @@ actions!(
         ShowEndpoints,
         ShowGraph,
         ShowExperts,
+        /// DoIP and SOME/IP sessions, as a table or on a timeline.
+        ShowSessions,
+        ShowTimeline,
         /// Copies from the pane that has the focus.
         CopyFocused,
         CopyText,
@@ -471,7 +474,10 @@ fn build(
             .item("Conversations", ShowConversations, can.file)
             .item("Endpoints", ShowEndpoints, can.file)
             .item("I/O graph", ShowGraph, can.file)
-            .item("Expert information", ShowExperts, can.file),
+            .item("Expert information", ShowExperts, can.file)
+            .sep()
+            .item("DoIP and SOME/IP sessions", ShowSessions, can.file)
+            .item("Timeline of sessions", ShowTimeline, can.file),
         "Telephony" => m.needs_m4(&["VoIP calls", "RTP streams", "SIP flows"]),
         "Wireless" => m.needs_m4(&["Bluetooth ATT server attributes", "WLAN traffic"]),
         "Tools" => m.needs_m4(&["Firewall ACL rules", "Lua console"]),

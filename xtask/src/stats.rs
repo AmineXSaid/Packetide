@@ -51,7 +51,7 @@ fn ask(engine: &Engine, what: Stats) -> io::Result<Got> {
             StatsEvent::Properties(p) => {
                 got.seconds = p.all.times.map_or(0.0, |(a, b)| (b - a) as f64 / 1e9)
             }
-            StatsEvent::Progress { .. } => {}
+            StatsEvent::Progress { .. } | StatsEvent::Parts(_) => {}
             StatsEvent::Done { error: None, .. } => return Ok(got),
             StatsEvent::Done { error: Some(e), .. } => {
                 return Err(io::Error::other(format!("{what:?}: {e}")));

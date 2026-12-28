@@ -707,7 +707,7 @@ impl Drive {
 /// * the brakes (0x1020) don't answer at 29.0 s
 /// * seven messages of event 0x8001 of service 0x1234 to 192.168.69.31 are lost at 8.11 s
 /// * the call at 38 s of method 1 of service 0x1301 isn't answered; the one at 41 s fails
-/// * service 0x1410 is stopped at 24 s; its ECU starts again at 28.7 s and offers it from 29 s
+/// * service 0x1410 is stopped at 24 s; its ECU starts again at 30.3 s and offers it again
 /// * service 0x20F1 is searched for and never offered
 #[allow(dead_code)] // only the tests and the program that writes the file use it
 pub fn write_drive(mut w: impl Write) -> io::Result<u64> {
@@ -755,7 +755,7 @@ pub fn write_drive(mut w: impl Write) -> io::Result<u64> {
         (0x1234, 0x8001, 10, 31, 30_501, 0.8, 60.0, 10),
         (0x1234, 0x8001, 10, 32, 30_501, 0.803, 60.0, 10),
         (0x1410, 0x8001, 11, 31, 30_503, 1.0, 24.0, 100),
-        (0x1410, 0x8001, 11, 31, 30_503, 29.4, 60.0, 100),
+        (0x1410, 0x8001, 11, 31, 30_503, 30.4, 60.0, 100),
         (0x2002, 0x8001, 12, 32, 30_504, 6.5, 60.0, 50),
     ] {
         let mut session = 0u16;

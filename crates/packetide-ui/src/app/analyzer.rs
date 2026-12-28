@@ -721,12 +721,18 @@ impl Shell {
         let status = self.render_status(cx).into_any_element();
         let list = self.render_table_area(cx).into_any_element();
         self.sync_statistics(cx);
+        self.sync_sessions(cx);
         let stats = self.statistics.as_ref().map(|s| s.view.clone());
-        let big = stats.as_ref().is_some_and(|s| s.read(cx).big);
+        let sessions = self.sessions.as_ref().map(|s| s.view.clone());
+        let on_top = sessions.as_ref().is_some_and(|s| s.read(cx).timeline);
+        let big = stats.as_ref().is_some_and(|s| s.read(cx).big)
+            || sessions.as_ref().is_some_and(|s| s.read(cx).big);
         let stats = stats.map(|s| s.into_any_element());
         let stream = self.streaming.as_ref().map(|s| s.view.clone());
         // What is there in place of the details and the bytes.
-        let other = stats.or(stream.map(|s| s.into_any_element()));
+        let other = stats
+            .or(stream.map(|s| s.into_any_element()))
+            .or(sessions.map(|s| s.into_any_element()));
         let tree = self.details.clone().into_any_element();
         let bytes = self.render_bytes(cx).into_any_element();
 
@@ -741,6 +747,11 @@ impl Shell {
         };
         let panes = match (other, set.layout) {
             (Some(s), _) if big => s,
+            // The packets of what is selected on the timeline are below it.
+            (Some(s), Layout::Stacked) if on_top => v_resizable("panes-timeline")
+                .child(panel(h * 0.66, 160.0, s))
+                .child(panel(h * 0.34, 96.0, list))
+                .into_any_element(),
             (Some(s), Layout::Stacked) => v_resizable("panes-stream")
                 .child(panel(h * 0.38, 96.0, list))
                 .child(panel(h * 0.62, 128.0, s))

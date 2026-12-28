@@ -27,6 +27,7 @@ impl Shell {
         if self.streaming.is_some() {
             self.close_stream(window, cx);
         }
+        self.sessions = None;
         let view = match &self.statistics {
             Some(s) => s.view.clone(),
             None => {
@@ -69,24 +70,44 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(ev, StatsPaneEvent::Packet(_) | StatsPaneEvent::Filter(_)) {
+            // The packets are to be seen: the pane leaves the list its room.
+            view.update(cx, |v, _| v.big = false);
+        }
         match ev {
             StatsPaneEvent::Close => self.close_statistics(window, cx),
-            StatsPaneEvent::Packet(n) => {
-                self.show_list(view, cx);
-                if let Err(e) = self.go_to_packet(u64::from(*n), cx) {
-                    window.push_notification(Notification::info(e), cx);
-                }
-            }
-            StatsPaneEvent::Filter(f) => {
-                self.show_list(view, cx);
-                self.use_filter(f, true, window, cx);
-            }
-            StatsPaneEvent::Resize => cx.notify(),
             StatsPaneEvent::Save {
                 displayed,
                 rows,
                 name,
             } => self.save_objects(*displayed, rows.clone(), name.clone(), window, cx),
+            _ => {
+                let view = view.clone();
+                self.on_pane_event(
+                    ev,
+                    move |ev, cx| view.update(cx, |_, cx| cx.emit(ev)),
+                    window,
+                    cx,
+                )
+            }
+        }
+    }
+
+    /// What every such pane wants done with packets. `again` has the pane say something else.
+    pub(super) fn on_pane_event(
+        &mut self,
+        ev: &StatsPaneEvent,
+        again: impl Fn(StatsPaneEvent, &mut App) + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            StatsPaneEvent::Packet(n) | StatsPaneEvent::Look(n) => {
+                if let Err(e) = self.go_to_packet(u64::from(*n), cx) {
+                    window.push_notification(Notification::info(e), cx);
+                }
+            }
+            StatsPaneEvent::Filter(f) => self.use_filter(f, true, window, cx),
             StatsPaneEvent::Menu {
                 filter,
                 frame,
@@ -96,12 +117,11 @@ impl Shell {
                 let current = self.filter.read(cx).value().to_string();
                 let shell = cx.weak_entity();
                 let (filter, frame, text) = (filter.clone(), *frame, text.clone());
-                let view = view.clone();
                 self.open_context(*at, window, cx, move |m: PopupMenu, window, cx| {
                     let m = filter_menus(m, &shell, &filter, &current, window, cx);
                     let m = match frame {
                         Some(n) => m.item(item("Go to First Packet", true, move |_, cx| {
-                            view.update(cx, |_, cx| cx.emit(StatsPaneEvent::Packet(n)))
+                            again(StatsPaneEvent::Packet(n), cx)
                         })),
                         None => m,
                     };
@@ -110,12 +130,8 @@ impl Shell {
                         .item(copy("Copy as Filter", Some(filter)))
                 });
             }
+            StatsPaneEvent::Close | StatsPaneEvent::Resize | StatsPaneEvent::Save { .. } => {}
         }
-    }
-
-    /// The packets are to be seen: the pane leaves the list its room.
-    fn show_list(&mut self, view: &Entity<StatsView>, cx: &mut Context<Self>) {
-        view.update(cx, |v, _| v.big = false);
         cx.notify();
     }
 }

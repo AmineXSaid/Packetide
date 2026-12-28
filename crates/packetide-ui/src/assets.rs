@@ -16,8 +16,8 @@ macro_rules! assets {
 }
 
 assets!(
-    "auto", "back", "chev", "close", "color", "cols", "find", "first", "fwd", "goto", "last",
-    "mark", "open", "rec", "reload", "restart", "save", "stop", "zin", "zout",
+    "auto", "back", "check", "chev", "close", "color", "cols", "find", "first", "fwd", "goto",
+    "last", "mark", "open", "rec", "reload", "restart", "save", "stop", "warn", "zin", "zout",
 );
 
 /// "Packetide" as the logo sets it, in outlines.

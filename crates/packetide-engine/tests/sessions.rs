@@ -192,6 +192,11 @@ fn a_drive_is_read_as_it_was() {
     assert_eq!(count(&e, &speed.line_filter(&speed.lines[0])), 5913);
     assert_eq!(count(&e, &doors.line_filter(&doors.lines[0])), 17);
     assert!(count(&e, &speed.filter()) > 11_839);
+    assert!(count(&e, &t.connection_filter(&t.connections[0])) > 139);
+    // Offered every two seconds but for the stop, and the word that it stops.
+    assert_eq!(count(&e, &climate.discovery_filter(false)), 28);
+    assert_eq!(count(&e, &unknown.discovery_filter(true)), 6);
+    assert_eq!(count(&e, &s.restarts[0].filter()), 33);
 }
 
 /// The speed measurements' traffic, whose numbers one sender counts for all: nothing can be

@@ -307,7 +307,13 @@ impl Tester {
     pub fn request_filter(&self, r: &Request) -> String {
         let many = is_functional(r.ecu);
         let who = if many { self.address } else { r.ecu };
-        all_of([frames(r.frame, r.last_frame), doip_with(who)])
+        let with =
+            format!("(doip.source_address == 0x{who:04x} || doip.target_address == 0x{who:04x})");
+        all_of([frames(r.frame, r.last_frame), Some(with)])
+    }
+
+    pub fn connection_filter(&self, c: &Connection) -> String {
+        all_of([frames(c.frame, c.last_frame), Some(self.filter())])
     }
 
     pub fn problems(&self) -> u64 {
@@ -316,10 +322,22 @@ impl Tester {
     }
 }
 
+impl Restart {
+    pub fn filter(&self) -> String {
+        all_of([Some("someipsd".into()), host_filter(&self.host)])
+    }
+}
+
 impl Service {
     pub fn filter(&self) -> String {
         let id = self.id;
         format!("someip.serviceid == 0x{id:04x} || someipsd.entry.serviceid == 0x{id:04x}")
+    }
+
+    /// What was said about offering it, or looking for it.
+    pub fn discovery_filter(&self, search: bool) -> String {
+        let (id, kind) = (self.id, if search { "0x00" } else { "0x01" });
+        format!("someipsd.entry.serviceid == 0x{id:04x} && someipsd.entry.type == {kind}")
     }
 
     pub fn line_filter(&self, l: &Line) -> String {
@@ -347,7 +365,7 @@ fn be32(b: &[u8], at: usize) -> Option<u32> {
 }
 
 /// An address that several ECUs answer to (ISO 13400).
-fn is_functional(ecu: u16) -> bool {
+pub fn is_functional(ecu: u16) -> bool {
     (0xE000..=0xEFFF).contains(&ecu)
 }
 
@@ -567,7 +585,7 @@ impl Diagnosis {
                 to.waits += r.waits;
                 (to.end, to.last_frame) = (r.end, r.last_frame);
                 self.last_row.insert(ecu, into);
-                return self.drop_row(row);
+                self.drop_row(row)
             }
         } else if rows.len() > MOST_REQUESTS && !is_functional(ecu) {
             self.last_row.remove(&ecu);
@@ -801,7 +819,8 @@ impl LineState {
                 l.marks.retain(|m| !matches!(m.what, Trouble::Lost(_)));
             }
         }
-        l.marks.sort_by_key(|m| m.frame);
+        l.marks.sort_by_key(|m| m.at);
+        l.points.sort_by_key(|d| d.at);
         self.out
     }
 }
@@ -1124,7 +1143,7 @@ impl Reader {
         }
         let entries = be32(b, 4)? as usize;
         let options = endpoints(b, 8 + entries);
-        for e in b.get(8..8 + entries)?.chunks_exact(16) {
+        for e in b.get(8..8 + entries)?.as_chunks::<16>().0 {
             let ttl = be32(e, 8)? & 0xFF_FFFF;
             let (id, instance) = (be16(e, 4)?, be16(e, 6)?);
             let s = self.service(id);

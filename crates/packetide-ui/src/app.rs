@@ -10,6 +10,7 @@ mod find;
 mod menus;
 mod packets;
 mod preferences;
+mod sessions;
 #[cfg(test)]
 mod smoke;
 mod statistics;
@@ -47,7 +48,7 @@ use packetide_engine::{FilterCheck, FilterEvent, Pass1State};
 
 pub use menus::bind_keys;
 use menus::*;
-pub use menus::{CopyFocused, FindNext, FindPacket, FindPrevious};
+pub use menus::{CopyFocused, EditPreferences, FindNext, FindPacket, FindPrevious};
 /// Actions that panes answer themselves while they have the focus.
 #[cfg(test)]
 pub use menus::{ExportPackets, ExportText, MergeCaptures};
@@ -307,6 +308,7 @@ pub struct Shell {
     /// The stream being followed.
     streaming: Option<stream::Following>,
     statistics: Option<statistics::Statistics>,
+    sessions: Option<sessions::SessionsPane>,
     /// A step along a conversation under way.
     stepping: Option<(u64, Task<()>)>,
 
@@ -536,6 +538,7 @@ impl Shell {
             marks_due: false,
             streaming: None,
             statistics: None,
+            sessions: None,
             stepping: None,
             filter,
             check: Check::Empty,
@@ -672,6 +675,7 @@ impl Shell {
         self.marks_due = false;
         self.streaming = None;
         self.statistics = None;
+        self.sessions = None;
         self.stepping = None;
         self.queued = None;
         self.ac = None;
@@ -1092,9 +1096,10 @@ impl Shell {
             return;
         }
         let table = self.table.read(cx).focus.clone();
-        let other = match (&self.statistics, &self.streaming) {
-            (Some(s), _) => Some(s.view.read(cx).focus.clone()),
-            (_, Some(s)) => Some(s.view.read(cx).focus.clone()),
+        let other = match (&self.statistics, &self.streaming, &self.sessions) {
+            (Some(s), ..) => Some(s.view.read(cx).focus.clone()),
+            (_, Some(s), _) => Some(s.view.read(cx).focus.clone()),
+            (.., Some(s)) => Some(s.view.read(cx).focus.clone()),
             _ => None,
         };
         let panes = match other {
@@ -2704,6 +2709,8 @@ impl Render for Shell {
             ShowConversations => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Conversations, w, cx),
             ShowEndpoints => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Endpoints, w, cx),
             ShowGraph => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Graph, w, cx),
+            ShowSessions => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_sessions(false, w, cx),
+            ShowTimeline => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_sessions(true, w, cx),
             ShowExperts => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Expert, w, cx),
             ExportPackets => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_export(false, w, cx),
             ExportText => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_export(true, w, cx),

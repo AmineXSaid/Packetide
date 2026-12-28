@@ -117,6 +117,7 @@ impl Shell {
 
     fn follow_packet(&mut self, s: &StreamOf, f: u64, window: &mut Window, cx: &mut Context<Self>) {
         self.statistics = None;
+        self.sessions = None;
         let before = match self.streaming.take() {
             Some(mut old) => {
                 old.stop();
