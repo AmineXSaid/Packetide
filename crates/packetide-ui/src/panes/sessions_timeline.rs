@@ -16,7 +16,7 @@ use crate::assets::icon;
 use crate::panes::io_graph as graph;
 use crate::panes::sessions_view::{
     Item, Pick, REACH, SessionsView, activation, count, ecu_name, named, paint_band, service_state,
-    set_plot, shape, span, tester_name,
+    set_plot, shape, span, tester_among,
 };
 use crate::settings;
 use crate::theme::{self, BODY, LABEL, Palette};
@@ -74,7 +74,7 @@ pub fn lanes(d: &Sessions, someip: bool, problems: bool) -> Vec<Lane> {
         if problems && t.problems() == 0 {
             continue;
         }
-        out.push(Lane::Title(tester_name(t)));
+        out.push(Lane::Title(tester_among(&d.testers, i)));
         out.push(Lane::Connections(i));
         let mut ecus: Vec<_> = t.ecus.iter().collect();
         ecus.sort_by_key(|e| (is_functional(e.address), e.address));

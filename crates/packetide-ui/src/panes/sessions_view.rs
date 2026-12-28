@@ -169,6 +169,23 @@ pub(super) fn tester_name(t: &Tester) -> String {
     }
 }
 
+/// The name of a tester among all: several may use the same address, and then one goes by
+/// where it is, or by its gateway if they are in the same place.
+pub(super) fn tester_among(all: &[Tester], i: usize) -> String {
+    let t = &all[i];
+    let same: Vec<&Tester> = all.iter().filter(|x| x.address == t.address).collect();
+    let short = match &t.name {
+        Some(n) => n.clone(),
+        None => format!("0x{:04X}", t.address),
+    };
+    let here = same.iter().filter(|x| x.host == t.host).count();
+    match (same.len(), here) {
+        (1, _) => tester_name(t),
+        (_, 1) => format!("{short} at {}", t.host),
+        _ => format!("{short} to {}", t.gateway_host),
+    }
+}
+
 /// (icon, what is said, its data, a remark)
 type Said = (Option<&'static str>, String, String, String);
 
@@ -1326,7 +1343,7 @@ impl SessionsView {
         };
         let data = self.data.as_ref();
         let title = match (data, self.item) {
-            (Some(d), Some(Item::Tester(t))) => tester_name(&d.testers[t]),
+            (Some(d), Some(Item::Tester(t))) => tester_among(&d.testers, t),
             (Some(d), Some(Item::Service(s))) => {
                 let s = &d.services[s];
                 match &s.name {
@@ -1516,12 +1533,7 @@ impl SessionsView {
                 0 => ("no problems".into(), false),
                 n => (count(n, "problem", "problems"), true),
             };
-            // Two of them may use the same address.
-            let same = d.testers.iter().filter(|x| x.address == t.address);
-            let name = match same.count() {
-                1 => tester_name(t),
-                _ => format!("{}, {}", tester_name(t), t.host),
-            };
+            let name = tester_among(&d.testers, i);
             entry(("tester", i).into(), name, state, Item::Tester(i), cx)
         });
         let testers: Vec<_> = testers.collect();
@@ -2164,5 +2176,25 @@ mod tests {
         // Few enough: each of them, and one more on each side.
         assert_eq!(trace(&dots, 0, (1.0, 1.01), 100).len(), 13);
         assert!(trace(&[], 0, (0.0, 1.0), 100).is_empty());
+    }
+
+    #[test]
+    fn testers_are_told_apart() {
+        use super::tester_among;
+        use packetide_engine::sessions::Tester;
+        let one = |address, host: &str, gateway: &str| Tester {
+            address,
+            host: host.into(),
+            gateway_host: gateway.into(),
+            ..Default::default()
+        };
+        let mut all = vec![one(0xE80, "a", "x"), one(0xE81, "a", "x")];
+        assert_eq!(tester_among(&all, 0), "Tester 0x0E80");
+        all.push(one(0xE80, "b", "x"));
+        assert_eq!(tester_among(&all, 0), "0x0E80 at a");
+        all.push(one(0xE80, "a", "y"));
+        assert_eq!(tester_among(&all, 0), "0x0E80 to x");
+        assert_eq!(tester_among(&all, 3), "0x0E80 to y");
+        assert_eq!(tester_among(&all, 2), "0x0E80 at b");
     }
 }
