@@ -7,7 +7,7 @@ Packetide has been built and tested on Linux, and its Windows build under Wine. 
 | Checked | Where |
 |---|---|
 | Whole test suite, tshark comparison, reopen time on a 2 GB capture | Linux |
-| Core, engine and worker tests, with `packetide-worker.exe` | Wine |
+| Core, engine and worker tests, with `packetide-worker.exe` (custom columns only on Linux: that test needs tshark) | Wine |
 | `packetide-worker.exe` against the Linux tshark, all captures | Wine |
 | The app itself (`packetide.exe`) | Built on Linux and started on one Windows PC; nothing measured |
 | Real capture with Npcap | Never |
@@ -172,7 +172,7 @@ Remove-Item Env:PACKETIDE_WORKER
 - [ ] Copy puts a table in the clipboard that Excel pastes in columns
 - [ ] Statistics opened during a capture count again with the reload button
 
-**DoIP and SOME/IP sessions** (`cargo run -p packetide-core --example gen_automotive -- drive.pcap drive` writes a capture with known problems)
+**DoIP and SOME/IP sessions** (`cargo run -p packetide-core --example gen_automotive -- drive.pcap drive` writes a capture with known problems; in the test zip it is `sample-drive.pcap`)
 
 - [ ] Statistics, DoIP and SOME/IP sessions lists two testers in that capture; the first has 1 refused and 1 unanswered request
 - [ ] With `someip.ports.udp` set to 30490 in the preferences there are five services; 0x1234 has 7 lost messages, at 7.8 s
