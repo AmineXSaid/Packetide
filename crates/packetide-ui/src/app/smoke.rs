@@ -120,3 +120,131 @@ fn open_click_and_filter(cx: &mut TestAppContext) {
     assert_eq!((left, time(cx, 93)), (0, "93.000000".into()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The export dialogs down to the files, with the real worker if there is one.
+#[gpui_kit::test]
+fn export_to_files(cx: &mut TestAppContext) {
+    let _env = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
+    let worker = std::env::var_os("PACKETIDE_WORKER").filter(|w| std::path::Path::new(w).is_file());
+    if worker.is_none() {
+        eprintln!("skipped: no PACKETIDE_WORKER");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("packetide-export-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // SAFETY: TEST_ENV is held.
+    unsafe {
+        for k in [
+            "XDG_CONFIG_HOME",
+            "XDG_CACHE_HOME",
+            "LOCALAPPDATA",
+            "APPDATA",
+        ] {
+            std::env::set_var(k, dir.join("home"));
+        }
+    }
+    let file = dir.join("a.pcap");
+    std::fs::write(&file, capture(100)).unwrap();
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        theme::install(cx);
+        app::bind_keys(cx);
+    });
+    let mut shell = None;
+    let (_root, cx) = cx.add_window_view(|window, cx| {
+        let s = gpui_kit::AppContext::new(cx, |cx| app::Shell::new(window, cx));
+        shell = Some(s.clone());
+        gpui_kit::component::Root::new(s, window, cx)
+    });
+    let shell = shell.unwrap();
+    cx.simulate_resize(size(px(1200.), px(800.)));
+    shell.update_in(cx, |s, window, cx| {
+        window.focus(&s.focus_handle(), cx);
+        s.open_from_cli(file.clone(), window, cx)
+    });
+    let table = shell.read_with(cx, |s, _| s.table.clone());
+    until(cx, "the rows", |cx| {
+        table.read_with(cx, |t, _| t.state.borrow().row_count()) == 100
+            && shell.read_with(cx, |s, _| s.dissection().is_some())
+    });
+    let choose = |cx: &mut VisualTestContext, to: &std::path::Path| {
+        until(cx, "the file dialog", |cx| cx.did_prompt_for_new_path());
+        let path = to.to_path_buf();
+        cx.simulate_new_path_selection(move |_| Some(path));
+        until(cx, "the file", |_| to.is_file());
+    };
+
+    // What is displayed: the filter's ten packets.
+    cx.simulate_keystrokes("ctrl-/");
+    cx.simulate_input("frame.len > 149");
+    cx.simulate_keystrokes("enter");
+    until(cx, "the filter", |cx| {
+        table.read_with(cx, |t, _| t.state.borrow().row_count()) == 10
+    });
+    until(cx, "the filter's end", |cx| {
+        shell.read_with(cx, |s, _| s.job.is_none())
+    });
+    cx.dispatch_action(app::ExportText);
+    cx.simulate_keystrokes("enter");
+    let text = dir.join("a.txt");
+    choose(cx, &text);
+    let text = std::fs::read_to_string(text).unwrap();
+    assert_eq!(text.matches("Frame Length: ").count(), 10, "{text}");
+
+    // All of them would have been 24 + 100 packets.
+    cx.dispatch_action(app::ExportPackets);
+    cx.simulate_keystrokes("enter");
+    let packets = dir.join("b.pcapng");
+    choose(cx, &packets);
+    let bytes = std::fs::read(&packets).unwrap();
+    assert_eq!(bytes[..4], [0x0a, 0x0d, 0x0d, 0x0a]);
+    assert!((1500..3000).contains(&bytes.len()), "{}", bytes.len());
+
+    // Both as one, opened.
+    cx.dispatch_action(app::MergeCaptures);
+    cx.simulate_keystrokes("enter");
+    assert!(!cx.did_prompt_for_new_path(), "one capture can't be merged");
+    let add = cx.debug_bounds("merge-add").unwrap();
+    let add = gpui_kit::point(add.left() + px(20.), add.center().y);
+    cx.simulate_click(add, Modifiers::none());
+    assert!(cx.did_prompt_for_paths());
+    let more = packets.clone();
+    cx.simulate_path_prompt_response(move |_| Some(vec![more]));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    let merged = dir.join("c.pcapng");
+    choose(cx, &merged);
+    until(cx, "the merged capture", |cx| {
+        // The filter goes on to the next file: ten of the first, and the ten exported.
+        table.read_with(cx, |t, _| t.state.borrow().row_count()) == 20
+            && shell.read_with(cx, |s, _| s.capture.as_ref().unwrap().frame_count()) == 110
+    });
+
+    // A transferred file.
+    let Some(corpus) = std::env::var_os("PACKETIDE_CORPUS") else {
+        eprintln!("transferred files skipped: no PACKETIDE_CORPUS");
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let http = std::path::Path::new(&corpus).join("http-brotli.pcapng");
+    cx.simulate_keystrokes("ctrl-/ ctrl-a backspace enter");
+    shell.update_in(cx, |s, window, cx| s.open_from_cli(http, window, cx));
+    until(cx, "the HTTP capture", |cx| {
+        table.read_with(cx, |t, _| t.state.borrow().row_count()) == 10
+            && shell.read_with(cx, |s, _| s.dissection().is_some_and(|d| !d.is_busy()))
+    });
+    cx.dispatch_action(app::ShowObjects);
+    let pane = shell.read_with(cx, |s, _| s.statistics.as_ref().unwrap().view.clone());
+    until(cx, "the list of files", |cx| {
+        pane.read_with(cx, |p, _| p.can_save())
+    });
+    pane.update(cx, |p, cx| p.save(true, cx));
+    until(cx, "the folder dialog", |cx| cx.did_prompt_for_paths());
+    let to = dir.clone();
+    cx.simulate_path_prompt_response(move |_| Some(vec![to]));
+    let saved = dir.join("test.txt");
+    until(cx, "the transferred file", |_| saved.is_file());
+    assert_eq!(std::fs::metadata(&saved).unwrap().len(), 66);
+    let _ = std::fs::remove_dir_all(&dir);
+}

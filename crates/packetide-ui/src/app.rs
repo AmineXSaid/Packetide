@@ -5,6 +5,7 @@ mod analyzer;
 mod columns;
 mod context;
 mod decode;
+mod export;
 mod find;
 mod menus;
 mod packets;
@@ -46,8 +47,10 @@ use packetide_engine::{FilterCheck, FilterEvent, Pass1State};
 
 pub use menus::bind_keys;
 use menus::*;
-/// Actions that panes answer themselves while they have the focus.
 pub use menus::{CopyFocused, FindNext, FindPacket, FindPrevious};
+/// Actions that panes answer themselves while they have the focus.
+#[cfg(test)]
+pub use menus::{ExportPackets, ExportText, MergeCaptures};
 use packets::What;
 
 /// Wait this long before showing any loading UI.
@@ -2702,6 +2705,12 @@ impl Render for Shell {
             ShowEndpoints => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Endpoints, w, cx),
             ShowGraph => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Graph, w, cx),
             ShowExperts => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Expert, w, cx),
+            ExportPackets => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_export(false, w, cx),
+            ExportText => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_export(true, w, cx),
+            ShowObjects => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_statistics(Page::Objects, w, cx),
+            ExportKeys => Self::act_export_keys,
+            ExportBytes => Self::act_export_bytes,
+            MergeCaptures => Self::act_merge,
             NextInConversation => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_conversation(false, w, cx),
             PreviousInConversation => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_conversation(true, w, cx),
             CopyFocused => |this: &mut Self, w: &mut Window, cx: &mut Context<Self>| this.act_copy(What::Focused, w, cx),

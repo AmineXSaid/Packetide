@@ -36,6 +36,59 @@ fn every_request_and_message_round_trips() {
             expr: "dns".into(),
         },
         Request::Cancel { req: 5 },
+        Request::Export {
+            req: 30,
+            what: Export {
+                path: "/tmp/ä b.pcapng".into(),
+                what: ExportKind::Packets {
+                    which: Which {
+                        displayed: true,
+                        marked: false,
+                        runs: vec![(1, 5), (9, 9)],
+                    },
+                    format: "pcapng".into(),
+                    compress: true,
+                    needed: true,
+                    keys: false,
+                },
+            },
+        },
+        Request::Export {
+            req: 31,
+            what: Export {
+                path: "a.csv".into(),
+                what: ExportKind::Text {
+                    which: Which::default(),
+                    format: TextFormat::Csv,
+                    summary: true,
+                    details: false,
+                    bytes: true,
+                    time: Clock::UtcDate,
+                    columns: vec![
+                        ("No.".into(), "%m".into()),
+                        ("a \"b\" \\, c".into(), "%Cus:tcp.len:0:R".into()),
+                    ],
+                },
+            },
+        },
+        Request::Export {
+            req: 32,
+            what: Export {
+                path: "out".into(),
+                what: ExportKind::Objects {
+                    displayed: false,
+                    rows: vec![0, 4],
+                    folder: true,
+                },
+            },
+        },
+        Request::Export {
+            req: 33,
+            what: Export {
+                path: "keys.log".into(),
+                what: ExportKind::Keys,
+            },
+        },
         Request::Stats {
             req: 20,
             displayed: true,

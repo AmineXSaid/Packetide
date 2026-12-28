@@ -55,6 +55,12 @@ pub enum StatsPaneEvent {
         text: String,
         at: Point<Pixels>,
     },
+    /// Save objects by their rows: one under this name, or several into a folder.
+    Save {
+        displayed: bool,
+        rows: Vec<u32>,
+        name: Option<String>,
+    },
     /// Use all of the window's height, or not.
     Resize,
 }
@@ -69,16 +75,18 @@ pub enum Page {
     Endpoints,
     Graph,
     Expert,
+    Objects,
     Tree(String),
 }
 
-const PAGES: [(&str, Page); 6] = [
+const PAGES: [(&str, Page); 7] = [
     ("Capture file properties", Page::Properties),
     ("Protocol hierarchy", Page::Hierarchy),
     ("Conversations", Page::Conversations),
     ("Endpoints", Page::Endpoints),
     ("I/O graph", Page::Graph),
     ("Expert information", Page::Expert),
+    ("Transferred files", Page::Objects),
 ];
 
 impl Page {
@@ -88,6 +96,7 @@ impl Page {
             Page::Hierarchy => Stats::Hierarchy,
             Page::Conversations | Page::Endpoints => Stats::Talkers,
             Page::Expert => Stats::Expert,
+            Page::Objects => Stats::Objects,
             Page::Tree(name) => Stats::Tree(name.clone()),
             Page::Graph => return None,
         })
@@ -500,6 +509,7 @@ impl StatsView {
                 cancelled,
                 one_pass,
                 error,
+                ..
             } => {
                 r.run = None;
                 r.partial = one_pass;
@@ -1295,6 +1305,9 @@ impl StatsView {
                         })),
                 )
             })
+            .when(self.page == Page::Objects, |d| {
+                d.children(self.save_buttons(cx))
+            })
             .when(self.page != Page::Properties, |d| {
                 d.child(
                     h_flex()
@@ -1350,6 +1363,59 @@ impl StatsView {
                 tool("stats-close", "close", "Close (Esc)")
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(StatsPaneEvent::Close))),
             )
+    }
+
+    /// The worker still has the list it sent last, and only that.
+    pub(crate) fn can_save(&self) -> bool {
+        let done = |r: &Result_| matches!(r.state, State::Done) && !r.old;
+        self.result().is_some_and(done)
+    }
+
+    /// Saves the selected object, or those the table shows.
+    fn save_buttons(&self, cx: &mut Context<Self>) -> [Button; 2] {
+        let ready = self.can_save();
+        let shown = self.shown.as_ref().map_or(0, |s| s.order.len());
+        let one = self.selected.filter(|_| ready);
+        [
+            Button::new("stats-save")
+                .ghost()
+                .small()
+                .label("Save…")
+                .tooltip("Save the selected file")
+                .disabled(one.is_none())
+                .on_click(cx.listener(|this, _, _, cx| this.save(false, cx))),
+            Button::new("stats-save-all")
+                .ghost()
+                .small()
+                .label("Save all…")
+                .tooltip("Save every file in the table to a folder")
+                .disabled(!ready || shown == 0)
+                .on_click(cx.listener(|this, _, _, cx| this.save(true, cx))),
+        ]
+    }
+
+    pub(crate) fn save(&mut self, all: bool, cx: &mut Context<Self>) {
+        let Some((_, t)) = self.table() else { return };
+        let (rows, name) = match (all, self.selected) {
+            (true, _) => {
+                let shown = self.shown.as_ref().map(|s| s.order.to_vec());
+                (shown.unwrap_or_default(), None)
+            }
+            (false, Some(row)) => {
+                let cells = t.rows.get(row as usize).map(|r| r.cells.as_slice());
+                let name = match cells.and_then(|c| c.last()) {
+                    Some(packetide_engine::Cell::Text(n)) => n.clone(),
+                    _ => String::new(),
+                };
+                (vec![row], Some(name))
+            }
+            (false, None) => return,
+        };
+        cx.emit(StatsPaneEvent::Save {
+            displayed: self.displayed,
+            rows,
+            name,
+        });
     }
 
     /// The protocols of the page's tables, and what to look for in the one shown.

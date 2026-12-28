@@ -3,6 +3,7 @@
 #[path = "../../crates/packetide-core/examples/gen_automotive/traffic.rs"]
 mod automotive;
 mod bench;
+mod exports;
 mod oracle;
 mod stats;
 
@@ -25,6 +26,7 @@ options:
   --report PATH   markdown report       (default: target/oracle/report.md)
   --no-tree       skip tree comparison
   --no-filters    skip filter comparison
+  --no-exports    skip the comparison of exported files
 
 usage: cargo xtask bench [options]
 
@@ -68,6 +70,10 @@ fn main() -> ExitCode {
                     }
                     "--no-filters" => {
                         o.filters = false;
+                        Some(())
+                    }
+                    "--no-exports" => {
+                        o.exports = false;
                         Some(())
                     }
                     _ => None,

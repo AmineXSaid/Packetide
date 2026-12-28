@@ -276,3 +276,13 @@ Packetide/
 - **I/O graph:** up to four lines, each with its display filter, all in one unit so that there is one axis; intervals from 100 µs to 1 h, chosen by the capture's length unless set; zoom, a readout of every line, and a click goes to the packet. No peak is lost when there are more intervals than pixels.
 - **Checked against tshark** for every capture of the comparison: `conv`, `endpoints`, `io,phs`, `expert`, `io,stat` and every `,tree`. tshark is run three times for it, since some of its numbers depend on what else was asked in the same run.
 - IPC version 15.
+
+*As built (M4, third part: export):*
+
+- **File menu:** packets, as text, selected bytes, transferred files, TLS keys, and merge. A dialog picks the packets (all, displayed, selected, marked, first to last marked, numbers such as `1-20, 35, 40-`) and says how many they are.
+- **Packets** go to any format Wireshark writes that can hold them; compression where the format allows it, and the capture's names. Packets that the chosen ones are put together from come along, unless switched off: earlier and later ones, followed until there are no more. TLS keys go into a pcapng file only if asked, since whoever has the file can then read the traffic.
+- **As text:** plain text, CSV, JSON, JSON lines, PDML, PSML and C arrays, with the list's own columns and time format.
+- **Transferred files** is a page of the statistics pane: what every protocol with an exporter carried (HTTP, SMB, TFTP, FTP, IMF, DICOM and so on), to save one by one or all to a folder.
+- **In the worker** (`serve_export.c`) an export is a run over the packets, as a statistic is, so the app stays usable. It is written next to its name and gets the name once it is complete; a cancelled or failed one leaves nothing. Merging is done by a process of its own.
+- **Checked against tshark** for every capture of the comparison: the pcapng file block by block, the text formats for the first 1,500 packets, transferred files and TLS keys. Left out: the look of one capture whose details change with every look, and the day in one format that has none and gets today's. Where tshark makes up an interface, because the file describes its own later, ours has the file's own.
+- IPC version 16.

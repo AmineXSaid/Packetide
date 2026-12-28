@@ -101,6 +101,8 @@ typedef struct {
 	int hf_index;
 	io_graph_item_unit_t unit;
 	bool overflow;
+	GPtrArray *objects; /* objects_t */
+	bool displayed; /* only of what is */
 } stats_t;
 
 /* ---------- tables ---------- */
@@ -600,6 +602,9 @@ static void send_properties(uint32_t req)
 
 /* ---------- runs ---------- */
 
+static void objects_free(gpointer p);
+static void objects_send(uint32_t req, GPtrArray *all, bool displayed);
+
 static void stats_free(stats_t *s)
 {
 	for (unsigned i = 0; i < s->listeners->len; i++) listen_stop(g_ptr_array_index(s->listeners, i));
@@ -610,6 +615,7 @@ static void stats_free(stats_t *s)
 		g_node_destroy(s->layers);
 	}
 	if (s->st) stats_tree_free(s->st);
+	if (s->objects) g_ptr_array_free(s->objects, TRUE);
 	if (s->experts) g_hash_table_destroy(s->experts);
 	if (s->expert_list) g_ptr_array_free(s->expert_list, TRUE);
 	g_free(s->items);
@@ -718,5 +724,6 @@ static void stats_send(uint32_t req, stats_t *s)
 	case PI_STATS_EXPERT: send_experts(req, s); break;
 	case PI_STATS_TREE: send_tree(req, s); break;
 	case PI_STATS_SERIES: send_series(req, s); break;
+	case PI_STATS_OBJECTS: objects_send(req, s->objects, s->displayed); break;
 	}
 }

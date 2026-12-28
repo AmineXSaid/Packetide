@@ -6,11 +6,13 @@
 
 use std::io::{self, Read, Write};
 
+mod export;
 mod stats;
 
+pub use export::*;
 pub use stats::*;
 
-pub const IPC_VERSION: u32 = 15;
+pub const IPC_VERSION: u32 = 16;
 /// Largest message either side accepts (a Fields reply is ~15 MB).
 pub const MAX_MESSAGE: u32 = 1 << 30;
 
@@ -38,6 +40,7 @@ mod tag {
     pub const MARK: u8 = 0x11;
     pub const CELLS: u8 = 0x12;
     pub const STATS: u8 = 0x15;
+    pub const EXPORT: u8 = 0x16;
     pub const DECODE_AS: u8 = 0x13;
     pub const OPTIONS: u8 = 0x14;
 
@@ -191,6 +194,12 @@ pub enum Request {
         req: u32,
         displayed: bool,
         what: Stats,
+    },
+    /// Writes a file; [`Message::FilterDone`] says how many of what it is about are in it. Runs
+    /// in turn with `Stats`.
+    Export {
+        req: u32,
+        what: Export,
     },
     /// The first message to a worker started with `--options`, and only to such a one.
     Options(Vec<Opt>),
@@ -989,6 +998,7 @@ impl Request {
                 };
                 w
             }
+            Request::Export { req, what } => what.encode(*req),
             Request::Quit => W::new(tag::QUIT),
         };
         w.finish()
@@ -1100,6 +1110,8 @@ impl Request {
                     4 => Stats::Expert,
                     5 => Stats::Tree(name),
                     6 => Stats::Kinds,
+                    7 => Stats::Objects,
+                    8 => Stats::Formats,
                     k => return Err(bad(format!("unknown statistics {k}"))),
                 };
                 Request::Stats {
@@ -1108,6 +1120,10 @@ impl Request {
                     what,
                 }
             }
+            tag::EXPORT => Request::Export {
+                req: c.u32()?,
+                what: Export::decode(&mut c)?,
+            },
             tag::DECODE_AS => Request::DecodeAs {
                 req: c.u32()?,
                 frame: c.u32()?,

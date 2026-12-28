@@ -19,6 +19,12 @@ actions!(
         OpenFile,
         CloseFile,
         SaveAs,
+        ExportPackets,
+        ExportText,
+        ShowObjects,
+        ExportKeys,
+        ExportBytes,
+        MergeCaptures,
         Reload,
         Quit,
         ToggleCapture,
@@ -113,6 +119,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-o", OpenFile, None),
         KeyBinding::new("ctrl-w", CloseFile, None),
         KeyBinding::new("ctrl-shift-s", SaveAs, None),
+        KeyBinding::new("ctrl-shift-x", ExportBytes, None),
         KeyBinding::new("ctrl-r", Reload, None),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("ctrl-e", ToggleCapture, None),
@@ -321,7 +328,13 @@ fn build(
             .item("Close", CloseFile, can.file)
             .sep()
             .item("Save as…", SaveAs, can.file && !can.live)
-            .later(&["Export specified packets…", "Merge…"])
+            .item("Merge…", MergeCaptures, !can.live)
+            .sep()
+            .item("Export packets…", ExportPackets, can.file && !can.live)
+            .item("Export as text…", ExportText, can.file && !can.live)
+            .item("Export selected bytes…", ExportBytes, can.packet)
+            .item("Export transferred files…", ShowObjects, can.file)
+            .item("Export TLS keys…", ExportKeys, can.file && !can.live)
             .sep()
             .item("Quit", Quit, true),
         "Edit" => m

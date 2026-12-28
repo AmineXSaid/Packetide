@@ -24,10 +24,11 @@ mod process;
 
 pub use packetide_core::cols::{BLOCK_ROWS, ColBlock, ColRow, RowRef};
 pub use packetide_ipc::{
-    About, Cell, CellKind, Choice, Color, ConfigInput, ConfigKind, DataSource, DecodeTable,
-    DecodeValue, Field, FieldKind, FinalRow, FindHow, FindIn, Interface, MarkKind, Node, Opt,
-    Points, Pref, PrefColumn, PrefKind, PrefModule, Prefs, Properties, Relation, Section, Series,
-    Stats, StatsRow, Stream, StreamOf, StreamPart, Table, Tally, Unit,
+    About, Cell, CellKind, Choice, Clock, Color, ConfigInput, ConfigKind, DataSource, DecodeTable,
+    DecodeValue, Export, ExportKind, Field, FieldKind, FinalRow, FindHow, FindIn, Interface,
+    MarkKind, Node, Opt, Points, Pref, PrefColumn, PrefKind, PrefModule, Prefs, Properties,
+    Relation, Section, Series, Stats, StatsRow, Stream, StreamOf, StreamPart, Table, Tally,
+    TextFormat, Unit, Which as Packets,
 };
 pub use process::find_worker;
 
@@ -37,7 +38,7 @@ use packetide_ipc::{BREADCRUMB_MAGIC, IPC_VERSION, MarkRun, Message, ProtoSlice,
 use process::WorkerProc;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::{self, BufRead};
+use std::io::{self, BufRead, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
@@ -108,6 +109,27 @@ pub fn preferences(worker: &Path, options: &[Opt]) -> io::Result<Prefs> {
         _ => Err(io::Error::other(
             "the analysis engine didn't say what its preferences are",
         )),
+    }
+}
+
+/// Writes the packets of the captures `from` into one, by their time, or one file after the
+/// other with `append`: a pcapng file, or a pcap one if `to` ends in `.pcap`.
+pub fn merge(worker: &Path, to: &Path, from: &[PathBuf], append: bool) -> io::Result<()> {
+    let mut args: Vec<OsString> = vec!["--serve".into(), "--merge".into()];
+    if append {
+        args.push("--append".into());
+    }
+    // The worker runs in a folder of its own.
+    for p in std::iter::once(to).chain(from.iter().map(PathBuf::as_path)) {
+        args.push(std::path::absolute(p)?.into());
+    }
+    let (mut proc, mut out) = process::spawn(worker, &args, None)?;
+    let mut why = String::new();
+    out.read_to_string(&mut why)?;
+    match process::reap(&mut proc.child)?.success() {
+        true => Ok(()),
+        false if why.is_empty() => Err(io::Error::other("the analysis engine stopped")),
+        false => Err(io::Error::other(why)),
     }
 }
 
@@ -293,8 +315,10 @@ pub enum StatsEvent {
     Progress {
         scanned_to: u64,
     },
-    /// `one_pass`: counted before the whole file was read (a live capture).
+    /// `matched`: the packets counted, or what an export wrote. `one_pass`: counted before the
+    /// whole file was read (a live capture).
     Done {
+        matched: u64,
         cancelled: bool,
         one_pass: bool,
         error: Option<String>,
@@ -305,6 +329,7 @@ type StatsSink = Box<dyn FnMut(StatsEvent) + Send>;
 
 fn never_counted(why: &str) -> StatsEvent {
     StatsEvent::Done {
+        matched: 0,
         cancelled: false,
         one_pass: false,
         error: Some(why.to_string()),
@@ -1301,6 +1326,17 @@ impl Engine {
             })
     }
 
+    /// Writes a file. Events and [`Engine::cancel_filter`] are as for [`Engine::stats`], with
+    /// which it takes turns: progress, and how much was written. Nothing is left of a file that
+    /// isn't finished, and one that was there stays as it was.
+    pub fn export(&self, what: Export, sink: impl FnMut(StatsEvent) + Send + 'static) -> u32 {
+        self.s
+            .run(Pending::Stats(Box::new(sink)), |req| Request::Export {
+                req,
+                what,
+            })
+    }
+
     /// Marks packets (0-based, first and last of each run) or makes them time references, or
     /// takes that back. Filters applied and trees opened afterwards know.
     pub fn mark(&self, what: MarkKind, on: bool, runs: &[(u64, u64)]) {
@@ -1712,12 +1748,14 @@ impl Shared {
                         scanned_to: scanned_to as u64,
                     },
                     Message::FilterDone {
+                        matched,
                         cancelled,
                         one_pass,
                         error,
                         ..
                     } => {
                         return sink(StatsEvent::Done {
+                            matched: matched as u64,
                             cancelled,
                             one_pass,
                             error: (!error.is_empty()).then_some(error),

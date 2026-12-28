@@ -17,6 +17,11 @@ pub enum Stats {
     /// What a protocol counts itself, by a name (the row's filter) that `Kinds` gives.
     Tree(String),
     Kinds,
+    /// Files that were transferred, one a row; [`Export`](super::Export) writes them.
+    Objects,
+    /// The capture file formats the packets can be written in, the best one first. The row's
+    /// filter is the name [`Export`](super::Export) takes.
+    Formats,
 }
 
 impl Stats {
@@ -29,6 +34,8 @@ impl Stats {
             Stats::Expert => 4,
             Stats::Tree(_) => 5,
             Stats::Kinds => 6,
+            Stats::Objects => 7,
+            Stats::Formats => 8,
         }
     }
 }

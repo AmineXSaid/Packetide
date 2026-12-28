@@ -171,6 +171,17 @@ Remove-Item Env:PACKETIDE_WORKER
 - [ ] Copy puts a table in the clipboard that Excel pastes in columns
 - [ ] Statistics opened during a capture count again with the reload button
 
+**Export**
+
+- [ ] File, Export packets with a filter on: Wireshark opens the file, and it has the displayed packets
+- [ ] File, Export as text, CSV: Excel opens it with one column for each of the list's
+- [ ] Exporting over a file that another program has open says so, and the old file stays
+- [ ] Cancel during a large export leaves no file behind, nor a `.part` file
+- [ ] File, Export transferred files: Save and Save all write files that open in their programs
+- [ ] File, Export selected bytes writes the bytes of the field selected in the details
+- [ ] File, Merge of two captures opens the result, with the packets by time
+- [ ] A folder with umlauts or other non-English letters in its name works for all of these
+
 **Live capture**
 
 - [ ] The interface list shows your adapters

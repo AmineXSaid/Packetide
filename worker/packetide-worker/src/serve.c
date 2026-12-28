@@ -272,6 +272,17 @@ static gpointer reader_thread(gpointer data _U_)
 			r->blob_len = m;
 			break;
 		}
+		case PI_REQ_EXPORT: {
+			/* node: what; offset: which, with, format and time; expr: path; blob: str name, runs */
+			NEED(13); r->req = rd_u32(p); r->node = p[4]; r->offset = rd_u32(p + 5);
+			uint32_t n = rd_u32(p + 9); NEED(17 + (size_t)n);
+			r->expr = g_strndup((const char *)p + 13, n);
+			r->blob_len = (uint32_t)(left - 13 - n);
+			r->blob = g_memdup2(p + 13 + n, r->blob_len);
+			uint32_t m = rd_u32(r->blob); NEED(13 + (size_t)n + 8 + m);
+			r->frame = rd_u32(r->blob + 4 + m); NEED(13 + (size_t)n + 8 + m + 8 * (size_t)r->frame);
+			break;
+		}
 		case PI_REQ_CELLS:
 			NEED(5); r->req = rd_u32(p); r->node = p[4];
 			r->blob_len = (uint32_t)(left - 5);
@@ -662,6 +673,14 @@ static void drop_rule_list(packet_info *pinfo)
 	}
 }
 
+/* A capture file has to be able to hold each of the capture's link types. */
+static void add_link_type(int encap)
+{
+	for (unsigned i = 0; i < cf.linktypes->len; i++)
+		if (g_array_index(cf.linktypes, int, i) == encap) return;
+	g_array_append_val(cf.linktypes, encap);
+}
+
 /* Reads and dissects up to `limit` more frames. Returns false at end of file / error.
  *
  * As Wireshark does when it loads a file, this builds no protocol tree (unless a plugin asks for
@@ -738,6 +757,7 @@ static bool pass1_slice(uint32_t limit)
 			put_u8(b, quarantined ? 1 : 0);
 		}
 
+		if (g_p1_rec.rec_type == REC_TYPE_PACKET) add_link_type(g_p1_rec.rec_header.packet_header.pkt_encap);
 		frame_data_set_after_dissect(&fd, &g_cum_bytes);
 		if (user_marked(framenum)) fd.marked = 1;
 		if (user_ref_at(framenum) == framenum && fd.has_ts) fd.ref_time = 1;
@@ -2180,6 +2200,7 @@ static void ahead_drop(void)
 }
 
 #include "serve_stats.c"
+#include "serve_export.c"
 
 /* ---------- filter runs ----------
  *
@@ -2232,6 +2253,7 @@ typedef struct {
 	follow_info_t *follow;
 	listen_t *listener;
 	stats_t *stats;
+	export_t *export;
 } fjob_t;
 
 static fjob_t *g_job; /* the display filter's run */
@@ -2270,6 +2292,7 @@ static void job_free(fjob_t *j)
 	listen_stop(j->listener);
 	if (j->follow) follow_info_free(j->follow);
 	if (j->stats) stats_free(j->stats);
+	if (j->export) export_free(j->export);
 	if (j->ahead) ahead_drop();
 	if (j->edt) epan_dissect_free(j->edt);
 	wtap_rec_cleanup(&j->rec);
@@ -2383,8 +2406,20 @@ static void follow_flush(fjob_t *j)
 	g_list_free(all);
 }
 
+static void notice(char *text);
+
 static void job_finish(fjob_t *j, bool cancelled, const char *error)
 {
+	char *why = NULL;
+	if (j->export) {
+		export_t *x = j->export;
+		export_enter(x);
+		if (!cancelled && !error && x->what != PI_EXPORT_OBJECTS) error = why = export_close(x);
+		export_leave(x);
+		if (x->left_out && !error && !cancelled)
+			notice(g_strdup_printf("%u packets that can't be dissected aren't in %s.", x->left_out, x->path));
+		j->matched = x->written;
+	}
 	if (j->follow) {
 		follow_flush(j);
 		if (!cancelled && !error) follow_about(j);
@@ -2397,6 +2432,7 @@ static void job_finish(fjob_t *j, bool cancelled, const char *error)
 	}
 	if (j->matches->len) job_flush(j, j->next - 1, false);
 	filter_done(j->req, j->next - 1, j->matched, cancelled, j->one_pass, error ? error : "");
+	g_free(why);
 	job_free(j);
 }
 
@@ -2644,8 +2680,9 @@ static void stats_start(const request_t *r)
 {
 	const uint8_t what = (uint8_t)r->node;
 	const bool displayed = (r->offset & 0xff) != 0;
-	if (what == PI_STATS_PROPERTIES || what == PI_STATS_KINDS) {
+	if (what == PI_STATS_PROPERTIES || what == PI_STATS_KINDS || what == PI_STATS_FORMATS) {
 		if (what == PI_STATS_KINDS) send_kinds(r->req);
+		else if (what == PI_STATS_FORMATS) send_formats(r->req);
 		else send_properties(r->req);
 		filter_done(r->req, cf.count, 0, false, false, "");
 		return;
@@ -2727,6 +2764,13 @@ static void stats_start(const request_t *r)
 		s->cols = (c->flags & TL_REQUIRES_COLUMNS) != 0;
 		break;
 	}
+	case PI_STATS_OBJECTS: {
+		s->objects = g_ptr_array_new_with_free_func(objects_free);
+		objects_new_t n = { s->objects, s->listeners, j };
+		eo_iterate_tables(objects_new, &n);
+		s->tree = true; /* some protocols only say what a file is called when it is made */
+		break;
+	}
 	default: error = g_strdup("There are no such statistics.");
 	}
 	if (error) {
@@ -2738,12 +2782,150 @@ static void stats_start(const request_t *r)
 	}
 	j->aside = true;
 	j->stats = s;
+	s->displayed = displayed;
 	if (!j->edt) {
 		j->need_cols = s->cols;
 		j->edt = epan_dissect_new(cf.epan, s->tree, false);
 	}
 	if (displayed) job_only_displayed(j);
 	g_stat_job = j;
+}
+
+/* The packets to export: a bit for each. */
+static uint64_t *export_frames(uint8_t which, uint8_t with, const uint8_t *runs, uint32_t n)
+{
+	const size_t words = ((size_t)cf.count + 63) / 64;
+	uint64_t *bm = g_new0(uint64_t, words + 1);
+	if (n == 0) {
+		for (uint32_t i = 0; i < cf.count; i++) bm[i >> 6] |= UINT64_C(1) << (i & 63);
+	}
+	for (uint32_t k = 0; k < n; k++) {
+		const uint32_t first = MAX(rd_u32(runs + 8 * (size_t)k), 1), last = MIN(rd_u32(runs + 8 * (size_t)k + 4), cf.count);
+		for (uint64_t fn = first; fn <= last; fn++) bm[(fn - 1) >> 6] |= UINT64_C(1) << ((fn - 1) & 63);
+	}
+	if (which & PI_EXPORT_ONLY_MARKED)
+		for (size_t w = 0; w < words; w++) bm[w] &= w < g_marked_words ? g_marked[w] : 0;
+	if ((which & PI_EXPORT_ONLY_DISPLAYED) && g_view.frames) {
+		uint64_t *shown = g_new0(uint64_t, words + 1);
+		for (unsigned k = 0; k < g_view.len; k++) {
+			const uint32_t i = g_array_index(g_view.frames, uint32_t, k) - 1;
+			if (i < cf.count) shown[i >> 6] |= UINT64_C(1) << (i & 63);
+		}
+		for (size_t w = 0; w < words; w++) bm[w] &= shown[w];
+		g_free(shown);
+	}
+	if (with & PI_EXPORT_WITH_NEEDED) {
+		/* Those need others in turn, before them or (out of order) after them. */
+		GArray *todo = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+		for (uint32_t i = 0; i < cf.count; i++)
+			if (bm[i >> 6] >> (i & 63) & 1) {
+				const frame_data *fd = frame_data_sequence_find(cf.provider.frames, i + 1);
+				if (fd && fd->dependent_frames) g_array_append_val(todo, i);
+			}
+		while (todo->len) {
+			const uint32_t i = g_array_index(todo, uint32_t, todo->len - 1);
+			g_array_set_size(todo, todo->len - 1);
+			const frame_data *fd = frame_data_sequence_find(cf.provider.frames, i + 1);
+			if (!fd || !fd->dependent_frames) continue;
+			GHashTableIter it;
+			gpointer key;
+			g_hash_table_iter_init(&it, fd->dependent_frames);
+			while (g_hash_table_iter_next(&it, &key, NULL)) {
+				const uint32_t at = GPOINTER_TO_UINT(key) - 1;
+				if (at >= cf.count || (bm[at >> 6] >> (at & 63) & 1)) continue;
+				bm[at >> 6] |= UINT64_C(1) << (at & 63);
+				g_array_append_val(todo, at);
+			}
+		}
+		g_array_free(todo, TRUE);
+	}
+	return bm;
+}
+
+static void export_start(const request_t *r)
+{
+	static const ts_type times[] = { TS_ABSOLUTE_WITH_YMD, TS_ABSOLUTE, TS_UTC_WITH_YMD, TS_UTC, TS_EPOCH, TS_RELATIVE,
+		TS_DELTA, TS_DELTA_DIS };
+	const uint8_t which = (uint8_t)r->offset, with = (uint8_t)(r->offset >> 8);
+	const uint32_t name_len = rd_u32(r->blob);
+	const uint8_t *runs = r->blob + 8 + name_len;
+	const uint32_t n = r->frame;
+	export_t *x = g_new0(export_t, 1);
+	x->what = (uint8_t)r->node;
+	x->flags = with;
+	x->format = (uint8_t)(r->offset >> 16);
+	x->time = times[(r->offset >> 24) % G_N_ELEMENTS(times)];
+	x->path = g_strdup(r->expr);
+	char *name = g_strndup((const char *)r->blob + 4, name_len), *why = NULL;
+	fjob_t *j = NULL;
+	if (!g_pass1_done) {
+		why = g_strdup("Packets are still coming in. Stop the capture first.");
+	} else if (x->what == PI_EXPORT_KEYS) {
+		why = keys_write(x);
+		filter_done(r->req, cf.count, why ? 0 : x->written, false, false, why ? why : "");
+		goto over;
+	} else if (x->what == PI_EXPORT_OBJECTS) {
+		x->folder = (which & PI_EXPORT_INTO_FOLDER) != 0;
+		x->of_displayed = (which & PI_EXPORT_ONLY_DISPLAYED) != 0;
+		const GArray *list = g_objects[x->of_displayed];
+		const uint32_t listed = list ? list->len : 0;
+		if (!list) why = g_strdup(OBJECTS_GONE);
+		x->names = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+		if (n > 0) {
+			GArray *all = g_array_new(FALSE, FALSE, sizeof(uint32_t));
+			for (uint32_t k = 0; k < n; k++) {
+				const uint64_t last = MIN((uint64_t)rd_u32(runs + 8 * (size_t)k + 4) + 1, listed);
+				for (uint64_t i = rd_u32(runs + 8 * (size_t)k); i < last; i++) {
+					const uint32_t at = (uint32_t)i;
+					g_array_append_val(all, at);
+				}
+			}
+			x->n_picked = all->len;
+			x->picked = (uint32_t *)(void *)g_array_free(all, FALSE);
+		} else {
+			x->n_picked = listed;
+		}
+	} else if (x->what == PI_EXPORT_PACKETS) {
+		x->compress = x->format != 0;
+		x->type = wtap_name_to_file_type_subtype(name);
+		if (x->type < 0) why = g_strdup("There is no such format.");
+	} else if (x->what == PI_EXPORT_TEXT) {
+		why = export_columns(x, name);
+	} else {
+		why = g_strdup("There is no such export.");
+	}
+	if (!why && x->what != PI_EXPORT_OBJECTS) {
+		export_enter(x);
+		why = export_open(x);
+		export_leave(x);
+	}
+	if (why) {
+		filter_done(r->req, 0, 0, false, false, why);
+		goto over;
+	}
+	j = job_new(r->req, "", NULL, 1, 0);
+	j->aside = true;
+	j->export = x;
+	x = NULL;
+	if (j->export->what != PI_EXPORT_OBJECTS) {
+		j->upper = export_frames(which, with, runs, n);
+		wtap_rec_init(&j->rec, DEFAULT_INIT_BUFFER_SIZE_2048);
+		if (!export_raw(j->export)) {
+			/* Some dissectors say more in a column when there is a tree: always one, as in the list
+			 * with its coloring rules. */
+			const export_t *w = j->export;
+			const bool lines = w->format == PI_TEXT_CSV || w->format == PI_TEXT_PSML ||
+				(w->format == PI_TEXT_PLAIN && !with_details(w));
+			j->edt = epan_dissect_new(cf.epan, true, !lines);
+			j->need_cols = export_wants_columns(j->export);
+		}
+		job_spread(j);
+	}
+	g_stat_job = j;
+over:
+	g_free(why);
+	g_free(name);
+	if (x) export_free(x);
 }
 
 static void job_drop_cancelled_stats(void)
@@ -2874,9 +3056,12 @@ static void job_read_ahead(fjob_t *j, uint32_t total)
 	g_mutex_unlock(&g_ahead.lock);
 }
 
+/* Whether the run can't look at the frame. Dissecting it crashes; copying it doesn't. */
+static bool job_skips(const fjob_t *j, uint32_t fn) { return !(j->export && export_raw(j->export)) && skipped_visited(fn); }
+
 static bool job_read(fjob_t *j, uint32_t fn, int *err, char **err_info)
 {
-	const frame_data *fd = skipped_visited(fn) ? NULL : frame_data_sequence_find(cf.provider.frames, fn);
+	const frame_data *fd = job_skips(j, fn) ? NULL : frame_data_sequence_find(cf.provider.frames, fn);
 	return !fd || wtap_seek_read(cf.provider.wth, fd->file_off, &j->rec, err, err_info);
 }
 
@@ -2891,7 +3076,7 @@ static bool job_read_in_order(fjob_t *j, uint32_t fn, int *err, char **err_info)
 		const uint32_t first = MAX(j->read, 1);
 		uint32_t from = fn;
 		do ok = job_read(j, --from, err, err_info);
-		while (ok && from > first && (j->rec.rec_type != REC_TYPE_PACKET || skipped_visited(from)));
+		while (ok && from > first && (j->rec.rec_type != REC_TYPE_PACKET || job_skips(j, from)));
 		if (from == 1) { /* nothing before it */
 			wtap_rec_cleanup(&j->rec);
 			wtap_rec_init(&j->rec, DEFAULT_INIT_BUFFER_SIZE_2048);
@@ -2915,6 +3100,24 @@ static bool job_found(fjob_t *j)
 	       needle_in(&j->needle, col_text(col_proto)) || needle_in(&j->needle, col_text(col_info));
 }
 
+/* Writes objects for a few milliseconds. */
+static bool objects_step(fjob_t *j)
+{
+	export_t *x = j->export;
+	const int64_t until = g_get_monotonic_time() + STEP_US;
+	char *error = NULL;
+	bool stopped = false;
+	while (!error && !stopped && x->next < x->n_picked && g_get_monotonic_time() < until) {
+		error = object_write(x);
+		stopped = job_cancelled(j);
+	}
+	if (!error && !stopped && x->next < x->n_picked) return true;
+	j->next = cf.count + 1;
+	job_finish(j, stopped, error);
+	g_free(error);
+	return false;
+}
+
 /* Filters for a few milliseconds. Returns false once the run is over. */
 static bool job_step(fjob_t *j)
 {
@@ -2923,12 +3126,13 @@ static bool job_step(fjob_t *j)
 		job_finish(j, false, NULL);
 		return false;
 	}
+	if (j->export && j->export->what == PI_EXPORT_OBJECTS) return objects_step(j);
 	if (j->edt) want_afresh(j->req);
 	if (j->selected) load_references(j);
 	if (!g_pass1_done && j->next <= cf.count) j->one_pass = true;
 	const uint32_t total = MIN(cf.count, j->until);
 	const int64_t until = g_get_monotonic_time() + STEP_US;
-	if (j->edt == NULL) { /* empty filter: everything matches */
+	if (j->edt == NULL && !j->export) { /* empty filter: everything matches */
 		if (job_cancelled(j)) {
 			job_finish(j, true, NULL);
 			return false;
@@ -2947,7 +3151,8 @@ static bool job_step(fjob_t *j)
 	frame_data *keep_prev_cap = cf.provider.prev_cap;
 	char *error = NULL;
 	bool stopped = false;
-	for (; j->edt && (j->next = next_candidate(j, j->next, total)) <= total; j->next++) {
+	if (j->export) export_enter(j->export);
+	for (; (j->edt || j->export) && (j->next = next_candidate(j, j->next, total)) <= total; j->next++) {
 		const uint32_t fn = j->next;
 		if (job_cancelled(j)) {
 			stopped = true;
@@ -2963,8 +3168,11 @@ static bool job_step(fjob_t *j)
 		if (j->matches->len >= FLUSH_MATCHES ||
 		    (j->matches->len > 0 && (j->matched == j->matches->len || now - j->flushed >= FLUSH_US)))
 			job_flush(j, fn - 1, false);
-		frame_data *fd = skipped_visited(fn) ? NULL : frame_data_sequence_find(cf.provider.frames, fn);
-		if (!fd) continue;
+		frame_data *fd = job_skips(j, fn) ? NULL : frame_data_sequence_find(cf.provider.frames, fn);
+		if (!fd) {
+			if (j->export) j->export->left_out++;
+			continue;
+		}
 		int err = 0;
 		char *err_info = NULL;
 		breadcrumb(4, fn);
@@ -2976,6 +3184,10 @@ static bool job_step(fjob_t *j)
 		if (j->sparse && g_get_monotonic_time() - asked > AHEAD_WAIT_US) {
 			j->sparse = false;
 			j->ahead = ahead_start();
+		}
+		if (j->export && export_raw(j->export)) {
+			if ((error = packet_write(j->export, &j->rec, fn))) break;
+			continue;
 		}
 		if (j->bytes && j->rec.rec_type == REC_TYPE_PACKET &&
 		    !packetide_upper_test(j->bytes, g_proto_bm, fn <= g_indexed ? fn - 1 : SIZE_MAX,
@@ -2989,6 +3201,21 @@ static bool job_step(fjob_t *j)
 			/* A search sees the packets as they are shown. */
 			const fd_view_t keep = fd_view_enter(fd);
 			if (j->stats && j->stats->hf_index >= 0) epan_dissect_prime_with_hfid(j->edt, j->stats->hf_index);
+			if (j->export) {
+				export_t *x = j->export;
+				if (j->need_cols) col_custom_prime_edt(j->edt, &x->cinfo);
+				if (j->edt->tree) recolor(j->edt, fd); /* the details can say the packet's rule */
+				epan_dissect_run(j->edt, cf.cd_t, &j->rec, fd, j->need_cols ? &x->cinfo : columns_for_rules());
+				if (j->need_cols) epan_dissect_fill_in_columns(j->edt, false, true);
+				text_packet(x, j->edt);
+				fd_view_leave(fd, keep);
+				epan_dissect_reset(j->edt);
+				if (ferror(x->fh)) {
+					error = file_error("Writing the file failed", errno);
+					break;
+				}
+				continue;
+			}
 			/* Its protocols must be there, and not only be said to be. */
 			if (j->stats && j->stats->layers) epan_dissect_fake_protocols(j->edt, false);
 			if (j->listener || (j->stats && j->stats->listeners->len)) {
@@ -3031,6 +3258,7 @@ static bool job_step(fjob_t *j)
 		fd->frame_ref_num = keep_ref;
 		fd->cum_bytes = keep_cum;
 	}
+	if (j->export) export_leave(j->export);
 	breadcrumb(0, 0);
 	cf.provider.prev_cap = keep_prev_cap;
 	if (stopped || error || (j->next > total && (g_pass1_done || j->aside))) {
@@ -3093,7 +3321,6 @@ static void serve_cmdarg_err_cont(const char *fmt, va_list ap)
 
 #define MAX_NOTICES 32u
 static bool g_said_hello; /* the app expects Hello first: notices before it wait */
-static GPtrArray *g_early_notices;
 
 static void send_notice(const char *text)
 {
@@ -3462,6 +3689,7 @@ static bool handle(request_t *r, uint32_t *available)
 		}
 		g_queue_push_tail(&g_stats, r);
 		return true; /* keep */
+	case PI_REQ_EXPORT: g_queue_push_tail(&g_stats, r); return true; /* keep */
 	case PI_REQ_MARK: serve_mark(r); break;
 	case PI_REQ_ROWS: serve_rows(r); break;
 	case PI_REQ_CELLS: serve_cells(r); break;
@@ -3573,6 +3801,7 @@ packetide_serve_main(int argc, char *argv[])
 	const char *crumb_path = NULL;
 	GSList *prefs_o = NULL;
 	bool with_options = false, describing = false;
+	int merge_from = 0; /* --merge: the rest of the command line is about it */
 	g_skip = g_hash_table_new(g_direct_hash, g_direct_equal);
 	g_skip_visited = g_hash_table_new(g_direct_hash, g_direct_equal);
 	/* The breadcrumb first, so even an early failure leaves a deliberate-exit mark. */
@@ -3589,6 +3818,9 @@ packetide_serve_main(int argc, char *argv[])
 		} else if (strcmp(argv[i], "--skip-visited") == 0 && i + 1 < argc) {
 			uint32_t f;
 			if (ws_strtou32(argv[++i], NULL, &f)) g_hash_table_add(g_skip_visited, GUINT_TO_POINTER(f));
+		} else if (strcmp(argv[i], "--merge") == 0) {
+			merge_from = i + 1;
+			break;
 		} else if (strcmp(argv[i], "--live") == 0) {
 			g_live = true;
 		} else if (strcmp(argv[i], "--options") == 0) {
@@ -3616,7 +3848,7 @@ packetide_serve_main(int argc, char *argv[])
 			return deliberate_exit(WS_EXIT_INVALID_OPTION);
 		}
 	}
-	if (pcap_path == NULL && !describing) {
+	if (pcap_path == NULL && !describing && !merge_from) {
 		fprintf(stderr, "usage: packetide-worker --serve <capture> [--breadcrumb <file>] [--skip N]... [--emit-from N] [-o pref:value]... [--options]\n"
 				"       packetide-worker --serve --describe [--options]\n");
 		return deliberate_exit(WS_EXIT_INVALID_OPTION);
@@ -3687,6 +3919,11 @@ packetide_serve_main(int argc, char *argv[])
 	unsigned n_exts = 0;
 	application_file_extensions(&exts, &n_exts);
 	wtap_init(true, application_configuration_environment_prefix(), exts, n_exts);
+	if (merge_from) {
+		const int code = merge(argc - merge_from, argv + merge_from);
+		fflush(g_out);
+		return deliberate_exit(code);
+	}
 	if (g_index_only)
 		return index_only(pcap_path);
 
@@ -3784,6 +4021,7 @@ packetide_serve_main(int argc, char *argv[])
 	cf.count = 0;
 	nstime_set_zero(&cf.elapsed_time);
 	cf.provider.frames = new_frame_data_sequence();
+	cf.linktypes = g_array_new(FALSE, FALSE, sizeof(int));
 	cf.epan = session_epan_new();
 	/* As tshark/Wireshark do: name records and decryption secrets embedded in the file
 	 * (pcapng NRB/DSB) reach the dissectors as they are read. Set after
@@ -3825,7 +4063,8 @@ packetide_serve_main(int argc, char *argv[])
 		job_drop_cancelled_stats();
 		if (!g_stat_job && job_may_run && !g_queue_is_empty(&g_stats)) {
 			request_t *next = g_queue_pop_head(&g_stats);
-			stats_start(next);
+			if (next->type == PI_REQ_EXPORT) export_start(next);
+			else stats_start(next);
 			request_free(next);
 		}
 		const bool stat_waits = job_turn(&g_stat_job, job_may_run) || (job_may_run && !g_queue_is_empty(&g_stats));
@@ -3872,6 +4111,8 @@ packetide_serve_main(int argc, char *argv[])
 	if (g_side) job_free(g_side);
 	if (g_stat_job) job_free(g_stat_job);
 	g_queue_clear_full(&g_stats, (GDestroyNotify)request_free);
+	objects_forget(false);
+	objects_forget(true);
 	cache_clear();
 	view_set(NULL, NULL);
 	if (g_p1_edt) epan_dissect_free(g_p1_edt);

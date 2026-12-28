@@ -11,7 +11,7 @@
 #ifndef PACKETIDE_IPC_H
 #define PACKETIDE_IPC_H
 
-#define PACKETIDE_IPC_VERSION 15u
+#define PACKETIDE_IPC_VERSION 16u
 
 /* app -> worker */
 enum {
@@ -55,6 +55,51 @@ enum {
 	                               (SERIES: of the packets counted), str the field (SERIES) or the name
 	                               (TREE). STATS_TABLE..., STATS_SERIES or PROPERTIES, then FILTER_DONE.
 	                               They run one after the other, beside filters and searches */
+	PI_REQ_EXPORT = 0x16,       /* u32 req, u8 what (PI_EXPORT_*), u8 which (PI_EXPORT_ONLY_*), u8 with
+	                               (PI_EXPORT_WITH_*), u8 format (PI_TEXT_*; PACKETS: 1 to compress),
+	                               u8 time (PI_TIME_*), str path, str name (PACKETS: the format, by the
+	                               name FORMATS gives; TEXT: the columns, as gui.column.format), u32 n,
+	                               n x (u32 first, u32 last frame; none: all of them. OBJECTS: places in
+	                               the list, from 0). FILTER_DONE says how many were written; it runs as
+	                               STATS do. The file is there once it is complete */
+};
+
+enum {
+	PI_EXPORT_PACKETS = 0, /* to a capture file */
+	PI_EXPORT_TEXT = 1,
+	PI_EXPORT_OBJECTS = 2, /* of those that STATS listed last */
+	PI_EXPORT_KEYS = 3,    /* the TLS keys that decrypted something */
+};
+enum {
+	PI_EXPORT_ONLY_DISPLAYED = 1,
+	PI_EXPORT_ONLY_MARKED = 2,
+	PI_EXPORT_INTO_FOLDER = 4, /* OBJECTS: the path is a folder, and each gets its own name */
+};
+enum {
+	PI_EXPORT_WITH_NEEDED = 1, /* PACKETS: also those that the others are put together from */
+	PI_EXPORT_WITH_KEYS = 2,   /* PACKETS: the TLS keys that are in use */
+	PI_EXPORT_WITH_SUMMARY = 4, /* TEXT: a packet's line, details and bytes */
+	PI_EXPORT_WITH_DETAILS = 8,
+	PI_EXPORT_WITH_BYTES = 16,
+};
+enum {
+	PI_TEXT_PLAIN = 0,
+	PI_TEXT_CSV = 1,
+	PI_TEXT_JSON = 2,
+	PI_TEXT_PDML = 3,
+	PI_TEXT_PSML = 4,
+	PI_TEXT_C = 5,
+	PI_TEXT_EK = 6, /* a line of JSON per packet, as Elasticsearch takes them */
+};
+enum {
+	PI_TIME_DATE = 0,
+	PI_TIME_DAY = 1,
+	PI_TIME_UTC_DATE = 2,
+	PI_TIME_UTC_DAY = 3,
+	PI_TIME_EPOCH = 4,
+	PI_TIME_START = 5,
+	PI_TIME_CAPTURED = 6,
+	PI_TIME_DISPLAYED = 7,
 };
 
 enum {
@@ -65,6 +110,8 @@ enum {
 	PI_STATS_EXPERT = 4,
 	PI_STATS_TREE = 5,    /* what a protocol counts itself, by the name KINDS gives */
 	PI_STATS_KINDS = 6,   /* those there are; answered at once */
+	PI_STATS_OBJECTS = 7, /* files that were transferred, of ONLY_DISPLAYED packets if so; EXPORT writes them */
+	PI_STATS_FORMATS = 8, /* what EXPORT can write packets as: the name for it is the row's filter */
 };
 
 /* What a table's cells are: str for TEXT and NUMERAL (a number as text), u64 for COUNT, BYTES and

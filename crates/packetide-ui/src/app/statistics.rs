@@ -82,6 +82,11 @@ impl Shell {
                 self.use_filter(f, true, window, cx);
             }
             StatsPaneEvent::Resize => cx.notify(),
+            StatsPaneEvent::Save {
+                displayed,
+                rows,
+                name,
+            } => self.save_objects(*displayed, rows.clone(), name.clone(), window, cx),
             StatsPaneEvent::Menu {
                 filter,
                 frame,
