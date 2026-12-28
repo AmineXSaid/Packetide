@@ -2236,7 +2236,7 @@ typedef struct {
 
 static fjob_t *g_job; /* the display filter's run */
 static fjob_t *g_side; /* a search or a followed stream, which don't wait for it */
-static fjob_t *g_stat; /* statistics, nor do they */
+static fjob_t *g_stat_job; /* statistics, nor do they */
 static GQueue g_stats = G_QUEUE_INIT; /* requests for more of them */
 
 /* What is displayed from now on (NULL: everything). */
@@ -2743,7 +2743,7 @@ static void stats_start(const request_t *r)
 		j->edt = epan_dissect_new(cf.epan, s->tree, false);
 	}
 	if (displayed) job_only_displayed(j);
-	g_stat = j;
+	g_stat_job = j;
 }
 
 static void job_drop_cancelled_stats(void)
@@ -3823,12 +3823,12 @@ packetide_serve_main(int argc, char *argv[])
 		const bool job_may_run = g_pass1_done || (g_live && !pass1_can_run);
 		const bool side_waits = job_turn(&g_side, job_may_run);
 		job_drop_cancelled_stats();
-		if (!g_stat && job_may_run && !g_queue_is_empty(&g_stats)) {
+		if (!g_stat_job && job_may_run && !g_queue_is_empty(&g_stats)) {
 			request_t *next = g_queue_pop_head(&g_stats);
 			stats_start(next);
 			request_free(next);
 		}
-		const bool stat_waits = job_turn(&g_stat, job_may_run) || (job_may_run && !g_queue_is_empty(&g_stats));
+		const bool stat_waits = job_turn(&g_stat_job, job_may_run) || (job_may_run && !g_queue_is_empty(&g_stats));
 		if (job_turn(&g_job, job_may_run) || side_waits || stat_waits) continue; /* more to filter now */
 
 		if (pass1_can_run) {
@@ -3859,7 +3859,7 @@ packetide_serve_main(int argc, char *argv[])
 			continue;
 		}
 		/* Nobody waits for the index: on battery it may take longer. */
-		if (g_pass1_done && !g_job && !g_side && !g_stat) {
+		if (g_pass1_done && !g_job && !g_side && !g_stat_job) {
 			full_speed(!on_battery());
 			if (index_step()) continue;
 		}
@@ -3870,7 +3870,7 @@ packetide_serve_main(int argc, char *argv[])
 
 	if (g_job) job_free(g_job);
 	if (g_side) job_free(g_side);
-	if (g_stat) job_free(g_stat);
+	if (g_stat_job) job_free(g_stat_job);
 	g_queue_clear_full(&g_stats, (GDestroyNotify)request_free);
 	cache_clear();
 	view_set(NULL, NULL);
